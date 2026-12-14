@@ -23,6 +23,8 @@ Each brief (`NN-*.md`) is one implement → review → merge cycle. Brief number
 
 **Bit Riot briefs that consume vnet:** 07 (native lockstep, needs 06) and 12 (browser netplay, needs 10). Both start after 14, which added what they need (impairment changes on a live context and integration docs for 07; the hidden-tab fix, wake callback and portable relay backend for 12). A session doing those needs both repos attached.
 
+**Proposals (not scheduled):** [relay UDP gateway (MVP)](proposal-udp-gateway.md), for browser clients that need a native UDP server (OpenOMF's lobby, Doom Legacy and Odamex servers).
+
 Wire format of the relay: [`relay-protocol.md`](relay-protocol.md). Operating it: [`../relay/README.md`](../relay/README.md).
 
 ## Settled decisions
