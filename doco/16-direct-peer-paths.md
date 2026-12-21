@@ -1,0 +1,246 @@
+# 16 — Direct peer paths: WebRTC data channels between browsers
+
+- **Repo:** `VenKamikaze/vnet`
+- **Branch:** `vnet/16-direct-peer-paths`, from `claude`
+- **Depends on:** 15
+- **Status:** proposed (draft, 21 Dec 2026). Not started. The decisions under [Open questions](#open-questions) need the user's answer first, and the brief number has to be checked against Bit Riot's master plan (numbers are shared, see [README](README.md)).
+
+## Goal
+
+Let two members of the same room exchange datagrams **directly**, without the relay in the path, when their networks allow it. The relay stays the fallback, so when no direct path works, the room behaves exactly as it does today.
+
+This brief covers **browser↔browser** only, over WebRTC data channels. Native↔native (UDP hole punching) and native↔browser (WebRTC in native builds) are follow-ups (see [Follow-ups](#follow-ups)). The design below is written so that they slot in as more path types, not as a redesign.
+
+What it buys:
+
+- **Lower latency.** A direct path skips the detour through the relay. This matters most to peer-to-peer games such as Bit Riot's lockstep, where every member sends to every other member and the slowest pair sets the pace.
+- **Less relay bandwidth.** The relay only carries traffic for pairs that could not connect directly.
+
+The game sees no difference: peers are still `10.0.0.N:port`, datagrams are still unreliable and at most `VNET_MAX_DATAGRAM` bytes (D7), and `vnet_sendto()` and `vnet_recvfrom()` don't change.
+
+## Background
+
+### STUN, ICE and TURN, briefly
+
+- A NAT only lets in replies to traffic that went out, so two players behind NAT can't reach each other until both have sent something towards the other.
+- **STUN** tells a client the public address and port its NAT gave it (a "server-reflexive candidate"). It is a tiny request and reply and carries no game traffic. Cloudflare runs a free one at `stun.cloudflare.com:3478`.
+- **ICE** gathers each side's candidates (LAN addresses, the STUN address, optionally a TURN address), swaps them through some signalling channel, then has both sides send checks to every candidate pair at once. The outgoing checks open each side's NAT for the other's ("hole punching"). The first pair that works both ways is nominated and carries all traffic from then on.
+- **TURN** is a relay that ICE falls back to when no direct pair works. **This design does not use TURN**: vnet's own relay is the fallback, and it already serves every transport.
+- Hole punching fails mainly when a NAT gives a new public port for every destination ("symmetric" NAT, common on mobile carriers and some carrier-grade NATs) and the other side is restrictive too, or when UDP is blocked outright. Those pairs stay on the relay.
+
+### What exists today
+
+- Every member is in its room over one relay transport: UDP (native), WebSocket or WebTransport (browser). The relay forwards `DATA` to one destination member by its address and fills in the source itself (`relay-protocol.md`, Frames). Transports mix freely in a room.
+- The relay protocol has no join/leave notifications (`relay-protocol.md`, Versioning), so a member does not know who else is in the room until it hears from them.
+- No socket ever has port 0. The WebTransport size probe already sends `DATA` with both ports 0, **to the member's own address** (`relay-protocol.md`, Client guidance).
+- Old clients drop `DATA` for a port they have not opened and count it in `vnet_stats.unroutable` (`relay_client.c`, the receive path).
+- Old relays count an unknown frame type after the handshake as `malformed` and keep the connection open (`relay/ws.go`, `relay/wt.go`, `relay/hub.go`). WebTransport control frames are at most 64 bytes (`maxCtlFrame`, `relay/wt.go`).
+
+### Prior art
+
+The UT2004 port (`VenKamikaze/UT2004`, `IpDrv/Src/WebRtc.cpp`) runs game traffic over one unordered, no-retransmit data channel per peer, in browsers and natively (libdatachannel). Lessons worth keeping:
+
+- Use a **negotiated** channel (`negotiated: true, id: 0`), `ordered: false`, `maxRetransmits: 0`. Create it before the offer, or the offer has no application section.
+- **Watch the send buffer and drop instead of queueing.** Without a cap, a slow link builds a queue that delivers datagrams seconds late. In a browser that means checking `bufferedAmount` (vnet already does the same for WebSocket); natively it meant shrinking the SCTP send buffer.
+- A peer link can die mid-game (Wi-Fi to mobile handover, a NAT mapping expiring). Something has to notice and switch, and only datagrams sent in the detection window are lost.
+
+## Design
+
+### 1. The relay session is permanent; direct paths are per pair
+
+Every member stays in the room over its relay transport for its whole life, exactly as today. On top of that, each context keeps a **path table** with one entry per peer address (`10.0.0.2` … `10.0.0.253`):
+
+| State | Meaning | Where `vnet_sendto()` sends |
+|---|---|---|
+| `RELAY` | no direct path, or not tried yet | relay |
+| `PROBING` | signalling or ICE in progress | relay |
+| `DIRECT` | data channel open and proven both ways | data channel |
+| `FAILED` | the last attempt failed; retry after a backoff | relay |
+
+- **Sending.** `vnet_sendto()` looks up the destination's entry. `DIRECT` sends on the data channel, everything else goes to the relay as today. Sending to your own address always goes through the relay, as today.
+- **Receiving.** Datagrams from a data channel are tagged with that peer's address and queued on the destination port's socket, the same queue the relay fills. `vnet_recvfrom()` cannot tell which path a datagram took.
+- **Mixed rooms just work.** Pairs where both sides support direct paths and ICE succeeds go direct. Everything else, including members on old vnet versions and members on networks that block UDP, stays on the relay.
+
+### 2. Topology follows traffic
+
+A context starts a direct attempt with a peer **the first time it sends to, or receives a datagram from, that peer** while in `RELAY` state. Nothing is attempted with members it never talks to.
+
+- In a client-server game the clients only talk to the host, so only client↔host links form (a star with N−1 links at the host).
+- In a peer-to-peer game such as lockstep, everyone talks to everyone, so a full mesh forms (n(n−1)/2 links).
+
+vnet does not need to know which kind of game it is.
+
+### 3. Signalling: peer control messages over `DATA` to port 0
+
+Signalling messages travel between two members as ordinary relay `DATA` frames **with both ports 0**, addressed to the other member. Call them **peer control messages**. They are a client-to-client convention inside protocol version 1, not a new relay frame.
+
+Why this route (see [Open questions](#open-questions) for the alternative):
+
+- **No relay change.** Every relay already deployed forwards them. Operators don't need to upgrade.
+- **Authenticated source.** The relay fills in the sender's address, so a member cannot pretend to be another member during signalling. This is what ties a data channel to a room address (see 6).
+- **Old clients are unharmed.** A pre-0.6 client has no socket on port 0, so it drops the message and counts it in `unroutable`. The sender gives up after a few unanswered `HELLO`s and the pair stays on the relay.
+- **Rate limits already apply.** Signalling counts against the sender's per-client packet and byte limits like any `DATA`.
+
+The cost is that `DATA` is unreliable over UDP and WebTransport, so the signalling layer retransmits on its own (WebSocket happens to be reliable; don't rely on that, as everywhere in vnet).
+
+**Message format.** Every peer control message is at most `VNET_MAX_DATAGRAM` (1100) bytes:
+
+```
+'V' 'D'  ver(1)  type(1)  session(4)  seq(2)  frag(1)  nfrags(1)  body
+```
+
+- `ver` is 1. Unknown versions and types are ignored (forward compatibility).
+- A port-0 message from your **own** address is never a peer control message: that is the WebTransport size probe, which keeps its current meaning.
+- `session` is a random value per attempt, so stale messages from an earlier attempt are recognised and dropped.
+- `seq` numbers the messages of one attempt for acknowledgement. `frag`/`nfrags` split a long body (an SDP can exceed 1100 bytes with many candidates) into at most 8 fragments.
+- `type`:
+  - `HELLO`: "I support direct paths and would like one". Body: capability flags (bit 0: WebRTC data channel; later bits for native hole punching).
+  - `OFFER`, `ANSWER`: the SDP text as the browser produced it. Send it unmodified: munging browser SDP is brittle across engines.
+  - `CANDIDATE`: one trickled ICE candidate line, or end-of-candidates.
+  - `ACK`: acknowledges one `seq` (all its fragments).
+  - `NOPE`: "not now". Sent by a context with direct paths turned off, or out of resources, so the other side stops at once instead of timing out.
+  - `DOWN`: "I have stopped using the direct path with you" (see 5).
+- **Retransmission:** every message except `ACK` is resent every 250 ms until acknowledged, at most 8 times. Then the attempt fails (`FAILED`).
+
+**Who offers.** To avoid both sides offering at once ("glare"), **the member with the lower address always makes the offer**. The higher member, when it wants a link, sends `HELLO`; the lower member answers a `HELLO` with `OFFER`. If the lower member wants the link first, it sends `OFFER` directly (which implies `HELLO`).
+
+### 4. The browser side
+
+One `RTCPeerConnection` per peer, created from `EM_JS` code next to `relay_ws.c` and `relay_wt.c` (no new library, no Emscripten port):
+
+- Configuration: the ICE servers from `vnet_config` (see 7), `bundlePolicy: 'max-bundle'`.
+- One negotiated data channel: `negotiated: true, id: 0, ordered: false, maxRetransmits: 0`.
+- Trickle ICE: candidates are sent as `CANDIDATE` messages as they appear, so the connection can start before gathering finishes.
+- **Channel framing:** each data channel message is `dst_port[2] src_port[2] payload`. The source address is implied by the channel.
+- **Backpressure:** if `bufferedAmount` is over a cap (start at 64 KiB as for WebSocket, and measure), drop the datagram and count it in `tx_dropped`, as `relay_ws.c` does.
+- **Hidden tabs:** call `vnet_config.wake` from the channel's `onmessage`, as the WebSocket and WebTransport transports do, so a background tab keeps polling (`doco/integration.md`, hidden browser tabs).
+- **Datagram size:** a full datagram is 1104 bytes on the channel. Measure in Chromium and Firefox whether SCTP fragments it at that size. With `maxRetransmits: 0`, a fragmented message is lost if any fragment is lost, so if full-size datagrams fragment, record the size at which they stop fragmenting and decide in the Outcome whether that needs a cap or only a note.
+
+### 5. Switching paths
+
+- **Up:** an entry goes from `PROBING` to `DIRECT` only when the data channel is open **and** a datagram from that peer has arrived on it. Each side sends one empty channel message (ports 0) as soon as the channel opens, so both sides prove the path in both directions. Until then everything keeps going through the relay.
+- **Down:** when the connection's state becomes `disconnected`, `failed` or `closed`, or the channel closes, the entry goes back to `RELAY` at once and a `DOWN` message is sent over the relay so the other side switches too.
+- **Silence:** browsers report `disconnected` within seconds of losing ICE consent, which is the main detector. In addition, if a peer in `DIRECT` is heard **through the relay** with ordinary data for more than 1 s, treat it as having switched back and demote too, even if no `DOWN` arrived.
+- **Retry:** an entry in `FAILED` may try again after a backoff (30 s, doubling to 5 min), and only if there is still traffic with that peer.
+- **During a switch** a datagram may arrive twice or out of order (one copy by each path). D7 already allows that; nothing is deduplicated.
+
+### 6. Security and privacy
+
+- **A direct path reveals IP addresses to other players.** Today the relay hides every member's address from the others. ICE candidates carry the member's public address (and browsers hide LAN addresses behind mDNS `.local` names). A player who learns another's address can flood their connection. That is the main reason direct paths are **opt-in** (`direct` defaults to off, see 7), and why the integration docs must say so plainly.
+- **Who is on the other end.** The SDP arrives through the relay with a source address the relay filled in, and the SDP's DTLS fingerprint pins the certificate of the browser that sent it. So a channel can only belong to the member the relay vouched for, and its datagrams are tagged with that member's address. A member cannot use a direct path to pose as someone else.
+- **Encryption:** data channels are always encrypted (DTLS), which the relay's UDP path is not.
+- **Resource limits:** at most one peer connection per peer address (≤ 252), at most 16 attempts in `PROBING` at a time, and the per-attempt retransmit cap above. A `HELLO` flood from one member costs at most one connection.
+
+### 7. API additions (version 0.6.0, all additive)
+
+New fields at the end of `vnet_config`:
+
+```c
+int direct;                    /* VNET_DIRECT_OFF (0, the default) or
+                                  VNET_DIRECT_AUTO: try direct paths to peers
+                                  this context talks to; see doco/16. */
+const vnet_ice_server *ice_servers;   /* NULL = VNET_DEFAULT_STUN only */
+int ice_server_count;                 /* with ice_servers != NULL; 0 = none */
+```
+
+```c
+typedef struct vnet_ice_server {
+    const char *url;          /* "stun:host:port", later "turn:host:port" */
+    const char *username;     /* NULL for STUN */
+    const char *credential;   /* NULL for STUN */
+} vnet_ice_server;
+#define VNET_DEFAULT_STUN "stun:stun.cloudflare.com:3478"
+```
+
+The username and credential fields are there so a later brief can add TURN (a coturn server, or Cloudflare's) without another struct change. They are unused here.
+
+New call:
+
+```c
+/* The path datagrams to `peer` take now: VNET_PATH_RELAY, VNET_PATH_PROBING
+   or VNET_PATH_DIRECT. Relay contexts only; others VNET_ENOTSUP. */
+int vnet_peer_path(vnet *v, const vnet_addr *peer);
+```
+
+New counters at the end of `vnet_stats`: `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up` (paths that reached `DIRECT`), `direct_failed` (attempts that ended in `FAILED`), `direct_down` (paths that dropped back from `DIRECT`).
+
+- Native builds accept `VNET_DIRECT_AUTO` and answer every `HELLO` with `NOPE` until a follow-up brief gives them a path type. They never start attempts.
+- `VNET_DIRECT_AUTO` on a non-relay backend is `VNET_EINVAL` at `vnet_create()`.
+- `VNET_IMPAIR` applies to direct sends too, so loss tests cover both paths.
+
+### 8. Code layout
+
+- `src/direct.c`: the path table, the peer-control message codec (fragmentation, retransmission, acknowledgements), glare handling, the state machine and backoff. Plain C, no browser code, so it is tested natively.
+- `src/direct_rtc.c`: the `EM_JS` WebRTC glue, behind a small ops table (`create`, `set_remote`, `add_candidate`, `send`, `close`, plus callbacks) so tests can substitute a fake.
+- `relay_client.c`: calls into `direct.c` from send, receive (port-0 messages) and poll.
+- No relay (Go) change is needed. The relay tests gain one case proving that port-0 `DATA` between two members is forwarded unchanged.
+
+## In scope
+
+1. The path table, peer control messages, state machine and routing in `relay_client.c` (design 1–3, 5).
+2. The browser WebRTC path type (design 4).
+3. The API additions (design 7). Version 0.6.0.
+4. **Docs:**
+   - `relay-protocol.md`: a "Peer control messages" section (format, the port-0 convention, the fact that relays forward them unchanged).
+   - `integration.md`: how to turn direct paths on, the IP-exposure warning, and how the choice of STUN server works.
+   - README: one row or paragraph in the transport comparison.
+5. `examples/relay_peer.c` and the browser test page take a `--direct` option.
+
+## Out of scope
+
+- Native direct paths of any kind (follow-ups 1 and 2).
+- TURN, and the relay handing out ICE servers (follow-up 3).
+- Host migration, broadcast, join/leave notifications.
+- Any change to the relay's wire protocol or code beyond the test in design 8.
+
+## Tests
+
+Every test below must fail without the change.
+
+- **C unit tests (native, fake path ops, fake clock):**
+  - the message codec, including fragments, duplicates, reordering and stale `session` values;
+  - glare (both sides start at once, the lower address offers);
+  - retransmission and giving up after 8 sends;
+  - `NOPE` ends an attempt at once;
+  - promotion only after both directions are proven;
+  - demotion on `DOWN`, on a closed channel and on relay data from a `DIRECT` peer;
+  - backoff timing;
+  - routing (`vnet_sendto()` picks the channel only in `DIRECT`);
+  - the resource limits.
+- **Playwright Chromium, against a local relay:**
+  - Two pages with `direct` on, in one room: `vnet_peer_path()` reaches `DIRECT`, datagrams flow both ways, and the relay's `/stats` shows no further `DATA` forwarded between the pair after the switch.
+  - **Mixed room:** a WebSocket page, a WebTransport page and a native UDP peer. The two pages go direct with each other, both stay on the relay with the native peer, and every pair exchanges datagrams.
+  - **Path death:** a test hook stops one channel mid-stream. Both sides go back to the relay, and only datagrams sent within the detection window are lost (record the measured window).
+  - **Old client:** a 0.5.0 build in the room (built from the tag) keeps working, its `unroutable` count rises by the few `HELLO`s, and the new client gives up and stays on the relay.
+  - **Direct off on one side:** that side answers `NOPE`, and the other stays on the relay without waiting out the retransmissions.
+- **Firefox:** run the two-page test if Playwright's Firefox is available in the container; otherwise say so in the Outcome. Safari is not testable here.
+- **Datagram size (report only):** whether 1104-byte channel messages fragment in Chromium (and Firefox if available), from `getStats()` or packet counts.
+- **Load (report only):** a 6-page full mesh at 30 packets/s: CPU per page, time until all pairs are `DIRECT`.
+
+## Acceptance criteria
+
+- With `direct` on, two browsers in one room that can reach each other end up exchanging datagrams directly, with no game code changes beyond setting the option.
+- Pairs that cannot connect directly, and members without the feature, keep working over the relay exactly as before.
+- A direct path that dies falls back to the relay by itself.
+- The relay needs no upgrade.
+- The IP-exposure trade-off is documented where a game author will see it.
+
+## Open questions
+
+These need the user's decision before work starts.
+
+1. **Brief number.** 16 is the next free vnet number, but brief numbers are shared with Bit Riot's plan. Check it there.
+2. **Signalling route.** This brief proposes peer control messages over `DATA` to port 0, so deployed relays work unchanged. The alternative is a new relay frame type (`SIGNAL`, client type `0x08`, relay type `0x83`), announced in `ROOM`'s trailing bytes. It gives a clean, reliable channel on WebSocket and WebTransport, but needs a relay upgrade, needs the 64-byte WebTransport control-frame limit raised for that type, and the relay must only send it to members that announced support (an old WebTransport client would treat a longer frame as a protocol error). Recommendation: port 0.
+3. **Default STUN server.** The proposal defaults to `stun.cloudflare.com:3478` when the game names none. STUN reveals nothing about the game except the client's IP to Cloudflare, but a library that contacts a third party by default may surprise game authors. The alternative: no default, so without configured servers only LAN and open-NAT peers go direct. Recommendation: keep the default, document it, and make an empty list turn it off.
+4. **Off by default?** Because of the IP exposure (design 6), this brief makes direct paths opt-in. A game whose players are friends may want them on; a public matchmaking game may not. Confirm opt-in.
+5. **Should a member on the WebSocket fallback try at all?** It is on WebSocket because UDP failed, so ICE will usually fail too. Trying costs up to 8 relay messages and one peer connection. The proposal tries anyway, because some networks block UDP/443 (WebTransport) but not other UDP ports.
+
+## Follow-ups
+
+1. **Native↔native: UDP hole punching.** No WebRTC needed. A native context sends direct datagrams from its relay UDP socket, so the NAT mapping the relay sees is often the one the peer can use. It needs:
+   - a way to learn that public address: a minimal STUN binding client in C (RFC 8489, about 150 lines), or the relay telling each member its observed address (a relay change, and an anti-amplification question);
+   - a capability bit in `HELLO`, and `OFFER`/`ANSWER` bodies carrying addresses instead of SDP;
+   - authentication of direct datagrams (a per-pair key exchanged over signalling, and a MAC per datagram), since raw UDP has no DTLS fingerprint to pin.
+   This keeps vnet dependency-free and covers native games such as jfSW and Odamex.
+2. **Native↔browser: WebRTC in native builds.** Only libdatachannel is realistic. It is C++17, pulls in OpenSSL or mbedTLS, usrsctp and libjuice, and **starts its own threads**, which goes against vnet being "dependency-free" and "no threads". It would have to be a separate optional backend (`VNET_WITH_DATACHANNEL`, off by default), with its callbacks handing data to the game thread through a locked queue, and the SCTP send buffer shrunk (the UT2004 lesson). Do it only if a consumer needs native↔browser direct paths.
+3. **TURN, if ever needed.** Only if a consumer wants WebRTC-only operation without vnet's relay. The relay would hand out ICE servers (in `ROOM`'s trailing bytes or an HTTP endpoint), minting short-lived credentials for coturn (`use-auth-secret`, an HMAC it can compute itself) or Cloudflare's TURN (an API call with a key that must stay on the server). A self-contained option is to embed `pion/turn` (Go, MIT) in the relay binary. `vnet_ice_server` already has the fields.

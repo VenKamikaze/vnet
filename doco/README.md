@@ -18,6 +18,7 @@ Each brief (`NN-*.md`) is one implement → review → merge cycle. Brief number
 | 11 | [WebTransport datagrams](11-vnet-webtransport.md) | 10 | done |
 | 14 | [API polish and browser lifecycle](14-vnet-api-polish.md) (from the [design review](design-review.md)) | 11 | done |
 | 15 | [WebTransport drops datagrams sent in a burst](15-wt-datagram-bursts.md) (found by jfsw-browser, 13 Nov 2026) | 14 | done |
+| 16 | [Direct peer paths: WebRTC data channels between browsers](16-direct-peer-paths.md) (number to be checked against Bit Riot's plan) | 15 | proposed (draft) |
 
 **State (14 Nov 2026): brief 15 is done and merged into `claude` (CMake version 0.5.0, branch `vnet/15-wt-datagram-bursts`); `v0.5.0` tags the merge.** **State (29 Oct 2026):** 06, 10, 11 and 14 are done and merged into `claude` (14: merge eb1feeb, CMake version 0.4.0). Releases are tagged: `v0.1.0` (06), `v0.2.0` (10), `v0.3.0` (11), `v0.4.0` (14). Consumers pin a tag. No brief is open. CI (GitHub Actions) runs on pushes to `main`, `claude`, `vnet/**` and `fix/**`, and is green on all seven jobs; it never ran before 29 Oct because the workflow file was invalid YAML.
 
