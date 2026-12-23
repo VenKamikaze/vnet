@@ -105,7 +105,7 @@ The cost is that `DATA` is unreliable over UDP and WebTransport, so the signalli
   - `ACK`: acknowledges one `seq` (all its fragments).
   - `NOPE`: "no". The answer to a `HELLO` from a context that has direct paths turned off, has no path type in common, or is out of resources, so the other side stops at once instead of timing out. A context that refused for lack of resources sends its own `HELLO` once it has room.
   - `DOWN`: "I have stopped using the direct path with you" (see 5).
-- **Retransmission:** `OFFER`, `ANSWER`, `CANDIDATE` and `DOWN` are resent every 250 ms until acknowledged, at most 8 times. A `HELLO` is resent the same way until a `HELLO` or `NOPE` answers it. `NOPE` and `ACK` are never resent on their own; they are repeated when the message they answer arrives again. After 8 unanswered sends the attempt fails (`FAILED`).
+- **Retransmission:** `OFFER`, `ANSWER`, `CANDIDATE` and `DOWN` are resent every 250 ms until acknowledged, at most 8 times. A `HELLO` is resent the same way until a `HELLO` or `NOPE` answers it. `NOPE` and `ACK` are never resent on their own; they are repeated when the message they answer arrives again, but only so often per peer and in all: whatever a member sends counts against its own rate limit at the relay, and anyone in the room can send it messages. After 8 unanswered sends the attempt fails (`FAILED`).
 
 **Consent first.** An offer and its candidates contain the sender's IP address, so **neither side creates a peer connection, contacts a STUN server or sends an SDP until both have said `HELLO` for the same `session`**:
 
@@ -131,7 +131,7 @@ One `RTCPeerConnection` per peer, created from `EM_JS` code next to `relay_ws.c`
 
 - **Up:** an entry goes from `PROBING` to `DIRECT` only when the data channel is open **and** a datagram from that peer has arrived on it. Each side sends one empty channel message (ports 0) as soon as the channel opens, so both sides prove the path in both directions. Until then everything keeps going through the relay.
 - **Down:** when the connection's state becomes `disconnected`, `failed` or `closed`, or the channel closes, traffic goes back to the relay at once (the entry becomes `FAILED`) and a `DOWN` message is sent over the relay so the other side switches too.
-- **Silence:** browsers report `disconnected` within seconds of losing ICE consent, which is the main detector. In addition, if a peer in `DIRECT` is heard **through the relay** with ordinary data for more than 1 s, treat it as having switched back and demote too, even if no `DOWN` arrived.
+- **Silence:** browsers report `disconnected` within seconds of losing ICE consent, which is the main detector. In addition, if a peer in `DIRECT` is heard **through the relay** with ordinary data for more than 1 s (three datagrams or more, whatever arrives on the channel meanwhile), treat it as having switched back and demote too, even if no `DOWN` arrived.
 - **Retry (relay to direct):** this works the same whichever relay transport the member is on.
   - After a failed attempt, try again after 30 s, doubling up to 5 min, and only if there is still traffic with that peer. **Stop after 5 failed attempts in a row**: a NAT's behaviour rarely changes mid-game.
   - After a direct path that worked drops, make the first new attempt after 2 s, since a network handover is the usual cause. If the path had lasted less than 30 s, continue the previous backoff instead, so a flapping path does not reset it.
@@ -145,7 +145,7 @@ One `RTCPeerConnection` per peer, created from `EM_JS` code next to `relay_ws.c`
 ### 6. Security and privacy
 
 - **A direct path reveals IP addresses to other players.** Today the relay hides every member's address from the others. ICE candidates carry the member's public address (and browsers hide LAN addresses behind mDNS `.local` names). A player who learns another's address can flood their connection. That is the main reason direct paths are **opt-in** (see 7), and why the integration docs must say so plainly.
-- **What consent does and does not protect.** The `HELLO` exchange means a member with direct paths off never reveals its address, and never has an address sent to it. It does not protect a member who opted in from the others who did: anyone who joins the room with direct paths on can learn that member's address.
+- **What consent does and does not protect.** The `HELLO` exchange means a member with direct paths off never reveals its address, and nobody begins to send it one. (If its address belonged to a member that left in the middle of an attempt, it can get the rest of that attempt's messages, and ignores them.) It does not protect a member who opted in from the others who did: anyone who joins the room with direct paths on can learn that member's address.
 - **Who is on the other end.** The SDP arrives through the relay with a source address the relay filled in, and the SDP's DTLS fingerprint pins the certificate of the browser that sent it. So a channel can only belong to the member the relay vouched for, and its datagrams are tagged with that member's address. A member cannot use a direct path to pose as someone else.
 - **Encryption:** data channels are always encrypted (DTLS), which the relay's UDP path is not.
 - **Resource limits:** at most one peer connection per peer address (≤ 252), at most 16 attempts in `PROBING` at a time, and the per-attempt retransmit cap above. A `HELLO` flood from one member costs at most one connection.
@@ -295,7 +295,7 @@ Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one t
 
 ## Outcome
 
-*Written by the implementer, 23 Dec 2026, before the review.* Everything under In scope and Tests is there except the Firefox run (no Firefox in the container). Version 0.6.0.
+*Written by the implementer, 23 Dec 2026; updated the same day with the fixes from a first independent review ([below](#fixes-after-the-first-review)).* Everything under In scope and Tests is there except the Firefox run (no Firefox in the container). Version 0.6.0.
 
 ### What landed
 
@@ -303,7 +303,7 @@ Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one t
 - **`src/relay_client.c`**: hooks in send, in receive (port-0 frames), in poll, in the wait deadline, on `READY`, on failure and on destroy.
 - **API** as designed, plus validation: `vnet_create()` returns `VNET_EINVAL` for an ICE server that is not `stun:`/`stuns:` (so `turn:` is refused until there is a brief for it), for more than 8 servers, and for a URL over 255 characters or with spaces or control characters.
 - **Relay:** `-direct=on|off` (`VNET_RELAY_DIRECT`; any other value stops the start-up), `Config.BlockDirect`, `direct_blocked` in `/stats`. A blocked frame does not count as room traffic.
-- **Tests:** 59 C tests (`tests/test_direct.cpp`), 5 Go tests, `tests/browser/direct_browser.test.js` (53 checks, wired into `scripts/test-browser.sh`), `examples/direct_probe.c` for the latter, `--direct` and `--stun` in `examples/relay_peer.c` and the test page.
+- **Tests:** 80 C tests (`tests/test_direct.cpp`), 5 Go tests, `tests/browser/direct_browser.test.js` (53 checks, wired into `scripts/test-browser.sh`), `examples/direct_probe.c` for the latter, `--direct` and `--stun` in `examples/relay_peer.c` and the test page.
 - **The 0.5.0 member** of the browser test is `direct_probe.c` compiled against a build of the tag `v0.5.0`. `test-browser.sh` fetches the tag if the clone lacks it (CI checks out without tags). That fetch has not run in CI yet.
 
 ### Numbers
@@ -327,15 +327,44 @@ The five seconds are the browser's own detection time (`disconnected`), which th
 1. **Events are polled, not called back.** The ops table has `event()` instead of callbacks: JavaScript queues, `vnet_poll()` collects, as in `relay_wt.c`. Nothing can call into a destroyed context.
 2. **An attempt has a 15 s limit.** The brief only limits unanswered messages; an ICE check that never ends would have held one of the 16 places. Time a suspended page could not use does not count.
 3. **The proof is repeated:** every 250 ms while probing, and 8 times after `DIRECT`. The channel is unreliable, and one lost proof would leave one side on the relay.
-4. **"Heard through the relay for 1 s" starts after those 8 proofs,** because until then the peer may simply not have had one. A 2000-seed run of the lossy-room test had found paths torn down for that reason (12 of 2000 at 20 % loss). It also needs relay data that *goes on* for over 1 s: single stragglers do not add up, and direct datagrams do not cancel it. Otherwise a member that left the room but kept its channel could hold on to an address that already has a new owner.
+4. **"Heard through the relay for 1 s" starts after those 8 proofs,** because until then the peer may simply not have had one. A 2000-seed run of the lossy-room test had found paths torn down for that reason (12 of 2000 at 20 % loss). From then on it takes three datagrams through the relay, the last over 1 s after the first, at any distance and **whatever arrives on the channel**: a member that left the room but kept its channel must not be able to hold on to an address that has a new owner. (The first version let channel data cancel it, which allowed just that.) The new owner's first two datagrams are therefore still answered to the old one, and all those of its first second. An honest peer that is `DIRECT` sends nothing through the relay; should three stragglers end its path all the same, it is tried again by the usual rules.
 5. **"There is still traffic"** means a game datagram within the last 5 s.
 6. **`navigator.connection`'s `change`** counts only when `connection.type` changed. Chromium also fires it for every new bandwidth estimate, which would reset the backoff all the time. Where `type` is missing (desktop) only `online` is left.
 7. **A `HELLO(0)` within 10 s of the start of a session is ignored** as a late copy, so a new member at a reused address may wait for that long.
-8. **`REFUSED` survives `vnet_set_direct()` off and on;** the peer's `HELLO` lifts it, as designed.
+8. **`REFUSED` survives `vnet_set_direct()` off and on;** the peer's `HELLO` lifts it, **also one that comes while direct paths are off here** and gets a `NOPE`. (The first version did not, and two players who switched in the wrong order never tried again.) When both are on but have no path type in common, a `HELLO` does not lift it, or the two would ask and refuse each other for ever.
 9. **`set_direct(off)` answers an attempt in progress with a `NOPE`,** and a `DOWN` only if its channel was already open.
 10. **Limits per attempt:** 63 messages each way, 32 candidates sent, candidate lines up to 400 bytes, candidates in printable ASCII only.
 11. **Sending counts as traffic even if nobody is there.** A game that sends to an empty address uses up attempts on it (5, then no more). The `HELLO` of whoever joins there starts one regardless.
 12. **`relay_peer --direct`** accepts its messages in any order, and waits up to 5 s for the path before it sends them.
+13. **Answers are limited** (see `doco/relay-protocol.md`): at most one per peer in 125 ms and 40 a second for all peers, equally shared; separate budgets for `ACK`s; attempts that peers' `HELLO`s start: 16 at once, then one a second, on top of one per peer in 10 s.
+14. **A `HELLO` that comes too early for another attempt gets a `NOPE`,** and we ask that peer ourselves when the time has come. It used to be dropped, and after quick switching off and on the peer's retransmissions ran out unanswered.
+15. **An `ANSWER` or `CANDIDATE` nobody agreed to gets a `NOPE`,** as an `OFFER` does, so a sender that takes a new member for the old one stops. Only from a context with direct paths **on**: one that has them off must behave like 0.5.0 except for its answers to `HELLO` and `OFFER`.
+16. **A description must have exactly one `m=` line, and that `m=application`;** otherwise the attempt ends with a `NOPE` and the browser never sees it. An offer of audio or video would otherwise make it set up media.
+
+### Fixes after the first review
+
+The review found three serious bugs, each with a proof. All three are fixed, with tests that fail without the fix.
+
+1. **Every hostile `HELLO` or `OFFER` drew an answer,** also from contexts with direct paths off, and the answers used up the victim's own rate limit at the relay. Now limited (deviation 13). Repeated with a real relay at its default limits, a host and a guest that send each other game datagrams for 21 s, and attackers at 580 `HELLO`/s each:
+
+   | host sends | attackers | version | the guest got | host's frames dropped by the relay |
+   |---|---|---|---|---|
+   | 60/s | 0 or 3 | 0.5.0 | 1260 of 1260 | 0 |
+   | 60/s | 3 | before the fix | 1008 (20 % lost) | 22801 |
+   | 60/s | 10 | before the fix | 744 (41 % lost) | 57597 |
+   | 60/s | 3 or 10 | fixed; direct off, on in a native build, and on with a fake browser | 1260 | 0 |
+   | 540/s | 3 | before the fix | 7902 of about 11340 (30 % lost) | 32403 |
+   | 540/s | 10 | fixed | 11341 | 0 |
+
+   What remains: many members acting together can still make a context send up to about 90 small frames a second (40 answers, 40 `ACK`s, 8 `HELLO`s), plus the offers and candidates of one attempt a second if they agree to it and then acknowledge nothing. That can matter for a host that is itself close to the relay's 600 a second. The full amount takes ten members or more. They can also delay other members' direct paths, but not prevent them: everybody gets a turn.
+2. **Two players who switched off and on in the wrong order never went direct again** (deviation 8). The test goes through every order of up to six switches of two players that ends with both on, with six different pauses and with one or both talking: direct again after 32.1 s at the worst (an attempt fell between two switches, so the 30 s backoff applied).
+3. **A member that left but kept its channel could hold a reused address** as long as the new owner sent less than once a second (deviation 4). Tested with new owners that send every 0.1, 1.5, 2, 10 and 60 s, and that are old, native or have direct paths off. In the review's scenario (one datagram every 2 s for ten minutes, the old member talking all the time) 2 of 300 replies go to the old member instead of all 300.
+
+Also: the description check (deviation 16), what the documents say about a player who has direct paths off, and tests for the timers and other mutations that had survived. Writing those tests showed that new `HELLO`s could overtake peers that had been told to wait; that is fixed too.
+
+The 2000-seed run of the lossy-room test (20 % loss) was repeated: 1 seed of 2000 is not direct in time, the same one as before (484, all `HELLO`s of an attempt lost). 300 seeds of the review's own soak test (15 % loss, connections cut at random): all recover.
+
+**Tests that were changed.** Only tests of this brief. `APeerHeardThroughTheRelayForASecondHasSwitchedBack` demanded that a direct datagram cancels what was heard through the relay, which is bug 3; it now demands the opposite. `NoRetryWithoutTraffic` allows for the one `NOPE` of deviation 15. In others the fake descriptions got an `m=` line, and time passes between repeated messages.
 
 ### Mutations
 
@@ -359,6 +388,16 @@ Each applied to a copy, tests run, never committed.
 | browser: routing always through the relay | `pair` (`/stats` shows the frames) |
 | browser: no candidates sent; ordered channel; messages do not wake | `pair`; `pair`; `wake` |
 | browser: close and state events ignored | first **survived** (`death` passes because the next send fails); the scenario `quiet` was added and catches it |
+| *after the first review:* | |
+| no limit per peer; no equal share; each kind of answer (`NOPE` to a `HELLO`, to an ended session, for lack of room, to an unagreed message; `HELLO` again; `ACK` again; first `ACK`) sent without the limit | 1 to 4 each |
+| `ACK`s limited too much (no budget of their own) | 3 |
+| attempts by `HELLO` without the limit for all; no turns among those who wait; new ones overtake them; the 10 s ignored | 1 or 2; 1; 1; 4 |
+| `REFUSED` not lifted by a `HELLO` while off; lifted while on; lifted by `vnet_set_direct()`; kept when put off; `ended` not set when refused | 3; 1; 1; 1; 1 |
+| channel data cancels the relay evidence; one datagram is enough; no minimum time; counted before the proofs | 2; 1; 1; 1 |
+| description not checked; several, no, or any `m=` line accepted; `\r` not a line end; `m=` found inside a line | 1 each |
+| off answers `ANSWER` and `CANDIDATE`; on does not | 1; 1 |
+| next-due without: description, candidate, `DOWN`, proof (probing), proof (direct), deadline, `HELLO`, idle frame, the 10 s | 1 to 3 each |
+| idle frame retried at once, or not after 1 s; no `DOWN` after a failed attempt with an open channel; one without; message taken before `OPEN` | 1; 1; 1; 1; 1 |
 | a fragment that arrives twice replaces the first copy | **survives:** no visible difference, both come from the same sender |
 
 ### Test runs

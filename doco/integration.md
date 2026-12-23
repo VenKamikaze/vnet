@@ -146,7 +146,7 @@ Nothing else changes: the same addresses, the same calls, the same size limit. v
 
 - Leave it off unless the player has agreed. A good setting says what it does: *"Allow direct connections (faster; shares your IP address with other players)"*.
 - Apply a change at once with `vnet_set_direct(v, VNET_DIRECT_OFF)` or `(v, VNET_DIRECT_AUTO)`; no reconnect is needed.
-- A player who has it off never reveals an address, and is never sent one.
+- A player who has it off never reveals an address, and nobody starts sending them one. (One case is left: the relay gives the address of a player who leaves to the next one who joins, and does not tell the others. Someone who was just setting up a path with the player who left can send the newcomer the rest of its messages, for a few seconds. The newcomer's vnet throws them away.)
 
 **It contacts a third party.** To find out its public address a browser asks a STUN server, which therefore learns the player's IP address (and nothing about the game). The default is Cloudflare's, `VNET_DEFAULT_STUN`. It is contacted only when direct paths are on **and** another player in the room has agreed to one. To choose:
 

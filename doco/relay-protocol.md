@@ -174,7 +174,7 @@ At most 1100 bytes, all integers big-endian:
 | 3 | `ANSWER` | the SDP as the browser made it | higher member only |
 | 4 | `CANDIDATE` | one ICE candidate line; empty: no more | |
 | 5 | `ACK` | empty | acknowledges one `seq`, all its fragments |
-| 6 | `NOPE` | empty | "no": off here, no capability in common, no resources, or an `OFFER` nobody agreed to |
+| 6 | `NOPE` | empty | "no": off here, no capability in common, no resources, not yet (see below), or a message of a session nobody agreed to |
 | 7 | `DOWN` | empty | "I have stopped using this session's path" |
 
 ### Exchange
@@ -189,10 +189,13 @@ OFFER(S)            -->  <-- ACK
 CANDIDATE(S)        <-> each way, each with its ACK
 ```
 
-- **Neither side makes a peer connection, contacts a STUN server or sends an SDP or a candidate before both have sent `HELLO` for the same session**, because those reveal its IP address. An `OFFER` for a session the receiver has not agreed to gets a `NOPE` and has no other effect; an `ANSWER` or `CANDIDATE` gets nothing.
-- `OFFER`, `ANSWER`, `CANDIDATE` and `DOWN` are repeated every 250 ms until acknowledged, 8 times in all; a `HELLO` until a `HELLO` or `NOPE` answers it. `ACK` and `NOPE` are sent again when the message they answer comes again. A `CANDIDATE` that overtakes the description is not acknowledged, so it comes again.
+- **Neither side makes a peer connection, contacts a STUN server or sends an SDP or a candidate before both have sent `HELLO` for the same session**, because those reveal its IP address. An `OFFER` for a session the receiver has not agreed to gets a `NOPE` and has no other effect. An `ANSWER` or `CANDIDATE` gets the same from a member that has direct paths on, and nothing from one that has them off.
+- `OFFER`, `ANSWER`, `CANDIDATE` and `DOWN` are repeated every 250 ms until acknowledged, 8 times in all; a `HELLO` until a `HELLO` or `NOPE` answers it. `ACK` and `NOPE` are sent again when the message they answer comes again, within the limits below. A `CANDIDATE` that overtakes the description is not acknowledged, so it comes again.
 - A `HELLO` with a new session closes whatever connection was held for that address: it was given up, or the address has a new owner.
-- A `NOPE` ends the attempt. The refused member does not ask again until it gets a `HELLO`.
+- A `NOPE` ends the attempt. The refused member does not ask again until it gets a `HELLO`. A member that has direct paths off answers that `HELLO` with a `NOPE` and must remember it: when it turns them on, it is the one that has to ask.
+- **Answers are limited**, because every frame a member sends counts against its own rate limit at the relay, and anyone in the room can send it messages. vnet answers what a peer can repeat at will at most every 125 ms per peer, and 40 times a second in all, shared equally among the peers that are asking. `ACK`s have budgets on top of that (256 first ones and 32 repeats at once, then 20 of each a second). An implementation needs limits of this kind; a peer that repeats every 250 ms must still get an answer to one of its 8 tries.
+- A `HELLO` starts at most one attempt per peer in 10 s, and those of all peers together 16 at once and then one a second. One that comes too early gets a `NOPE`, and the member asks that peer itself as soon as it may.
+- A description that has an `m=` line other than one `m=application` ends the attempt with a `NOPE`; the browser never sees it.
 
 ### On the channel
 
