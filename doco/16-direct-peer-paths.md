@@ -313,7 +313,7 @@ Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one t
 - **`src/relay_client.c`**: hooks in send, in receive (port-0 frames), in poll, in the wait deadline, on `READY`, on failure and on destroy.
 - **API** as designed, plus validation: `vnet_create()` returns `VNET_EINVAL` for an ICE server that is not `stun:`/`stuns:` (so `turn:` is refused until there is a brief for it), for more than 8 servers, and for a URL over 255 characters or with spaces or control characters.
 - **Relay:** `-direct=on|off` (`VNET_RELAY_DIRECT`; any other value stops the start-up), `Config.BlockDirect`, `direct_blocked` in `/stats`. A blocked frame does not count as room traffic.
-- **Tests:** 94 C tests (`tests/test_direct.cpp`), 5 Go tests, `tests/browser/direct_browser.test.js` (78 checks, wired into `scripts/test-browser.sh`), `examples/direct_probe.c` for the latter, `--direct` and `--stun` in `examples/relay_peer.c` and the test page.
+- **Tests:** 96 C tests (`tests/test_direct.cpp`), 5 Go tests, `tests/browser/direct_browser.test.js` (78 checks, wired into `scripts/test-browser.sh`), `examples/direct_probe.c` for the latter, `--direct` and `--stun` in `examples/relay_peer.c` and the test page.
 - **The 0.5.0 member** of the browser test is `direct_probe.c` compiled against a build of the tag `v0.5.0`. `test-browser.sh` fetches the tag if the clone lacks it (CI checks out without tags). That fetch has not run in CI yet.
 
 ### Numbers
@@ -329,7 +329,7 @@ Chromium 158 (headless, Playwright), all on one machine, so these say nothing ab
 | The block lifted after 3 s (these 2, and 3 of the 8) | direct again after 0.60 to 0.67 s, same connection |
 | Pings, when nothing else is sent | 5 packets and about 370 bytes a second in each direction per path, everything below WebRTC's own headers included |
 | Full datagram (1104 bytes on the channel): fragmented? | **No.** A one-way run: 100 messages, 100 packets of 1154 bytes. 1160-byte messages still take one packet each, 1170-byte ones two. In the test: 156 messages, 172 packets (with acknowledgements and STUN checks), 1138 bytes per message. No cap needed |
-| 6-page full mesh, 30 datagrams/s to each other | all 15 pairs `DIRECT` 163 and 195 ms (two runs) after the last page was in its room; nothing missing |
+| 6-page full mesh, 30 datagrams/s to each other | all 15 pairs `DIRECT` 163 to 278 ms (three runs, the slowest beside other work) after the last page was in its room; nothing missing |
 | CPU of that mesh, per page (renderer process only, 2 runs) | sending: 4.9 % and 5.4 %, against 4.9 % and 5.2 % through the relay of a core. Not sending, so pings only: 3.3 % and 3.4 %, against 2.8 % and 2.6 % on the relay (the page's own loop), and 25 packets/s, 1.9 KB/s sent for its 5 paths |
 | Room-idle frame with `-room-idle 75s` | 4 frames from 2 pages in 150 s; the room expired once the pages stopped sending |
 | Memory | 46 KB per relay context (on or off), 31 KB more per attempt in progress (at most 16), freed when it ends |
@@ -377,7 +377,7 @@ Also: the description check (deviation 16), what the documents say about a playe
 
 The 2000-seed run of the lossy-room test (20 % loss) was repeated: 1 seed of 2000 is not direct in time, the same one as before (484, all `HELLO`s of an attempt lost). 300 seeds of the review's own soak test (15 % loss, connections cut at random): all recover.
 
-**Tests that were changed.** Only tests of this brief. `APeerHeardThroughTheRelayForASecondHasSwitchedBack` demanded that a direct datagram cancels what was heard through the relay, which is bug 3; it now demands the opposite. `NoRetryWithoutTraffic` allows for the one `NOPE` of deviation 15. In others the fake descriptions got an `m=` line, and time passes between repeated messages.
+**Tests that were changed.** Only tests of this brief. `APeerHeardThroughTheRelayForASecondHasSwitchedBack` demanded that a direct datagram cancels what was heard through the relay, which is bug 3; it now demands the opposite, and since the ping also that a peer which says it does not hear us is not torn down. With the ping, peers with an open channel ping in the tests' `Run()`, and tests that counted proofs or looked for "nothing due" on an open path were adapted. `NoRetryWithoutTraffic` allows for the one `NOPE` of deviation 15. In others the fake descriptions got an `m=` line, and time passes between repeated messages.
 
 ### The ping
 
@@ -436,10 +436,11 @@ Each applied to a copy, tests run, never committed.
 
 ### Test runs
 
-- CTest (Debug, GCC, `-Werror`): 335 of 335, one of them skipped (`UdpFamily.Ipv6LoopbackRoundTrip`, no `::1` here). The same with Clang (Release) and with `-fsanitize=address,undefined`.
+- CTest (Debug, GCC, `-Werror`): 372 of 372, one of them skipped (`UdpFamily.Ipv6LoopbackRoundTrip`, no `::1` here). The same with Clang (Release) and with `-fsanitize=address,undefined`.
 - `go vet`, `gofmt`, `go test -race ./...`: pass.
-- `scripts/test-browser.sh`: exit 0; 217 checks, 0 failed (WebSocket 20, WebTransport 62, wake 36, bursts 46, direct paths 53). An earlier full run failed one check of the new test that was too strict (exactly 8 `unroutable`; 7 is right when the page asks before the old member is there); it now accepts 1 to 8. Five of the scenarios were then repeated 3 times without a failure.
-- No existing test was changed.
+- `scripts/test-browser.sh`: exit 0; 242 checks, 0 failed (WebSocket 20, WebTransport 62, wake 36, bursts 46, direct paths 78).
+- On the way: one run of the first version failed a check of the new browser test that was too strict (exactly 8 `unroutable`; 7 is right when the page asks before the old member is there; it now accepts 1 to 8). The flood test ran into the 60 s limit of CTest with the sanitizers; it now sends fewer messages, and the long test of `vnet_set_direct()` was split in three.
+- No test from before this brief was changed. (Those of this brief that were: [above](#fixes-after-the-first-review).)
 
 ### Not tested
 
