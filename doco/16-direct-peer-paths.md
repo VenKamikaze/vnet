@@ -3,7 +3,7 @@
 - **Repo:** `VenKamikaze/vnet`
 - **Branch:** `vnet/16-direct-peer-paths`, from `claude`
 - **Depends on:** 15
-- **Status:** ready to start, not started (drafted 21 Dec 2026; design decisions settled by the user 23 Dec 2026, see [Decisions](#decisions)).
+- **Status:** in progress (drafted 21 Dec 2026; design decisions settled by the user 23 Dec 2026, see [Decisions](#decisions)).
 
 ## Goal
 

@@ -26,13 +26,13 @@ As a subdirectory or with `FetchContent` (use `GIT_REPOSITORY`; archive download
 include(FetchContent)
 FetchContent_Declare(vnet
     GIT_REPOSITORY https://github.com/VenKamikaze/vnet.git
-    GIT_TAG        v0.5.0)          # pin a release tag or commit
+    GIT_TAG        v0.6.0)          # pin a release tag or commit
 FetchContent_MakeAvailable(vnet)
 
 target_link_libraries(mygame PRIVATE vnet::vnet)
 ```
 
-Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
+Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
 
 Or install it and use `find_package`:
 
@@ -142,6 +142,20 @@ printf("connected over %s\n", st.transport);              /* "relay-wt" or "rela
 ```
 
 `relay_wt` names the WebTransport URL when it differs from the one derived from `relay` (another port, or a `ws://` development relay); `relay_cert_sha256` pins a development certificate (leave it NULL in production); `wt_timeout_ms` is how long WebTransport gets before the WebSocket is tried (default 3 s). The fallback happens only before the room is entered: after `READY` the transport never changes (a lost session is `VNET_ECLOSED`, as before). Native builds return `VNET_ENOTSUP` for `RELAY_WT`, and `RELAY_AUTO` there means `RELAY_UDP`: give the relay's UDP address in `relay_udp` (or in `relay`, if it has no `scheme://`), so one `vnet_config` with both `relay` (the URL) and `relay_udp` (`host:port`) serves every build. `vnet_config.wake` is called from the browser event that queued a frame, so a hidden tab can poll from events (see [`doco/integration.md`](doco/integration.md#hidden-browser-tabs)). Operating the WebTransport endpoint (certificates, firewall, Docker) is in [`relay/README.md`](relay/README.md#webtransport-http3-datagrams).
+
+### Direct paths between browsers
+
+With `vnet_config.direct = VNET_DIRECT_AUTO`, two browser players of a room who both have it on exchange their datagrams over a WebRTC data channel, without the relay, whenever their networks allow it. It is faster and takes load off the relay, needs no relay upgrade and no change to the game, and falls back to the relay by itself. All other pairs (native members, older versions, networks that block UDP) stay on the relay in the same room.
+
+| | Through the relay | Direct (`vnet_config.direct`) |
+|---|---|---|
+| Between | all members | two browsers that both turned it on |
+| Path | up to the relay and down again | straight to the other player |
+| Semantics | those of the transport, above | unreliable datagrams of the same size |
+| Encryption | as the transport, up to the relay | end to end (DTLS) |
+| **Who learns a player's IP address** | the relay | **every player in the room who has it on**, and a STUN server (by default Cloudflare's) |
+
+**It is off by default because of the last row.** Offer it as a setting the player understands; see [`doco/integration.md`](doco/integration.md#direct-paths-between-players). An operator can forbid it with the relay's `-direct=off`.
 
 ## Testing under bad network conditions
 
