@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "direct.h"
 #include "vnet_internal.h"
 
 #include <stdio.h>
@@ -138,9 +139,15 @@ static vnet *create(const vnet_config *cfg_in, int *err, const relay_transport_o
 
     // Relay backends time their handshake from creation: they need the clock
     // during init. (Loopback installs its virtual clock in its own init.)
-    if (!v->clock && (ops || cfg.backend == VNET_BACKEND_RELAY_UDP || cfg.backend == VNET_BACKEND_RELAY_WS ||
-                      cfg.backend == VNET_BACKEND_RELAY_WT || cfg.backend == VNET_BACKEND_RELAY_AUTO))
-        v->clock = vnet__system_clock;
+    int is_relay = ops || cfg.backend == VNET_BACKEND_RELAY_UDP || cfg.backend == VNET_BACKEND_RELAY_WS ||
+                   cfg.backend == VNET_BACKEND_RELAY_WT || cfg.backend == VNET_BACKEND_RELAY_AUTO;
+    if (!v->clock && is_relay) v->clock = vnet__system_clock;
+    rc = is_relay ? vnet__direct_check_config(&cfg) : cfg.direct == VNET_DIRECT_OFF ? VNET_OK : VNET_EINVAL;
+    if (rc != VNET_OK) {
+        vnet__logf(v, VNET_LOG_ERROR, "bad `direct` or `ice_servers` (direct paths need a relay backend, and ICE "
+                                      "servers are \"stun:host:port\")");
+        goto fail;
+    }
     if (ops) {  // test seam: a relay backend over the caller's transport
         owns_tp = 0;  // vnet__relay_init destroys it itself on failure
         if (fb) rc = vnet__relay_init_fallback(v, &cfg, ops, tp, fb->primary_timeout_ms, fb->fn, fb->arg, fb->arg_len);
@@ -295,6 +302,24 @@ int vnet_status(vnet *v, vnet_status_info *out) {
     out->transport = v->be->name;
     if (v->be->status) return v->be->status(v, out);
     return out->state;
+}
+
+int vnet_peer_path(vnet *v, const vnet_addr *peer) {
+    if (!v || !peer) return VNET_EINVAL;
+    vnet_direct *d = vnet__relay_direct(v);
+    if (!d) return VNET_ENOTSUP;
+    if (peer->family != VNET_AF_IPV4) return VNET_EINVAL;
+    if (peer->bytes[0] != 10 || peer->bytes[1] != 0 || peer->bytes[2] != 0) return VNET_PATH_RELAY;
+    return vnet__direct_path(d, peer->bytes[3]);
+}
+
+int vnet_set_direct(vnet *v, int direct) {
+    if (!v) return VNET_EINVAL;
+    vnet_direct *d = vnet__relay_direct(v);
+    if (!d) return VNET_ENOTSUP;
+    if (direct != VNET_DIRECT_OFF && direct != VNET_DIRECT_AUTO) return VNET_EINVAL;
+    vnet__direct_set(d, direct, vnet__now(v));
+    return VNET_OK;
 }
 
 void vnet_get_stats(const vnet *v, vnet_stats *out) {

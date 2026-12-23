@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(vnet
-    VERSION 0.5.0
+    VERSION 0.6.0
     DESCRIPTION "Virtual UDP for games: a small non-blocking datagram API with pluggable backends"
     LANGUAGES C)
 
@@ -34,6 +34,8 @@ include(GNUInstallDirs)
 
 add_library(vnet STATIC
     src/addr.c
+    src/direct.c
+    src/direct_rtc.c
     src/impair.c
     src/loopback.c
     src/random.c
@@ -68,8 +70,9 @@ endif()
 if(EMSCRIPTEN)
     # The browser WebSocket transport (VNET_BACKEND_RELAY_WS) uses Emscripten's
     # <emscripten/websocket.h>. It needs no ports. The WebTransport transport
-    # (VNET_BACKEND_RELAY_WT / _AUTO) is EM_JS code inside relay_wt.c: no extra
-    # library, flag or file.
+    # (VNET_BACKEND_RELAY_WT / _AUTO) and the WebRTC data channels of direct
+    # paths are EM_JS code inside relay_wt.c and direct_rtc.c: no extra library,
+    # flag or file.
     target_link_libraries(vnet PUBLIC websocket.js)
 endif()
 

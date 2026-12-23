@@ -40,8 +40,10 @@ add_executable(vnet_tests
     test_relay_fallback.cpp
     test_api_polish.cpp
     test_inbox.cpp
+    test_direct.cpp
     test_util.h
-    relay_test_util.h)
+    relay_test_util.h
+    direct_test_util.h)
 target_link_libraries(vnet_tests PRIVATE vnet GTest::gtest GTest::gtest_main)
 # The relay tests look at the protocol constants and the internal test seam.
 target_include_directories(vnet_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
