@@ -10,6 +10,7 @@ extern "C" {
 #include "direct.h"
 }
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <map>

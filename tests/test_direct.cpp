@@ -5,6 +5,9 @@
 // contexts find each other through a small in-memory room.
 #include "direct_test_util.h"
 
+#include <algorithm>
+#include <cstdio>
+
 extern unsigned long g_alloc_calls;
 
 namespace {
