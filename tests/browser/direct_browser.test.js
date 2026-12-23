@@ -363,6 +363,88 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
+  // The path goes silent without a word: what a page sends on its channel is
+  // lost (as if by a firewall), in one direction or in both, and then not.
+  async silent({ browser, origin }, t) {
+    const relay = await startRelay();
+    const args = ['--interval', '20'];
+    const mute = (p) => p.page.evaluate(() => { window.__pcs[0].__dc.send = () => {}; });
+    const unmute = (p) => p.page.evaluate(() => { delete window.__pcs[0].__dc.send; });
+    for (const [what, ma, mb] of [['a to b', 1, 0], ['b to a', 0, 1], ['both ways', 1, 1]]) {
+      const a = await openProbe(browser, origin, relay, null, { args });
+      const b = await openProbe(browser, origin, relay, await a.room(), { args });
+      await Promise.all([a.direct(2), b.direct(1)]);
+      await sleep(1500);
+      const s0 = [await a.state(), await b.state()];
+      const t0 = Date.now();
+      await Promise.all([ma && mute(a), mb && mute(b)]);
+      await Promise.all([a.until(2, 'off the path', (x) => x.path !== 'direct', 5000), b.until(1, 'off the path', (x) => x.path !== 'direct', 5000)]);
+      const ms = Date.now() - t0;
+      await sleep(500);
+      const s1 = [await a.state(), await b.state()];
+      const lost = [s1[1].peers[1].missing - s0[1].peers[1].missing, s1[0].peers[2].missing - s0[0].peers[2].missing];
+      console.log(`        report: silence ${what}: both on the relay after ${ms} ms; lost ${lost[0]} (a to b) and ${lost[1]} (b to a) at 50/s`);
+      check(ms > 700 && ms < 2000, `${t}: ${what}: both sides send through the relay again after about a second`);
+      check(lost[0] <= (ma ? 90 : 5) && lost[1] <= (mb ? 90 : 5), `${t}: ${what}: only what was sent until then is lost`);
+      check(s1[0].peers[2].path === 'probing' && s1[1].peers[1].path === 'probing', `${t}: ${what}: the path is kept`);
+      check((await arrivals(a, 2, 1000)) > 40 && (await arrivals(b, 1, 1000)) > 40, `${t}: ${what}: datagrams arrive both ways`);
+      await Promise.all([ma && unmute(a), mb && unmute(b)]);
+      await Promise.all([a.direct(2, 5000), b.direct(1, 5000)]);
+      const s2 = [await a.state(), await b.state()];
+      check(s2.every((x) => x.stats.direct_up === 1 && x.stats.direct_down === 0) && (await a.pcs()) === 1 && (await b.pcs()) === 1,
+        `${t}: ${what}: when it works again it is used again, with the same connection`);
+      noErrors(t, a, b);
+      await close(a, b);
+    }
+    relay.child.kill('SIGTERM');
+  },
+  // A page that stands still for a while (a level loads).
+  async stall({ browser, origin }, t) {
+    const relay = await startRelay();
+    const args = ['--interval', '20'];
+    const a = await openProbe(browser, origin, relay, null, { args });
+    const b = await openProbe(browser, origin, relay, await a.room(), { args });
+    await Promise.all([a.direct(2), b.direct(1)]);
+    await sleep(1500);
+    const m0 = (await b.state()).peers[1].missing;
+    const stalled = b.page.evaluate(() => { const end = Date.now() + 3000; while (Date.now() < end); });
+    await a.until(2, 'off the path', (x) => x.path !== 'direct', 2500);
+    check(true, `${t}: the peer of a page that stands still sends through the relay`);
+    await stalled;
+    await Promise.all([a.direct(2, 3000), b.direct(1, 3000)]);
+    await sleep(500);
+    const [sa, sb] = [await a.state(), await b.state()];
+    check(sa.stats.direct_down === 0 && sb.stats.direct_down === 0 && (await a.pcs()) === 1, `${t}: then the same path is used again`);
+    console.log(`        report: ${sb.peers[1].missing - m0} datagrams of 50/s lost by a stall of 3 s`);
+    noErrors(t, a, b);
+    await close(a, b);
+    relay.child.kill('SIGTERM');
+  },
+  // Like a page in the background whose game does not use the wake callback: no
+  // animation frames, one timer a second. (Headless Chromium never hides a page.)
+  async background({ browser, origin }, t) {
+    const relay = await startRelay();
+    const a = await openProbe(browser, origin, relay, null);
+    const b = await openProbe(browser, origin, relay, await a.room());
+    await Promise.all([a.direct(2), b.direct(1)]);
+    await sleep(500);
+    await b.page.evaluate(() => {
+      window.__raf = window.requestAnimationFrame;
+      window.requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 1000);
+    });
+    let direct = 0;
+    for (let i = 0; i < 100; i++) { direct += (await a.state()).peers[2].path === 'direct'; await sleep(100); }
+    await b.page.evaluate(() => { window.requestAnimationFrame = window.__raf; });
+    await Promise.all([a.direct(2, 15000), b.direct(1, 15000)]);
+    await sleep(500);
+    const [sa, sb] = [await a.state(), await b.state()];
+    console.log(`        report: the path to a page that polls once a second: direct ${direct} % of 10 s`);
+    check(sa.stats.direct_down === 0 && sb.stats.direct_down === 0 && (await a.pcs()) === 1, `${t}: the path survives a page that polls once a second`);
+    check(sa.peers[2].missing <= 3 && sb.peers[1].missing <= 3, `${t}: and no datagram is lost (${sa.peers[2].missing}, ${sb.peers[1].missing})`);
+    noErrors(t, a, b);
+    await close(a, b);
+    relay.child.kill('SIGTERM');
+  },
   async wake({ browser, origin }, t) {
     const relay = await startRelay();
     const a = await openProbe(browser, origin, relay, null);
@@ -372,6 +454,12 @@ const scenarios = {
     await sleep(500);
     const g = await arrivals(b, 1, 2000);
     check(g > 40, `${t}: with its loop frozen, a page is woken by datagrams on a direct path (${g} in 2 s)`);
+    // Nobody sends any more. The pings of the other page keep it awake, and so its own come.
+    await a.cmd('stop');
+    await sleep(500);
+    let left = false;
+    for (let i = 0; i < 60; i++) { left = left || (await a.state()).peers[2].path !== 'direct'; await sleep(50); }
+    check(!left, `${t}: pings alone keep a page awake whose loop is frozen, and the path in use`);
     noErrors(t, a, b);
     await close(a, b);
     relay.child.kill('SIGTERM');

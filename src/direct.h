@@ -44,8 +44,20 @@
 #define DIRECT_STARTS 16                // and those of all peers together this many,
 #define DIRECT_START_EVERY_MS 1000u     // plus one in this time
 #define DIRECT_TRAFFIC_MS 5000u         // "there is still traffic": a game datagram this recently
-#define DIRECT_RELAY_HEARD_MS 1000u     // ordinary data through the relay for longer than this,
-#define DIRECT_RELAY_HEARD_MIN 3        // and at least this many datagrams: the peer has switched back
+// While a path is up (see "a path that goes silent" in direct.c)
+#define DIRECT_PING_MS 200u             // a ping when nothing else has gone out for this long
+#define DIRECT_SILENT_MS 1100u          // five pings in a row are missing: send through the relay
+#define DIRECT_QUIET_MS 450u            // two pings are missing, and the peer uses the relay: likewise, and
+#define DIRECT_DOUBT_MS 500u            // for this long do not believe that it hears us
+#define DIRECT_SILENT_DROP_MS 15000u    // give the path up
+#define DIRECT_HOLD_MS 500u             // heard again for this long, and still: back to the direct path,
+#define DIRECT_HOLD_DOUBLINGS 4         // twice as long after each further silence, up to 8 s
+#define DIRECT_STALL_MS 250u            // time between two polls beyond this is our own silence
+// Datagrams through the relay although the peer says that it hears us directly
+#define DIRECT_RELAY_HEARD_MS 500u      // count at most one in this time;
+#define DIRECT_RELAY_HEARD_MIN 3        // this many: the address has a new owner
+#define DIRECT_TAIL_MS 1000u            // none this soon after switching to the path,
+#define DIRECT_TAILS 4                  // but only the first few times
 // Limits on what other members can make us send (it counts against our own rate
 // limit at the relay). An honest peer repeats a message every DIRECT_RESEND_MS.
 #define DIRECT_ANSWER_MS 125u           // between two answers to one peer,
@@ -62,7 +74,10 @@
 #define DIRECT_ICE_URL_MAX 255
 
 // ---- channel messages: dst_port[2] src_port[2] payload
+// Both ports 0: no datagram. Without payload: the proof, while PROBING. Else a
+// ping, whose first byte is a set of flags (ignore other bits, further bytes).
 #define DIRECT_CHAN_HDR 4
+#define DIRECT_PING_HEARING 0x01  // "I hear you on this channel"
 #define DIRECT_CHAN_MAX (DIRECT_CHAN_HDR + VNET_MAX_DATAGRAM)
 
 // What a peer connection reports. Events are queued by the implementation and

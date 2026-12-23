@@ -69,14 +69,28 @@ typedef struct path {
     uint8_t remote_set;  // the other side's description has been given to the connection
     uint8_t desc_made;   // our own description exists
     uint8_t hellos;      // sends of our HELLO
-    uint8_t proofs;      // sends of the empty channel message
-    uint8_t heard;       // datagrams that came through the relay although we are DIRECT, from heard_since on
     int pc;              // 0: none
     uint32_t session;    // 0: we asked the lower member for an attempt and wait for its HELLO
     uint16_t next_seq;
     uint64_t rx_done;    // bit per seq taken from the other side
-    uint64_t started, deadline, hello_next, proof_next, up_since, heard_since;
+    uint64_t started, deadline, hello_next, proof_next;
     attempt *att;        // PROBING only
+
+    // The path (DIRECT); see "a path that goes silent".
+    uint8_t routed;      // datagrams go this way
+    uint8_t hearing;     // we hear the peer
+    uint8_t peer_hears;  // it hears us: what it said last
+    uint8_t silences;    // how often we stopped hearing it, lately
+    uint8_t tails;       // how often we switched to the path, up to DIRECT_TAILS
+    uint8_t relay_seen;  // a datagram came through the relay although we are `routed`
+    uint8_t heard;       // times that happened while the peer said it hears us
+    uint64_t up_since;
+    uint64_t last_in, last_out;  // the last message on the channel
+    uint64_t good_since;     // not `hearing`: heard again since (0: not yet)
+    uint64_t hearing_since;
+    uint64_t paused_at;      // not `routed` since
+    uint64_t tail_until, count_next;  // relay_seen is not set before these
+    uint64_t doubt_until;    // peer_hears is not set before this
 
     uint32_t ended;      // the last session that ended, so that a late message does not revive it
 
@@ -246,7 +260,8 @@ static void teardown(vnet_direct *d, path *p) {
     p->pc = 0;
     p->att = NULL;
     p->session = 0;
-    p->agreed = p->open = p->remote_set = p->desc_made = p->hellos = p->proofs = p->heard = 0;
+    p->agreed = p->open = p->remote_set = p->desc_made = p->hellos = 0;
+    p->routed = p->hearing = p->peer_hears = p->silences = p->tails = p->relay_seen = p->heard = 0;
     p->rx_done = 0;
 }
 
@@ -282,7 +297,7 @@ static void fail_attempt(vnet_direct *d, uint8_t octet, path *p, const char *why
 static void drop_path(vnet_direct *d, uint8_t octet, path *p, const char *why, int tell, uint64_t now) {
     uint32_t session = p->session;
     uint16_t seq = p->next_seq;
-    int stable = now - p->up_since >= DIRECT_STABLE_MS;
+    int stable = (p->routed ? now : p->paused_at) - p->up_since >= DIRECT_STABLE_MS;
     teardown(d, p);
     p->state = D_FAILED;
     if (stable) {
@@ -354,13 +369,91 @@ static void start_for_peer(vnet_direct *d, uint8_t octet, path *p, uint32_t sess
 }
 
 // PROBING -> DIRECT: the channel is open and something came through it.
+// ---- a path that goes silent
+//
+// A path can die without the browser noticing for seconds, in one direction or in
+// both. So when nothing else goes out on it, a ping does, and every ping says
+// whether its sender hears the other side (`hearing`: something arrived in the
+// last DIRECT_SILENT_MS). A datagram says the same, because of this rule:
+//
+//   We send on the channel only while we hear the peer AND it says it hears us.
+//
+// Otherwise datagrams take the relay (`routed` is 0), but the channel stays open
+// and the pings go on, so that both sides find out when it works again. Nothing
+// answers a ping. What goes wrong at worst (loss, a peer that stands still) is
+// a while on the relay.
+
+static void send_ping(vnet_direct *d, path *p, uint64_t now) {
+    uint8_t m[DIRECT_CHAN_HDR + 1] = {0, 0, 0, 0, p->hearing ? DIRECT_PING_HEARING : 0};
+    p->last_out = now;
+    d->ops->send(d->rtc, p->pc, m, sizeof m);  // if it is lost, the next one will do
+}
+
+// How long a peer must be heard again before we rely on it.
+static uint64_t hold_ms(const path *p) {
+    return (uint64_t)DIRECT_HOLD_MS << (p->silences > 0 ? p->silences - 1 : 0);
+}
+
+static void update_route(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
+    // A path that has just come up works in our direction too as far as we know;
+    // the peer has until then to say so.
+    int direct = p->hearing && (p->peer_hears || now - p->up_since < DIRECT_SILENT_MS);
+    if (direct == p->routed) return;
+    p->routed = (uint8_t)direct;
+    if (!direct) {
+        p->paused_at = now;
+        vnet__logf(d->v, VNET_LOG_DEBUG, "direct path to 10.0.0.%u: %s, using the relay meanwhile", (unsigned)octet,
+                   p->hearing ? "the peer does not hear us" : "silence");
+        return;
+    }
+    // The peer switches at about the same time, and what it sent through the relay
+    // before that is still to come (vnet__direct_heard).
+    p->tail_until = now;
+    if (p->tails < DIRECT_TAILS) {
+        p->tails++;
+        p->tail_until = now + DIRECT_TAIL_MS;
+        p->relay_seen = 0;
+    }
+    vnet__logf(d->v, VNET_LOG_DEBUG, "direct path to 10.0.0.%u: in use", (unsigned)octet);
+}
+
+// Every poll, after the messages that were waiting have been taken.
+static void direct_timers(vnet_direct *d, uint8_t octet, path *p, uint64_t gap, uint64_t now) {
+    if (gap > DIRECT_STALL_MS) {
+        // We stood still (a level was loading, the page is in the background).
+        // Messages may be on their way to us that the browser could not deliver.
+        uint64_t stall = gap - DIRECT_STALL_MS;
+        p->last_in = p->last_in + stall < now ? p->last_in + stall : now;
+        if (p->good_since) p->good_since = p->good_since + stall < now ? p->good_since + stall : now;
+    }
+    uint64_t silent = now - p->last_in;
+    if (silent >= DIRECT_SILENT_DROP_MS) {
+        drop_path(d, octet, p, "nothing heard on it", 1, now);
+        return;
+    }
+    if (p->hearing && silent >= DIRECT_SILENT_MS) {
+        if (now - p->hearing_since >= DIRECT_STABLE_MS) p->silences = 0;
+        if (p->silences <= DIRECT_HOLD_DOUBLINGS) p->silences++;
+        p->hearing = 0;
+        p->good_since = 0;
+        send_ping(d, p, now);  // it may still hear us, and must not go on sending to nobody
+    } else if (!p->hearing && p->good_since && silent < DIRECT_QUIET_MS && now - p->good_since >= hold_ms(p)) {
+        p->hearing = 1;
+        p->hearing_since = now;
+        send_ping(d, p, now);
+    }
+    update_route(d, octet, p, now);
+    if (now >= p->last_out + DIRECT_PING_MS) send_ping(d, p, now);
+}
+
 static void promote(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
     d->probing--;
     p->state = D_DIRECT;
-    p->up_since = now;
-    p->heard = 0;
-    p->proofs = 0;  // a full round of them from here: the peer may not have had one yet
-    p->proof_next = now;
+    p->up_since = p->last_in = p->hearing_since = now;
+    p->hearing = 1;
+    p->count_next = p->doubt_until = 0;
+    update_route(d, octet, p, now);
+    // This poll goes on with a ping: the peer may not have had a proof yet.
     free(p->att);  // the peer has our description: whatever is not acknowledged is not needed any more
     p->att = NULL;
     d->v->stats.direct_up++;
@@ -583,7 +676,6 @@ int vnet__direct_control(vnet_direct *d, uint8_t octet, const uint8_t *m, size_t
 
 static void send_proof(vnet_direct *d, path *p, uint64_t now) {
     static const uint8_t empty[DIRECT_CHAN_HDR] = {0, 0, 0, 0};
-    if (p->proofs < UINT8_MAX) p->proofs++;
     p->proof_next = now + DIRECT_RESEND_MS;
     d->ops->send(d->rtc, p->pc, empty, sizeof empty);  // unreliable: repeated by the timers
 }
@@ -603,15 +695,27 @@ static void on_message(vnet_direct *d, uint8_t octet, path *p, const uint8_t *m,
     if (n < DIRECT_CHAN_HDR) return;
     if (p->state == D_PROBING) promote(d, octet, p, now);
     uint16_t dport = get16(m), sport = get16(m + 2);
-    if (dport == 0) return;  // the proof
+    // A proof says nothing: its sender has not heard from us yet.
+    p->peer_hears = now >= p->doubt_until &&
+                    (dport != 0 || (n > DIRECT_CHAN_HDR && (m[DIRECT_CHAN_HDR] & DIRECT_PING_HEARING)));
+    if (!p->hearing && (p->good_since == 0 || now - p->last_in >= DIRECT_SILENT_MS)) p->good_since = now;
+    p->last_in = now;
+    update_route(d, octet, p, now);
     if (n > DIRECT_CHAN_MAX) {
         d->v->stats.rx_oversize++;
-        return;
+    } else if (dport != 0) {
+        note_traffic(p, now);
+        d->idle_activity = 1;
+        d->v->stats.direct_rx_datagrams++;
+        d->host.deliver(d->host.user, octet, dport, sport, m + DIRECT_CHAN_HDR, n - DIRECT_CHAN_HDR);
     }
-    note_traffic(p, now);
-    d->idle_activity = 1;
-    d->v->stats.direct_rx_datagrams++;
-    d->host.deliver(d->host.user, octet, dport, sport, m + DIRECT_CHAN_HDR, n - DIRECT_CHAN_HDR);
+    if (p->relay_seen && p->peer_hears && p->routed) {
+        // Both sides hear each other, so this peer has no reason to use the relay
+        // (vnet__direct_heard).
+        p->relay_seen = 0;
+        p->count_next = now + DIRECT_RELAY_HEARD_MS;
+        if (++p->heard >= DIRECT_RELAY_HEARD_MIN) drop_path(d, octet, p, "the address has a new owner", 1, now);
+    }
 }
 
 static void network_changed(vnet_direct *d, uint64_t now) {
@@ -758,7 +862,7 @@ void vnet__direct_poll(vnet_direct *d, uint64_t now) {
             if (gap > 1000 && p->started + gap <= now) p->deadline += gap - 1000;
             probing_timers(d, octet, p, now);
         } else if (p->state == D_DIRECT) {
-            if (p->proofs < DIRECT_MAX_SENDS && now >= p->proof_next) send_proof(d, p, now);
+            direct_timers(d, octet, p, gap, now);
         } else if (wants_attempt(d, p, now)) {
             d->scan = o;  // the one after it is first next time
             if (p->owed) take(&d->starts, DIRECT_STARTS, DIRECT_START_EVERY_MS, now);
@@ -796,7 +900,12 @@ int vnet__direct_next_due(const vnet_direct *d, uint64_t now, uint64_t *due) {
                 if (p->att->cand[i].m.pending) DUE(p->att->cand[i].m.next);
             if (p->open) DUE(p->proof_next);
         } else if (p->state == D_DIRECT) {
-            if (p->proofs < DIRECT_MAX_SENDS) DUE(p->proof_next);
+            DUE(p->last_out + DIRECT_PING_MS);
+            DUE(p->last_in + DIRECT_SILENT_DROP_MS);
+            if (p->hearing) DUE(p->last_in + DIRECT_SILENT_MS);
+            else if (p->good_since && p->good_since + hold_ms(p) < p->last_in + DIRECT_QUIET_MS)
+                DUE(p->good_since + hold_ms(p));
+            if (p->routed && !p->peer_hears) DUE(p->up_since + DIRECT_SILENT_MS);
         } else {
             uint64_t at = p->state == D_FAILED ? p->retry_at : now;
             if (p->owed) {
@@ -821,16 +930,22 @@ void vnet__direct_heard(vnet_direct *d, uint8_t octet, uint64_t now) {
     if (!is_peer(d, octet)) return;
     path *p = &d->paths[octet];
     note_traffic(p, now);
-    // Until our proofs have been sent the peer may just not have had one.
-    if (p->state != D_DIRECT || p->proofs < DIRECT_MAX_SENDS) return;
-    // A peer that is DIRECT too sends nothing this way. What it sent before it
-    // switched can still arrive, but not for long. After that it has switched
-    // back, or the address has a new owner. What comes through the channel does not
-    // count against that: it may be the old one, still talking.
-    if (p->heard == 0) p->heard_since = now;
-    if (p->heard < DIRECT_RELAY_HEARD_MIN) p->heard++;
-    if (p->heard >= DIRECT_RELAY_HEARD_MIN && now - p->heard_since > DIRECT_RELAY_HEARD_MS)
-        drop_path(d, octet, p, "the peer is using the relay", 1, now);
+    // Either the peer does not hear us on the channel, and will say so there (or
+    // say nothing); then this is as it should be. Or the address has a new owner,
+    // and at the other end of the channel is the old one, who has left the room.
+    // If that one says that it hears us, on_message() counts this against it, and
+    // nothing takes such a count back. If it does not, we do not send to it.
+    if (p->state != D_DIRECT || !p->routed) return;
+    if (now >= p->tail_until && now >= p->count_next) p->relay_seen = 1;
+    // If the channel has gone quiet as well, there is no need to wait until we
+    // call it silence. When only our direction is dead, the peer's messages stop
+    // too, because SCTP gets no acknowledgements, and so does its "no". Later
+    // they come in a heap: old ones, from when it still heard us.
+    if (now - p->last_in >= DIRECT_QUIET_MS) {
+        p->peer_hears = 0;
+        p->doubt_until = now + DIRECT_DOUBT_MS;
+        update_route(d, octet, p, now);
+    }
 }
 
 int vnet__direct_send(vnet_direct *d, uint8_t octet, uint16_t dport, uint16_t sport, const void *buf, size_t len,
@@ -838,7 +953,7 @@ int vnet__direct_send(vnet_direct *d, uint8_t octet, uint16_t dport, uint16_t sp
     if (!is_peer(d, octet)) return 1;
     path *p = &d->paths[octet];
     note_traffic(p, now);
-    if (p->state != D_DIRECT) return 1;
+    if (p->state != D_DIRECT || !p->routed) return 1;
     uint8_t m[DIRECT_CHAN_MAX];
     put16(m, dport);
     put16(m + 2, sport);
@@ -849,6 +964,7 @@ int vnet__direct_send(vnet_direct *d, uint8_t octet, uint16_t dport, uint16_t sp
         drop_path(d, octet, p, "the channel is closed", 1, now);
         return 1;
     }
+    p->last_out = now;
     d->idle_activity = 1;
     d->v->stats.direct_tx_datagrams++;
     return 0;
@@ -858,7 +974,7 @@ int vnet__direct_path(const vnet_direct *d, uint8_t octet) {
     if (!is_peer(d, octet)) return VNET_PATH_RELAY;
     switch (d->paths[octet].state) {
         case D_PROBING: return VNET_PATH_PROBING;
-        case D_DIRECT: return VNET_PATH_DIRECT;
+        case D_DIRECT: return d->paths[octet].routed ? VNET_PATH_DIRECT : VNET_PATH_PROBING;
         default: return VNET_PATH_RELAY;
     }
 }

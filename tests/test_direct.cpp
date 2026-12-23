@@ -60,8 +60,17 @@ protected:
             clk.now += std::min<uint64_t>(50, end - clk.now);
             tp.in.push_back(B({RELAY_T_KEEPALIVE}));
             if (traffic_from) tp.in.push_back(DataToClient(traffic_from, kPort, kPort, {'x'}));
+            if (peers_ping && clk.now >= next_ping) {
+                next_ping = clk.now + DIRECT_PING_MS;
+                Pings();
+            }
             Poll();
         }
+    }
+    // Every peer with an open channel pings, as a vnet that hears us does.
+    void Pings(int flags = DIRECT_PING_HEARING) {
+        for (auto &p : rtc.pcs)
+            if (!p.second.closed && !p.second.sent.empty()) rtc.Event(p.first, DIRECT_EV_MESSAGE, Ping(flags));
     }
     int SendTo(int octet, const std::string &s = "x") {
         return Send(v, sock, s, A(("10.0.0." + std::to_string(octet) + ":5000").c_str()));
@@ -154,6 +163,8 @@ protected:
     DirectTp tp;
     FakeRtc rtc;
     bool use_rtc = true;
+    bool peers_ping = true;  // in Run()
+    uint64_t next_ping = 0;
     TestClockState clk;
     vnet *v = nullptr;
     int self = 0, sock = -1;
@@ -690,9 +701,10 @@ TEST_F(Direct, WaitKnowsTheRetryTheResendsAndTheIdleFrame) {
     uint64_t entered = clk.now;
     Up(2);
     SendTo(2);
-    Run(DIRECT_IDLE_FRAME_MS - 300 - (clk.now - entered));
+    Run(DIRECT_IDLE_FRAME_MS - 150 - (clk.now - entered));
+    SendTo(2);  // no ping for 200 ms
     vnet_wait(v, 4000);
-    EXPECT_EQ(tp.waited, 300) << "the frame that keeps the room open";
+    EXPECT_EQ(tp.waited, 150) << "the frame that keeps the room open";
     Run(1000);
     SendTo(2);
     rtc.Event(1, DIRECT_EV_DOWN);
@@ -729,9 +741,9 @@ TEST_F(Direct, PromotedOnlyWhenBothDirectionsAreProven) {
     Poll();
     EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
     EXPECT_EQ(Stats().direct_up, 1u);
-    // And some more times in case the other side is still waiting for ours.
-    Run(5000);
-    EXPECT_EQ(rtc.last().sent.size(), 2u + DIRECT_MAX_SENDS);
+    // And at once a ping, in case the other side is still waiting for ours.
+    ASSERT_EQ(rtc.last().sent.size(), 3u);
+    EXPECT_EQ(rtc.last().sent[2], Ping(DIRECT_PING_HEARING));
 }
 
 TEST_F(Direct, ADatagramIsProofTooAndIsDelivered) {
@@ -887,21 +899,37 @@ TEST_F(Direct, ASendOnAClosedChannelTakesTheRelayInstead) {
 TEST_F(Direct, APeerHeardThroughTheRelayForASecondHasSwitchedBack) {
     Start(1);
     Up(2);
-    // It may have to wait for one of our proofs before it switches.
-    Run(1700, 2);
+    // The tail of what it sent before it switched is no reason.
+    Run(DIRECT_TAIL_MS - 50, 2);
     EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
     Rx(2, DIRECT_T_NOPE, 1);  // (stale; only to show that signalling does not count either)
-    // The tail of what it sent before it switched is no reason either.
-    clk.now += 5000;
-    Poll();
+    Run(5000);
+    // Nor is a burst.
     for (int i = 0; i < 100; i++) tp.in.push_back(DataToClient(2, kPort, kPort, {'x'}));
-    Poll();
     Run(900, 2);
     EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
     Sent();
-    Run(200, 2);
-    EXPECT_EQ(Path(2), VNET_PATH_RELAY);
+    Run(400, 2);
+    EXPECT_EQ(Path(2), VNET_PATH_RELAY) << "it says that it hears us, so this is somebody else";
     EXPECT_EQ(Sent(DIRECT_T_DOWN).size(), 1u);
+    // The same, but nothing or a "no" on the channel: a peer that has fallen back.
+    // We do too, and the path stays.
+    for (int flags : {-1, 0}) {
+        Start(1);
+        Up(2);
+        Run(5000);
+        peers_ping = false;
+        for (int i = 0; i < 100; i++) {
+            if (flags >= 0) Pings(flags);
+            Run(100, 2);
+        }
+        peers_ping = true;
+        EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+        EXPECT_FALSE(rtc.last().closed);
+        tp.out.clear();
+        EXPECT_EQ(SendTo(2), 1);
+        EXPECT_EQ(RelayData(), 1);
+    }
 }
 
 TEST_F(Direct, AFormerMemberCannotKeepItsAddressByTalkingOnTheChannel) {
@@ -1294,16 +1322,33 @@ TEST_F(Direct, SteadyStateOnADirectPathDoesNotAllocate) {
     vnet_addr to = A("10.0.0.2:5000");
     tp.on_send = [](const Bytes &) {};
     char buf[VNET_MAX_DATAGRAM];
-    unsigned long before = g_alloc_calls;
+    unsigned long allocs = 0;
     int sent0 = rtc.n_sent;
-    for (int i = 0; i < 500; i++) {
-        vnet_sendto(v, sock, "payload", 7, &to);
+    int routed = 0, pings = 0;
+    // Ten seconds: sending, then only pinging, then a silence, then sending again.
+    for (int i = 0; i < 2000; i++) {
+        bool quiet = i >= 1000 && i < 1400;
+        if (i % 40 == 0 && !quiet) rtc.Event(1, DIRECT_EV_MESSAGE, Ping(DIRECT_PING_HEARING));
+        tp.in.push_back(B({RELAY_T_KEEPALIVE}));
+        unsigned long before = g_alloc_calls;
+        if (i < 500 || i >= 1000) vnet_sendto(v, sock, "payload", 7, &to);
         vnet_poll(v);
         vnet_recvfrom(v, sock, buf, sizeof buf, nullptr);
+        allocs += g_alloc_calls - before;
         clk.now += 5;
+        if (i == 499) {
+            EXPECT_EQ(rtc.n_sent, sent0 + 500) << "no ping while datagrams flow";
+        }
+        if (i == 999) pings = rtc.n_sent - sent0 - 500;
+        if (i == 1399) {
+            EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+        }
+        routed += Path(2) == VNET_PATH_DIRECT;
     }
-    EXPECT_EQ(g_alloc_calls, before);
-    EXPECT_EQ(rtc.n_sent, sent0 + 500);
+    EXPECT_EQ(allocs, 0u);
+    EXPECT_EQ(pings, 12);
+    EXPECT_GT(routed, 1500);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
 }
 #endif
 
@@ -1317,7 +1362,8 @@ protected:
         vnet *v = nullptr;
         DirectTp tp;
         FakeRtc rtc;
-        int octet = 0, sock = -1;
+        int octet = 0, sock = -1, pings = 0;
+        bool stands_still = false;
         std::map<int, std::pair<Member *, int>> link;  // pc -> the other end
         std::vector<std::string> got;
     };
@@ -1356,7 +1402,8 @@ protected:
         m->rtc.on_remote = [this, m](int pc) { Described(m, pc); };
         m->rtc.on_send = [this, m](int pc, const Bytes &b) {
             auto l = m->link.find(pc);
-            if (l == m->link.end() || (channel_loss && Roll(channel_loss))) return;
+            m->pings += b.size() == 5 && b[0] == 0 && b[1] == 0;
+            if (l == m->link.end() || (channel_loss && Roll(channel_loss)) || dead.count(m->octet)) return;
             if (!l->second.first->rtc.pcs[l->second.second].closed) l->second.first->rtc.Event(l->second.second, DIRECT_EV_MESSAGE, b);
         };
         return *m;
@@ -1378,7 +1425,8 @@ protected:
                 if (m.get() == knows_nothing && !f[5] && !f[6]) continue;  // as good as an old version
                 Bytes g = f;
                 g[4] = (uint8_t)from->octet;
-                if (relay_reorder && Roll(50)) m->tp.in.push_front(g);
+                if (relay_delay) delayed.push_back({clk.now + relay_delay, m.get(), g});
+                else if (relay_reorder && Roll(50)) m->tp.in.push_front(g);
                 else m->tp.in.push_back(g);
             }
     }
@@ -1407,7 +1455,12 @@ protected:
 
     void Step(uint64_t ms = 20) {
         clk.now += ms;
+        while (!delayed.empty() && delayed.front().at <= clk.now) {
+            delayed.front().to->tp.in.push_back(delayed.front().frame);
+            delayed.pop_front();
+        }
         for (auto &m : members) {
+            if (m->stands_still) continue;
             vnet_poll(m->v);
             std::string s;
             while (Recv(m->v, m->sock, &s) >= 0) m->got.push_back(s);
@@ -1426,6 +1479,14 @@ protected:
     std::vector<std::unique_ptr<Member>> members;
     int relay_loss = 0, channel_loss = 0, relayed = 0, signalled = 0;
     const Member *knows_nothing = nullptr;
+    std::set<int> dead;  // what these members send on a channel is lost without a trace
+    uint64_t relay_delay = 0;
+    struct Delayed {
+        uint64_t at;
+        Member *to;
+        Bytes frame;
+    };
+    std::deque<Delayed> delayed;
     bool relay_reorder = false;
     uint32_t rnd = 1;
 };
@@ -1839,19 +1900,80 @@ TEST_F(DirectDue, DescriptionCandidateDeadlineAndProof) {
     EXPECT_EQ(Due(), 250) << "proof, while probing";
 }
 
-TEST_F(DirectDue, ProofsIdleFrameDownAndRetry) {
+TEST_F(DirectDue, PingSilenceHoldAndTheEnd) {
+    Start(1);
+    peers_ping = false;
+    Up(2);
+    EXPECT_EQ(Due(), DIRECT_PING_MS) << "ping";
+    // The peer has not said yet that it hears us. (Sending puts off the ping.)
+    Run(DIRECT_SILENT_MS - 100);
+    rtc.Event(1, DIRECT_EV_MESSAGE, Chan(0, 0, ""));
+    Poll();
+    SendTo(2);
+    EXPECT_EQ(Due(), 100) << "the end of the benefit of the doubt";
+    Run(100);
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+
+    Start(1);
+    Up(2);
+    int pc = rtc.created();
+    rtc.Event(pc, DIRECT_EV_MESSAGE, Ping(DIRECT_PING_HEARING));
+    Poll();
+    Run(DIRECT_SILENT_MS - 100);
+    SendTo(2);
+    EXPECT_EQ(Due(), 100) << "silence";
+    Run(100);
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+    EXPECT_EQ(rtc.last().sent.back(), Ping(0));
+    EXPECT_EQ(Due(), DIRECT_PING_MS);
+    for (int t = 0; t <= 400; t += 200) {
+        rtc.Event(pc, DIRECT_EV_MESSAGE, Ping(DIRECT_PING_HEARING));
+        Poll();
+        if (t < 400) Run(200);
+    }
+    EXPECT_EQ(Due(), 100) << "heard again for half a second";
+    Run(100);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+    EXPECT_EQ(rtc.last().sent.back(), Ping(DIRECT_PING_HEARING)) << "at once";
+    // Silence, one message, silence: too little to go back, and nothing to wait for
+    // but the next ping.
+    Run(1200);
+    rtc.Event(pc, DIRECT_EV_MESSAGE, Ping(DIRECT_PING_HEARING));
+    for (int i = 0; i < 30; i++) {
+        Run(100);
+        ASSERT_GT(Due(), 0) << i;
+        ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+    }
+    rtc.Event(pc, DIRECT_EV_MESSAGE, Ping(DIRECT_PING_HEARING));
+    Poll();
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING) << "the time starts again after a gap";
+    peers_ping = true;
+    Run(3000);
+    peers_ping = false;
+    ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
+    rtc.Event(pc, DIRECT_EV_MESSAGE, Ping(DIRECT_PING_HEARING));
+    Poll();
+    // Now silence for good. Never a busy loop: what is due is in the future.
+    uint64_t t0 = clk.now;
+    while (Path(2) != VNET_PATH_RELAY && clk.now < t0 + 20000) {
+        ASSERT_GT(Due(), 0);
+        ASSERT_LE(Due(), DIRECT_PING_MS);
+        if (clk.now - t0 == DIRECT_SILENT_DROP_MS - 100) {
+            EXPECT_EQ(Due(), 100) << "the end";
+        }
+        Run((uint64_t)Due());
+    }
+    EXPECT_EQ(clk.now - t0, DIRECT_SILENT_DROP_MS);
+}
+
+TEST_F(DirectDue, IdleFrameDownAndRetry) {
     Start(1);
     uint64_t entered = clk.now;
     Up(2);
-    EXPECT_EQ(Due(), 250) << "proof, when direct";
-    Run(1700);
-    EXPECT_EQ(Due(), 50);
-    Run(100);
-    EXPECT_EQ(Due(), -1) << "the proofs are sent, and no datagram has gone directly";
-    SendTo(2);
-    EXPECT_EQ(Due(), (int64_t)(entered + DIRECT_IDLE_FRAME_MS - clk.now)) << "idle frame";
-    Run(DIRECT_IDLE_FRAME_MS);
-    EXPECT_EQ(Due(), -1);
+    Run(DIRECT_IDLE_FRAME_MS - 150 - (clk.now - entered));
+    SendTo(2);  // (and no ping for 200 ms)
+    EXPECT_EQ(Due(), 150) << "idle frame";
+    Run(30000);
     rtc.Event(1, DIRECT_EV_DOWN);
     SendTo(2);
     Poll();
@@ -1898,21 +2020,24 @@ TEST_F(DirectDue, AnIdleFrameThatCouldNotBeSentIsSentASecondLater) {
     Up(2);
     Run(3000);
     SendTo(2);
-    Run(56000);
+    Run(56950);
     tp.out.clear();
-    clk.now += 1000;
+    const Bytes idle = B({RELAY_T_DATA, 10, 0, 0, 1, 0, 0, 0, 0});
+    clk.now += 50;
     tp.send_rc = VNET_EAGAIN;
     Poll();
-    EXPECT_EQ(Due(), 1000);
     tp.send_rc = 0;
-    clk.now += 999;
+    Run(850);
+    rtc.Event(1, DIRECT_EV_MESSAGE, Ping(DIRECT_PING_HEARING));
     Poll();
-    const Bytes idle = B({RELAY_T_DATA, 10, 0, 0, 1, 0, 0, 0, 0});
+    SendTo(2);  // (and no ping for 200 ms)
+    EXPECT_EQ(Due(), 150);
+    clk.now += 149;
+    Poll();
     EXPECT_EQ(std::count(tp.out.begin(), tp.out.end(), idle), 0);
     clk.now += 1;
     Poll();
     EXPECT_EQ(std::count(tp.out.begin(), tp.out.end(), idle), 1);
-    EXPECT_EQ(Due(), -1);
 }
 
 // ------------------------------------------------------------- odds and ends
@@ -1926,8 +2051,29 @@ TEST_F(Direct, TwoStragglersThroughTheRelayDoNotEndAPath) {
         Run(60000);
         tp.in.push_back(DataToClient(2, kPort, kPort, {'x'}));
         Poll();
+        Pings();
+        Poll();
     }
     EXPECT_EQ(Path(2), VNET_PATH_RELAY) << "the third is no accident";
+}
+
+TEST_F(Direct, RelayDataFromAPeerThatThenSaysItDoesNotHearUsIsNoEvidence) {
+    Start(1);
+    Up(2);
+    Run(3000);
+    for (int i = 0; i < DIRECT_TAILS - 1; i++) {
+        // It falls back: its datagram overtakes its ping.
+        tp.in.push_back(DataToClient(2, kPort, kPort, {'x'}));
+        Poll();
+        EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+        Pings(0);
+        Poll();
+        EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+        Run(3000);
+        EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+    }
+    EXPECT_EQ(rtc.created(), 1);
+    EXPECT_EQ(Stats().direct_down, 0u);
 }
 
 TEST_F(Direct, AnAttemptThatFailsWithTheChannelOpenTellsThePeer) {
@@ -2163,6 +2309,421 @@ TEST_F(DirectRoom, ASparseNewOwnerOfAnAddressGetsItsDatagrams) {
             for (auto &m : members) vnet_destroy(m->v);
             members.clear();
         }
+}
+
+// ------------------------------------------------- a path that goes silent
+
+class DirectSilence : public DirectRoom {
+protected:
+    Member *a = nullptr, *b = nullptr;
+    int every_a = 1, every_b = 1;  // a datagram every so many steps of 20 ms; 0: none
+    int n = 0;
+    uint32_t sent_a = 0, sent_b = 0;
+
+    void Begin(int octet_a = 1, int octet_b = 2) {
+        delayed.clear();
+        for (auto &m : members) vnet_destroy(m->v);
+        members.clear();
+        dead.clear();
+        a = &Join(octet_a);
+        b = &Join(octet_b);
+        int ea = every_a, eb = every_b;
+        every_a = every_b = 1;
+        Go(2000);
+        every_a = ea;
+        every_b = eb;
+        ASSERT_TRUE(Both(VNET_PATH_DIRECT));
+        Go(500);
+        Forget();
+    }
+    void Go(int ms) {
+        for (int t = 0; t < ms; t += 20) One();
+    }
+    void One() {
+        n++;
+        if (every_a && n % every_a == 0) SendTo(*a, *b, "a"), sent_a++;
+        if (every_b && n % every_b == 0) SendTo(*b, *a, "b"), sent_b++;
+        Step();
+    }
+    void Forget() {
+        a->got.clear();
+        b->got.clear();
+        a->pings = b->pings = 0;
+        sent_a = sent_b = 0;
+        signalled = 0;
+    }
+    bool Both(int path) { return Path(*a, *b) == path && Path(*b, *a) == path; }
+    // Milliseconds until both paths are `path` (-1: not within ms).
+    int Until(int path, int ms) {
+        for (int t = 0; t <= ms; t += 20) {
+            if (Both(path)) return t;
+            One();
+        }
+        return -1;
+    }
+    vnet_stats Stats(Member &m) {
+        vnet_stats st;
+        vnet_get_stats(m.v, &st);
+        return st;
+    }
+};
+
+TEST_F(DirectSilence, BothSidesAreOnTheRelayAfterASecond) {
+    struct {
+        std::set<int> dead;
+        int lost_a, lost_b;  // of a's and b's datagrams, at most
+    } cases[] = {{{1, 2}, 60, 60}, {{1}, 60, 2}, {{2}, 2, 60}};
+    for (auto &c : cases)
+        for (int traffic = 0; traffic < 3; traffic++) {  // both, only a, only b
+            SCOPED_TRACE(testing::Message() << c.dead.size() << " dead, first " << *c.dead.begin() << ", traffic " << traffic);
+            every_a = traffic != 2;
+            every_b = traffic != 1;
+            Begin();
+            dead = c.dead;
+            int ms = Until(VNET_PATH_PROBING, 5000);
+            EXPECT_GE(ms, 800);
+            EXPECT_LE(ms, 1200);
+            // Everything arrives from here on, both ways.
+            Go(100);
+            EXPECT_LE((int)sent_a - (int)b->got.size(), every_a ? c.lost_a : 0);
+            EXPECT_LE((int)sent_b - (int)a->got.size(), every_b ? c.lost_b : 0);
+            Forget();
+            every_a = every_b = 1;
+            Go(2000);
+            EXPECT_EQ(b->got.size(), sent_a);
+            EXPECT_EQ(a->got.size(), sent_b);
+            // The channel works again: so does the path, with the same connection.
+            dead.clear();
+            ms = Until(VNET_PATH_DIRECT, 5000);
+            EXPECT_GE(ms, (int)DIRECT_HOLD_MS - 20);
+            EXPECT_LE(ms, 1000);
+            Forget();
+            Go(2000);
+            EXPECT_EQ(b->got.size(), sent_a);
+            EXPECT_EQ(a->got.size(), sent_b);
+            for (Member *m : {a, b}) {
+                EXPECT_EQ(m->rtc.created(), 1);
+                EXPECT_EQ(Stats(*m).direct_up, 1u);
+                EXPECT_EQ(Stats(*m).direct_down, 0u);
+            }
+            EXPECT_EQ(signalled, 0) << "nothing about this goes through the relay";
+        }
+}
+
+TEST_F(DirectSilence, OneDirectionDiesAsItDoesWithSctp) {
+    // As measured in Chromium: nothing from a arrives at b any more. For want of
+    // acknowledgements b's messages stop as well after 0.7 s, its "I do not hear
+    // you" among them, and at 1.3 s comes a heap of old datagrams. What a does hear
+    // is that b uses the relay.
+    Begin();
+    dead = {1};
+    Go(700);
+    dead = {1, 2};
+    int left = -1;
+    for (int t = 700; t < 5000; t += 20) {
+        if (t == 1300)
+            for (int i = 0; i < 14; i++) a->rtc.Event(1, DIRECT_EV_MESSAGE, Chan(kPort, kPort, "old"));
+        One();
+        if (left < 0 && Path(*a, *b) != VNET_PATH_DIRECT) left = t;
+        if (left >= 0) {
+            ASSERT_NE(Path(*a, *b), VNET_PATH_DIRECT) << t;
+        }
+    }
+    EXPECT_LE(left, 1200);
+    EXPECT_LE((int)sent_a - (int)b->got.size(), 60);
+    dead.clear();
+    EXPECT_GE(Until(VNET_PATH_DIRECT, 3000), 0);
+    EXPECT_EQ(a->rtc.created(), 1);
+}
+
+TEST_F(DirectSilence, APathThatStaysSilentIsGivenUp) {
+    for (std::set<int> d : {std::set<int>{1, 2}, std::set<int>{1}, std::set<int>{2}}) {
+        SCOPED_TRACE(testing::Message() << d.size() << " dead, first " << *d.begin());
+        Begin();
+        dead = d;
+        int ms = Until(VNET_PATH_RELAY, 30000);
+        EXPECT_GE(ms, (int)DIRECT_SILENT_DROP_MS - 400);
+        EXPECT_LE(ms, (int)DIRECT_SILENT_DROP_MS + 400);
+        EXPECT_EQ(Stats(*a).direct_down, 1u);
+        EXPECT_EQ(Stats(*b).direct_down, 1u);
+        EXPECT_EQ(a->rtc.open_count() + b->rtc.open_count(), 0);
+        // It had not lasted 30 s when it went silent (and the time since does not
+        // count), so the ordinary backoff applies.
+        Go(25000);
+        EXPECT_EQ(a->rtc.created() + b->rtc.created(), 2);
+        dead.clear();
+        EXPECT_GE(Until(VNET_PATH_DIRECT, 10000), 0);
+    }
+}
+
+TEST_F(DirectSilence, APathThatWentSilentEarlyDidNotLast) {
+    // Up for 20 s, then nearly 15 s of silence: that is not a path of 30 s.
+    Begin();
+    Go(17000);
+    dead = {1, 2};
+    ASSERT_GE(Until(VNET_PATH_RELAY, 30000), 0);
+    dead.clear();
+    Go(10000);
+    EXPECT_TRUE(Both(VNET_PATH_RELAY));
+    EXPECT_GE(Until(VNET_PATH_DIRECT, 25000), 0);
+}
+
+TEST_F(DirectSilence, NoPingWhileDatagramsFlow) {
+    Begin();
+    Go(10000);
+    EXPECT_EQ(a->pings + b->pings, 0);
+    every_b = 0;
+    Forget();
+    Go(10000);
+    EXPECT_EQ(a->pings, 0);
+    EXPECT_GE(b->pings, 45);
+    EXPECT_LE(b->pings, 51) << "one in 200 ms";
+    every_a = 25;  // one datagram in 500 ms: two pings in between
+    Forget();
+    Go(10000);
+    EXPECT_GE(a->pings, 38);
+    EXPECT_LE(a->pings, 42);
+    EXPECT_TRUE(Both(VNET_PATH_DIRECT));
+    EXPECT_EQ(signalled, 0);
+}
+
+TEST_F(DirectSilence, APeerThatStandsStillCostsAWhileOnTheRelay) {
+    for (int stall : {400, 900, 3000, 10000}) {
+        SCOPED_TRACE(stall);
+        every_a = every_b = 1;
+        Begin();
+        bool a_left = false, b_left = false;
+        b->stands_still = true;
+        every_b = 0;
+        for (int t = 0; t < stall; t += 20) {
+            One();
+            a_left |= Path(*a, *b) != VNET_PATH_DIRECT;
+        }
+        b->stands_still = false;
+        every_b = 1;
+        for (int t = 0; t < 1000; t += 20) {
+            One();
+            b_left |= Path(*b, *a) != VNET_PATH_DIRECT;
+        }
+        EXPECT_EQ(a_left, stall > 1000);
+        EXPECT_EQ(b_left, stall > 1000) << "because a said so; not of its own accord";
+        EXPECT_TRUE(Both(VNET_PATH_DIRECT));
+        EXPECT_EQ(b->got.size(), sent_a) << "through the channel or the relay, but all of them";
+        EXPECT_EQ(a->got.size(), sent_b);
+        EXPECT_EQ(a->rtc.created() + b->rtc.created(), 2);
+        EXPECT_EQ(Stats(*a).direct_down + Stats(*b).direct_down, 0u);
+    }
+}
+
+TEST_F(Direct, OurOwnStallIsNotThePeersSilence) {
+    for (int stall : {1200, 5000, 60000}) {
+        SCOPED_TRACE(stall);
+        Start(1);
+        Up(2);
+        Run(3000);
+        peers_ping = false;
+        clk.now += stall;
+        tp.in.push_back(B({RELAY_T_KEEPALIVE}));
+        // The browser has not delivered what waits yet.
+        Poll();
+        EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+        EXPECT_EQ(rtc.last().sent.back(), Ping(DIRECT_PING_HEARING)) << "a sign of life at once";
+        Run(500);
+        EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+        // Now it does.
+        Pings();
+        Poll();
+        Run(1000);
+        EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+        Run(100);
+        EXPECT_EQ(Path(2), VNET_PATH_PROBING) << "and this is silence";
+        peers_ping = true;
+    }
+    // Nor is it time in which the peer was heard again.
+    Start(1);
+    Up(2);
+    peers_ping = false;
+    Run(1300);
+    Pings();
+    Poll();
+    clk.now += 5000;
+    Poll();
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+    peers_ping = true;
+    Run(600);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+    // What had arrived is taken before anything is judged.
+    Start(1);
+    Up(2);
+    Run(3000);
+    Pings();
+    Poll();
+    for (int i = 1; i <= 5; i++) {
+        clk.now += 240;  // (too short to count as a stall)
+        if (i == 5) Pings();
+        Poll();
+    }
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+TEST_F(Direct, APageInTheBackgroundPollsOnceASecond) {
+    // It still finds out that a path is dead, though it takes a few seconds.
+    Start(1);
+    Up(2);
+    Run(3000);
+    auto slow = [&](int polls) {
+        for (int i = 0; i < polls; i++) {
+            clk.now += 1000;
+            tp.in.push_back(B({RELAY_T_KEEPALIVE}));
+            Poll();
+        }
+    };
+    for (int i = 0; i < 60; i++) {
+        Pings();
+        slow(1);
+        ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
+    }
+    slow(3);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+    slow(3);
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+    slow(70);
+    EXPECT_EQ(Path(2), VNET_PATH_RELAY);
+}
+
+TEST_F(Direct, EveryFurtherSilenceMakesTheWayBackLonger) {
+    Start(1);
+    Up(2);
+    std::vector<int> back;
+    for (int i = 0; i < 8; i++) {
+        peers_ping = false;
+        Run(1300);
+        ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+        peers_ping = true;
+        next_ping = 0;
+        uint64_t t0 = clk.now;
+        while (Path(2) != VNET_PATH_DIRECT && clk.now < t0 + 60000) Run(50);
+        back.push_back((int)(clk.now - t0) - 50);
+    }
+    EXPECT_EQ(back, (std::vector<int>{500, 1000, 2000, 4000, 8000, 8000, 8000, 8000}));
+    // Half a minute without one, and that is forgotten.
+    Run(DIRECT_STABLE_MS);
+    peers_ping = false;
+    Run(1300);
+    peers_ping = true;
+    next_ping = 0;
+    Run(600);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+    EXPECT_EQ(rtc.created(), 1);
+}
+
+TEST_F(DirectSilence, ALossyChannelDoesNotFlap) {
+    // 20 minutes at each of 10, 20 and 30 %, b saying nothing or a little: a hears
+    // hardly more than pings.
+    for (int loss : {10, 20, 30})
+        for (int quiet : {0, 1}) {
+            double direct = 0, all = 0;
+            int switches = 0, down = 0;
+            for (uint32_t seed = 1; seed <= 20; seed++) {
+                channel_loss = 0;
+                every_a = 3;
+                every_b = quiet ? 0 : 50;
+                rnd = seed * 104729;
+                Begin();
+                rnd = seed * 104729;
+                channel_loss = loss;
+                bool was = true;
+                for (int i = 0; i < 3000; i++) {
+                    One();
+                    bool is = Both(VNET_PATH_DIRECT);
+                    direct += is;
+                    all++;
+                    switches += was && !is;
+                    was = is;
+                }
+                channel_loss = 0;
+                EXPECT_GE(Until(VNET_PATH_DIRECT, 40000), 0) << seed;
+                down += (int)(Stats(*a).direct_down + Stats(*b).direct_down);
+            }
+            double per_run = switches / (all / 30000);
+            printf("loss %d%%, b %s: %.2f switches to the relay in ten minutes, direct %.2f%% of the time, %d torn down\n", loss,
+                   quiet ? "silent" : "1/s", per_run, 100 * direct / all, down);
+            // (At 30 % a path can be set up anew now and then: when all the pings in which
+            // a said that it does not hear b were lost, b counts what came through the
+            // relay against it.)
+            EXPECT_LE(down, loss == 30 ? 4 : 0);
+            EXPECT_LE(per_run, loss == 10 ? 1 : loss == 20 ? 4 : 15);
+            EXPECT_GE(direct / all, loss == 30 ? 0.96 : 0.99);
+        }
+}
+
+TEST_F(DirectSilence, APeerThatFallsBackAgainAndAgainIsNotTakenForAnother) {
+    // The relay is slower than the path, so with every return to it some datagrams
+    // come late through the relay. Should that ever add up, the path is set up
+    // again; it is not lost.
+    relay_delay = 100;
+    Begin();
+    int outages = 20;
+    for (int i = 0; i < outages; i++) {
+        dead = i % 3 == 0 ? std::set<int>{1, 2} : std::set<int>{1 + i % 2};
+        Go(2500);
+        dead.clear();
+        EXPECT_GE(Until(VNET_PATH_DIRECT, 45000), 0) << i;
+        Go(31000);
+        EXPECT_TRUE(Both(VNET_PATH_DIRECT)) << i;
+        Forget();
+        Go(1000);
+        EXPECT_EQ(b->got.size(), sent_a);
+        EXPECT_EQ(a->got.size(), sent_b);
+    }
+    EXPECT_LE(Stats(*a).direct_down, (unsigned)outages / (DIRECT_TAILS - 1 + DIRECT_RELAY_HEARD_MIN));
+    relay_delay = 0;
+}
+
+TEST_F(DirectSilence, AGhostCannotHoldAnAddressWithPings) {
+    // b leaves the room but not the channel, and its address goes to an old client
+    // that sends a datagram every 2 s and gets an answer to each. For ten minutes
+    // the ghost does what it can to get those.
+    const char *names[] = {"says it hears us", "says it does not", "says nothing", "proofs", "in turns, fast", "in turns, 1.3 s",
+                           "in turns, 5 s", "now and then a silence", "every other message", "datagrams", "answers the pause"};
+    for (int how = 0; how < 11; how++) {
+        SCOPED_TRACE(names[how]);
+        every_a = every_b = 1;
+        Begin();
+        every_a = every_b = 0;
+        b->octet = 200;
+        b->rtc.on_send = nullptr;  // the ghost speaks below
+        Member &owner = Join(2, VNET_DIRECT_OFF);
+        knows_nothing = &owner;
+        int asked = 0, answered = 0;
+        for (int t = 0; t < 600000; t += 20) {
+            bool yes = true, speak = t % 100 == 0;
+            if (how == 1) yes = false;
+            if (how == 2) speak = false;
+            if (how == 4) yes = t / 100 % 2;
+            if (how == 5) yes = t / 1300 % 2;
+            if (how == 6) yes = t / 5000 % 2;
+            if (how == 7) speak = speak && t % 3000 < 1500;
+            if (how == 8) speak = t % 20 == 0, yes = t / 20 % 2;
+            if (how == 10) yes = Path(*a, owner) != VNET_PATH_DIRECT;
+            if (speak && !a->rtc.pcs[1].closed)
+                a->rtc.Event(1, DIRECT_EV_MESSAGE, how == 9 ? Chan(kPort, kPort, "ghost") : how == 3 ? Chan(0, 0, "") : Ping(yes));
+            if (t % 2000 == 1000) {
+                SendTo(owner, *a, "owner");
+                asked++;
+            }
+            Step();
+            for (auto &m : a->got)
+                if (m == "owner") SendTo(*a, owner, "for the owner");
+            a->got.clear();
+            answered += (int)owner.got.size();
+            owner.got.clear();
+        }
+        printf("ghost %s: %d of %d answers missed the owner\n", names[how], asked - answered, asked);
+        EXPECT_EQ(asked, 300);
+        EXPECT_LE(asked - answered, 6);
+        knows_nothing = nullptr;
+    }
 }
 
 }  // namespace

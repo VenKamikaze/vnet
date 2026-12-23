@@ -183,4 +183,7 @@ inline Bytes Chan(int dport, int sport, const std::string &s) {
     return Cat(Bytes{(uint8_t)(dport >> 8), (uint8_t)dport, (uint8_t)(sport >> 8), (uint8_t)sport}, Str2Bytes(s));
 }
 
+// A ping: ports 0 and the flags.
+inline Bytes Ping(int flags) { return Bytes{0, 0, 0, 0, (uint8_t)flags}; }
+
 #endif
