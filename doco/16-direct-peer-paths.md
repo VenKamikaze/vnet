@@ -484,7 +484,7 @@ Each applied to a copy, tests run, never committed.
 
 ### Test runs
 
-- CTest (Debug, GCC, `-Werror`): 384 of 384, one of them skipped (`UdpFamily.Ipv6LoopbackRoundTrip`, no `::1` here). The same with Clang (Release) and with `-fsanitize=address,undefined`.
+- CTest (Debug, GCC, `-Werror`): 386 of 386, one of them skipped (`UdpFamily.Ipv6LoopbackRoundTrip`, no `::1` here). The same with Clang (Release) and with `-fsanitize=address,undefined`.
 - `go vet`, `gofmt`, `go test -race ./...`: pass.
 - `scripts/test-browser.sh`: exit 0; 242 checks, 0 failed (WebSocket 20, WebTransport 62, wake 36, bursts 46, direct paths 78).
 - On the way: one run of the first version failed a check of the new browser test that was too strict (exactly 8 `unroutable`; 7 is right when the page asks before the old member is there; it now accepts 1 to 8). The flood test ran into the 60 s limit of CTest with the sanitizers; it now sends fewer messages, and the long test of `vnet_set_direct()` was split in three.
