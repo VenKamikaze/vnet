@@ -162,6 +162,8 @@ If your privacy notice lists who receives players' addresses, add the server.
 
 **Keep polling.** A player whose game does not call `vnet_poll()` for over a second (a level loads, a debugger) looks dead to the others: they send through the relay meanwhile and return to the direct path about half a second after the game goes on; after 15 s they give the path up, and it is set up again later. A page in the background gets no animation frames, so with a main loop driven by those alone the same happens. With the wake callback ([above](#hidden-browser-tabs)) every ping wakes the page and the path stays in use. vnet does not take its own standstill for silence of the others. The price: a page that polls only about once a second needs several seconds, not one, to notice that a path has gone silent, and what it sends until then is lost.
 
+**A player who has left can linger.** The relay does not say when a member leaves. One who leaves the room with a modified client, but keeps its direct path to you, can still pass for the player who gets its address next, and receive what you send to that player, until the new one has sent you a few datagrams (for ever, if it sends none). A game that cares should put its own session id or authentication inside its datagrams.
+
 For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up`, `direct_failed` and `direct_down`. `VNET_IMPAIR` applies to direct datagrams too. Native builds accept `VNET_DIRECT_AUTO` and stay on the relay, so one config serves every build; a backend without a relay refuses it (`VNET_EINVAL`).
 
 The relay's operator can forbid direct paths ([`-direct=off`](../relay/README.md#direct-paths)); the game then simply stays on the relay.
