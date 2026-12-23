@@ -9,12 +9,15 @@
 //   node direct_browser.test.js --relay-bin PATH --peer-bin PATH --probe-bin PATH
 //        --old-probe-bin PATH --web-dir DIR [--only WORD] [--report 0]
 //
-// --old-probe-bin is direct_probe built with vnet 0.5.0. No page is ever given a
-// STUN server, so nothing outside this machine is contacted. The scenarios run
+// --old-probe-bin is direct_probe built with vnet 0.5.0. The only STUN server any
+// page is given is a socket of this test, so nothing outside this machine is
+// contacted. The scenarios run
 // side by side where they can; "idle" needs more than two minutes by its nature
 // (vnet sends the frame that keeps a room open once a minute).
 'use strict';
 const { spawn, execFileSync } = require('child_process');
+const dgram = require('dgram');
+const os = require('os');
 const readline = require('readline');
 const { chromium, arg, check, failureCount, withTimeout, startRelay: startRelayProcess, getJSON, serveWeb,
   openPeerPage, pageResult, pageRoom } = require('./harness');
@@ -106,6 +109,20 @@ async function arrivals(p, o, ms) {
   const a = (await p.state()).peers[o].got;
   await sleep(ms);
   return (await p.state()).peers[o].got - a;
+}
+
+// Stands in for a STUN server: counts the binding requests and answers none.
+function stunSink() {
+  // (Chromium asks from its real interfaces, which cannot reach 127.0.0.1.)
+  const own = Object.values(os.networkInterfaces()).flat().find((i) => i.family === 'IPv4' && !i.internal);
+  const host = own ? own.address : '127.0.0.1';
+  const sock = dgram.createSocket('udp4');
+  const sink = { requests: 0, close: () => sock.close() };
+  sock.on('message', (m) => { if (m.length >= 20 && m.readUInt16BE(0) === 1) sink.requests++; });
+  return new Promise((resolve) => sock.bind(0, host, () => {
+    sink.url = `stun:${host}:${sock.address().port}`;
+    resolve(sink);
+  }));
 }
 
 const noErrors = (name, ...pages) => {
@@ -283,6 +300,22 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
+  // Nobody sends, so no failing send can give it away: the browser's events must.
+  async quiet({ browser, origin }, t) {
+    const relay = await startRelay();
+    const a = await openProbe(browser, origin, relay, null);
+    const b = await openProbe(browser, origin, relay, await a.room());
+    await Promise.all([a.direct(2), b.direct(1)]);
+    await Promise.all([a.cmd('stop'), b.cmd('stop')]);
+    await sleep(500);
+    await b.page.evaluate(() => { window.__pcs[0].close(); });
+    await Promise.all([a.until(2, 'back to the relay', (x) => x.path === 'relay', 5000), b.until(1, 'back to the relay', (x) => x.path === 'relay', 5000)]);
+    check(true, `${t}: the channel closes while nobody sends: both go back to the relay`);
+    noErrors(t, a, b);
+    await close(a, b);
+    relay.child.kill('SIGTERM');
+  },
+
   async old({ browser, origin }, t) {
     const relay = await startRelay();
     const a = await openProbe(browser, origin, relay, null);
@@ -304,20 +337,25 @@ const scenarios = {
 
   async oneside({ browser, origin }, t) {
     const relay = await startRelay();
-    const a = await openProbe(browser, origin, relay, null);
-    const b = await openProbe(browser, origin, relay, await a.room(), { direct: false });
+    const stun = await stunSink();
+    const args = ['--stun', stun.url];
+    const a = await openProbe(browser, origin, relay, null, { args });
+    const b = await openProbe(browser, origin, relay, await a.room(), { direct: false, args });
     // A's first request is answered with a no, so the path never even looks tried.
     await a.until(2, 'hearing 2', (x) => x.got > 30);
     const s = await a.state();
     check(s.peers[2].path === 'relay' && s.stats.direct_failed === 0, `${t}: one has it off: refused at once, not timed out`);
     await sleep(3000);
     check((await a.pcs()) + (await b.pcs()) === 0, `${t}: no peer connection on either side`);
+    check(stun.requests === 0, `${t}: and nobody has asked the STUN server`);
     const [sa, sb] = [await a.state(), await b.state()];
     check(sa.stats.direct_failed === 0 && sa.peers[2].path === 'relay' && sb.stats.unroutable === 0, `${t}: and it stays that way`);
     // The player changes the setting.
     await b.cmd('on');
     await Promise.all([a.direct(2), b.direct(1)]);
     check(true, `${t}: turned on during the game: direct`);
+    check(stun.requests > 0, `${t}: now it has been asked (${stun.requests} requests)`);
+    stun.close();
     noErrors(t, a, b);
     await close(a, b);
     relay.child.kill('SIGTERM');

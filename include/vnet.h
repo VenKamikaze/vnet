@@ -36,10 +36,10 @@
  *  - After setup, steady-state send/receive/poll performs no heap
  *    allocation (queues are sized and allocated in vnet_create() and
  *    vnet_open(); setting up a direct path allocates a buffer that is freed
- *    when the attempt ends). That is vnet's own code: in a browser build, Emscripten's
- *    WebSocket glue, vnet's WebTransport and WebRTC glue (a copy of every frame in each
- *    direction, in JavaScript) and the browser allocate for every message or
- *    datagram that arrives or is sent.
+ *    when the attempt ends). That is vnet's own code: in a browser build,
+ *    Emscripten's WebSocket glue, vnet's WebTransport and WebRTC glue (a copy
+ *    of every frame in each direction, in JavaScript) and the browser allocate
+ *    for every message or datagram that arrives or is sent.
  *  - Threading: a vnet context, and every loopback network and context
  *    attached to it, must be used from one thread at a time. Separate
  *    UDP contexts may be used from separate threads.
