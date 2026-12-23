@@ -292,3 +292,90 @@ Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one t
    This keeps vnet dependency-free and covers native games such as jfSW and Odamex.
 2. **Native↔browser: WebRTC in native builds.** Only libdatachannel is realistic. It is C++17, pulls in OpenSSL or mbedTLS, usrsctp and libjuice, and **starts its own threads**, which goes against vnet being "dependency-free" and "no threads". It would have to be a separate optional backend (`VNET_WITH_DATACHANNEL`, off by default), with its callbacks handing data to the game thread through a locked queue, and the SCTP send buffer shrunk (the UT2004 lesson). Do it only if a consumer needs native↔browser direct paths.
 3. **TURN, if ever needed.** Only if a consumer wants WebRTC-only operation without vnet's relay. The relay would hand out ICE servers (in a new frame type or an HTTP endpoint), minting short-lived credentials for coturn (`use-auth-secret`, an HMAC it can compute itself) or Cloudflare's TURN (an API call with a key that must stay on the server). A self-contained option is to embed `pion/turn` (Go, MIT) in the relay binary. `vnet_ice_server` already has the fields.
+
+## Outcome
+
+*Written by the implementer, 23 Dec 2026, before the review.* Everything under In scope and Tests is there except the Firefox run (no Firefox in the container). Version 0.6.0.
+
+### What landed
+
+- **`src/direct.c`, `src/direct.h`** (portable): path table, message codec, state machine, backoff, room-idle frame. **`src/direct_rtc.c`**: the WebRTC glue, a stub that reports "no path type" in native builds.
+- **`src/relay_client.c`**: hooks in send, in receive (port-0 frames), in poll, in the wait deadline, on `READY`, on failure and on destroy.
+- **API** as designed, plus validation: `vnet_create()` returns `VNET_EINVAL` for an ICE server that is not `stun:`/`stuns:` (so `turn:` is refused until there is a brief for it), for more than 8 servers, and for a URL over 255 characters or with spaces or control characters.
+- **Relay:** `-direct=on|off` (`VNET_RELAY_DIRECT`; any other value stops the start-up), `Config.BlockDirect`, `direct_blocked` in `/stats`. A blocked frame does not count as room traffic.
+- **Tests:** 59 C tests (`tests/test_direct.cpp`), 5 Go tests, `tests/browser/direct_browser.test.js` (53 checks, wired into `scripts/test-browser.sh`), `examples/direct_probe.c` for the latter, `--direct` and `--stun` in `examples/relay_peer.c` and the test page.
+- **The 0.5.0 member** of the browser test is `direct_probe.c` compiled against a build of the tag `v0.5.0`. `test-browser.sh` fetches the tag if the clone lacks it (CI checks out without tags). That fetch has not run in CI yet.
+
+### Numbers
+
+Chromium 158 (headless, Playwright), all on one machine, so these say nothing about real networks.
+
+| | measured |
+|---|---|
+| Two pages, from opening the second page to both `DIRECT` | about 290 to 310 ms, page load included |
+| Path closed at one end (`RTCPeerConnection.close()`), 50 datagrams/s each way | both back on the relay at once; 0 datagrams missing, longest silence 34 ms |
+| **Path that goes silent** (UDP port dropped with `iptables`, by hand, 3 runs) | **both back on the relay after 5.24 to 5.28 s; 261 to 263 datagrams missing at 50/s, in each direction**; direct again about 29 s after the block was lifted (the path had lasted under 30 s, so the 30 s backoff applied) |
+| Full datagram (1104 bytes on the channel): fragmented? | **No.** A one-way run: 100 messages, 100 packets of 1154 bytes. 1160-byte messages still take one packet each, 1170-byte ones two. In the test: 156 messages, 172 packets (with acknowledgements and STUN checks), 1138 bytes per message. No cap needed |
+| 6-page full mesh, 30 datagrams/s to each other | all 15 pairs `DIRECT` 163 and 195 ms (two runs) after the last page was in its room; 5.8 % and 5.3 % of a core per page (renderer process only), against 5.2 % and 4.7 % through the relay; nothing missing |
+| Room-idle frame with `-room-idle 75s` | 4 frames from 2 pages in 150 s; the room expired once the pages stopped sending |
+| Memory | 46 KB per relay context (on or off), 31 KB more per attempt in progress (at most 16), freed when it ends |
+
+The five seconds are the browser's own detection time (`disconnected`), which the brief makes the main detector. The other detector (relay data for over 1 s) cannot help when both ends go silent together. For a lockstep game that is a 5 s freeze; see Follow-ups.
+
+### Deviations
+
+1. **Events are polled, not called back.** The ops table has `event()` instead of callbacks: JavaScript queues, `vnet_poll()` collects, as in `relay_wt.c`. Nothing can call into a destroyed context.
+2. **An attempt has a 15 s limit.** The brief only limits unanswered messages; an ICE check that never ends would have held one of the 16 places. Time a suspended page could not use does not count.
+3. **The proof is repeated:** every 250 ms while probing, and 8 times after `DIRECT`. The channel is unreliable, and one lost proof would leave one side on the relay.
+4. **"Heard through the relay for 1 s" starts after those 8 proofs,** because until then the peer may simply not have had one. A 2000-seed run of the lossy-room test had found paths torn down for that reason (12 of 2000 at 20 % loss). It also needs relay data that *goes on* for over 1 s: single stragglers do not add up, and direct datagrams do not cancel it. Otherwise a member that left the room but kept its channel could hold on to an address that already has a new owner.
+5. **"There is still traffic"** means a game datagram within the last 5 s.
+6. **`navigator.connection`'s `change`** counts only when `connection.type` changed. Chromium also fires it for every new bandwidth estimate, which would reset the backoff all the time. Where `type` is missing (desktop) only `online` is left.
+7. **A `HELLO(0)` within 10 s of the start of a session is ignored** as a late copy, so a new member at a reused address may wait for that long.
+8. **`REFUSED` survives `vnet_set_direct()` off and on;** the peer's `HELLO` lifts it, as designed.
+9. **`set_direct(off)` answers an attempt in progress with a `NOPE`,** and a `DOWN` only if its channel was already open.
+10. **Limits per attempt:** 63 messages each way, 32 candidates sent, candidate lines up to 400 bytes, candidates in printable ASCII only.
+11. **Sending counts as traffic even if nobody is there.** A game that sends to an empty address uses up attempts on it (5, then no more). The `HELLO` of whoever joins there starts one regardless.
+12. **`relay_peer --direct`** accepts its messages in any order, and waits up to 5 s for the path before it sends them.
+
+### Mutations
+
+Each applied to a copy, tests run, never committed.
+
+| mutation | caught by |
+|---|---|
+| accept an `OFFER` nobody agreed to | 2 C tests (`UnsolicitedMessagesCreateNothing`, `HigherMemberAsks...`) |
+| make the connection before the peer's `HELLO` | 33 C tests; in the browser `oneside` (a connection exists) |
+| off: no `NOPE` / off ignored | 5 / 3 C tests; browser `oneside` |
+| `NOPE` does not end it; the higher member offers | 4; 47 |
+| no retransmission; 9 sends; stale session in `ACK`, in `DOWN`; no duplicate check; fragment index unchecked; candidate before the description | 4; 1; 1; 3; 1; 1; 2 |
+| `DIRECT` without proof; sending on the channel while `PROBING` | 1; 1 |
+| no demotion on a lost connection / on `DOWN` / on relay data; no `DOWN` sent; datagram lost on a closed channel | 7 / 2 / 2; 7; 1 |
+| flapping resets the backoff; no 2 s retry; no stop after 5; retry without traffic; signalling counts as traffic; network change ignored | 1; 3; 1; 45; 3; 1 |
+| unlimited attempts by `HELLO`; old connection kept on a new session; ended session revived; no cap of 16 | 2; 3; 1; 1 |
+| no room-idle frame; always sent; own port-0 frame counted | 1; 1; 2 |
+| `vnet_wait()` ignores the timers; spins when all places are taken | 3; 1 |
+| ICE list not copied; connections survive `FAILED`; `AUTO` allowed on UDP | 1; 1; 1 |
+| relay: no check / own frames blocked too / always on / all ports / counts as room traffic / not counted | 1 or 2 Go tests each |
+| browser: routing always through the relay | `pair` (`/stats` shows the frames) |
+| browser: no candidates sent; ordered channel; messages do not wake | `pair`; `pair`; `wake` |
+| browser: close and state events ignored | first **survived** (`death` passes because the next send fails); the scenario `quiet` was added and catches it |
+| a fragment that arrives twice replaces the first copy | **survives:** no visible difference, both come from the same sender |
+
+### Test runs
+
+- CTest (Debug, GCC, `-Werror`): 335 of 335, one of them skipped (`UdpFamily.Ipv6LoopbackRoundTrip`, no `::1` here). The same with Clang (Release) and with `-fsanitize=address,undefined`.
+- `go vet`, `gofmt`, `go test -race ./...`: pass.
+- `scripts/test-browser.sh`: exit 0; 217 checks, 0 failed (WebSocket 20, WebTransport 62, wake 36, bursts 46, direct paths 53). An earlier full run failed one check of the new test that was too strict (exactly 8 `unroutable`; 7 is right when the page asks before the old member is there); it now accepts 1 to 8. Five of the scenarios were then repeated 3 times without a failure.
+- No existing test was changed.
+
+### Not tested
+
+- **Firefox and Safari.** Neither is available here.
+- **A real network:** NATs, a real STUN server (the test page is given a local socket that only counts requests: none before both agreed, some after), a Wi-Fi to mobile handover, the `online` and `change` events in a browser (the C side is tested with a fake event).
+- **MinGW:** no toolchain in the container; CI builds it.
+
+### Follow-ups
+
+1. **A faster detector for a path that goes silent.** Five seconds is long for a game. For example: a channel message as a ping when nothing has come for a while, and back to the relay after about 1 s without an answer. This changes design 5, so it needs a decision.
+2. **A member that leaves the room but keeps its data channel** (a modified client) can go on talking to the peers it was direct with until its address is reused, because the relay announces no departures. Join/leave notifications would close that.
+3. Those already listed above (native paths, TURN).

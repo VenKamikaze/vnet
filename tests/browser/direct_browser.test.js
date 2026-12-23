@@ -30,6 +30,8 @@ if (!PROBE_BIN || !OLD_PROBE_BIN) { console.error('--probe-bin and --old-probe-b
 // A failed scenario must not leave its relay (or a native member) running.
 const children = new Set();
 process.on('exit', () => children.forEach((c) => c.kill('SIGTERM')));
+// Nor may a hang block a CI job: the whole test takes about six minutes.
+setTimeout(() => { console.error('ERROR: watchdog: still running after 15 minutes'); process.exit(1); }, 15 * 60000).unref();
 async function startRelay(args) {
   const r = await startRelayProcess(args);
   children.add(r.child);
