@@ -29,6 +29,28 @@ func envName(flagName string) string {
 	return "VNET_RELAY_" + strings.ToUpper(strings.ReplaceAll(flagName, "-", "_"))
 }
 
+// onOff is a flag that takes "on" or "off".
+type onOff bool
+
+func (o *onOff) String() string {
+	if *o {
+		return "on"
+	}
+	return "off"
+}
+
+func (o *onOff) Set(s string) error {
+	switch s {
+	case "on":
+		*o = true
+	case "off":
+		*o = false
+	default:
+		return errors.New(`must be "on" or "off"`)
+	}
+	return nil
+}
+
 func main() {
 	fs := flag.NewFlagSet("vnet-relay", flag.ExitOnError)
 	var (
@@ -64,6 +86,8 @@ func main() {
 		trustXFF   = fs.Bool("trust-forwarded-for", false, "take client IPs from X-Forwarded-For (only behind a trusted proxy)")
 		verbose    = fs.Bool("v", false, "log room creation and closure")
 	)
+	direct := onOff(true)
+	fs.Var(&direct, "direct", "let members set up direct paths with each other, which shows them each other's IP address: on or off (off drops the signalling, DATA to port 0 of another member)")
 	// Environment first, then the command line on top.
 	fs.VisitAll(func(f *flag.Flag) {
 		if v, ok := os.LookupEnv(envName(f.Name)); ok {
@@ -99,6 +123,7 @@ func main() {
 		ReplyPerSec:       *hsRate * 2,
 		ReplyBurst:        *hsBurst * 2,
 		TrustForwardedFor: *trustXFF,
+		BlockDirect:       !bool(direct),
 	}
 	if *origins != "" && *origins != "*" {
 		cfg.AllowedOrigins = strings.Split(*origins, ",")

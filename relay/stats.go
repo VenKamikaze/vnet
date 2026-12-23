@@ -12,6 +12,7 @@ type stats struct {
 	rateLimited       atomic.Uint64 // frames dropped by a per-client or per-source limit
 	unroutable        atomic.Uint64 // DATA whose destination is not a member of the sender's room
 	dataForwarded     atomic.Uint64
+	directBlocked     atomic.Uint64 // DATA to port 0 of another member, dropped by Config.BlockDirect
 	unknownToken      atomic.Uint64 // authenticated-type frames with an unknown token
 	handshakeRejected atomic.Uint64
 	handshakeRetries  atomic.Uint64 // CREATE/JOIN repeats answered idempotently
@@ -50,6 +51,7 @@ type Stats struct {
 	RateLimited       uint64 `json:"rate_limited"`
 	Unroutable        uint64 `json:"unroutable"`
 	DataForwarded     uint64 `json:"data_forwarded"`
+	DirectBlocked     uint64 `json:"direct_blocked"`
 	UnknownToken      uint64 `json:"unknown_token"`
 	HandshakeRejected uint64 `json:"handshake_rejected"`
 	HandshakeRetries  uint64 `json:"handshake_retries"`
@@ -93,7 +95,7 @@ func (h *Hub) snapshot() Stats {
 		RxFrames: s.rxFrames.Load(), TxFrames: s.txFrames.Load(),
 		Malformed: s.malformed.Load(), Oversize: s.oversize.Load(),
 		RateLimited: s.rateLimited.Load(), Unroutable: s.unroutable.Load(),
-		DataForwarded: s.dataForwarded.Load(), UnknownToken: s.unknownToken.Load(),
+		DataForwarded: s.dataForwarded.Load(), DirectBlocked: s.directBlocked.Load(), UnknownToken: s.unknownToken.Load(),
 		HandshakeRejected: s.handshakeRejected.Load(), HandshakeRetries: s.handshakeRetries.Load(),
 		RepliesSuppressed: s.repliesSuppressed.Load(),
 		RoomsCreated:      s.roomsCreated.Load(), RoomsClosed: s.roomsClosed.Load(),
