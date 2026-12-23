@@ -401,7 +401,7 @@ The review of the ping found that a former member could again hold a reused addr
 | sends a datagram and then "no", every 100 ms: datagrams taken for the owner's | 20 ms / 200 ms / 2 s / 10 s | 6000 / 5999 / 5990 / 5950, no end | 11 / 17 / 41 / 201, over after 1.0 / 1.6 / 4.0 / 20 s |
 | says "no" only when the owner speaks: datagrams that missed the owner | 200 ms / 2 s / 10 s / 60 s | 11998 / 28153 / 29393 / 28443 of 28500 to 29995, no end | 40 / 470 / 2470 / 14970, over after 2.1 / 10 / 50 / 300 s |
 
-So the damage is bounded by a number of words of the owner (3 when the old member sends datagrams, 6 when it only listens), not by time, and an owner that says something once a minute is robbed for five minutes. Two other ways found on the way are tested too: datagrams only in short bursts between silences, and only during the 0.5 s of doubt. A search through 2800 random ghosts (up to five phases of saying one thing or another, in step with the owner or not) found none that gains without end; 60 of them are in the test. A listener that never hears the owner at all is as before (follow-up 1).
+So the damage is bounded by a number of words of the owner, not by time: 3 or 4 when the old member sends datagrams and 6 when it only listens, if they are a second or more apart, and a few seconds if they are closer. An owner that says something once a minute is robbed for five minutes. Two other ways found on the way are tested too: datagrams only in short bursts between silences, and only during the 0.5 s of doubt. A search through 2800 random ghosts (up to five phases of saying one thing or another, in step with the owner or not) found none that gains without end; the test in the repository goes through 40. A listener that never hears the owner at all is as before (follow-up 1).
 
 Honest pairs pay for it at heavy loss only, see "Loss" above.
 
@@ -462,7 +462,7 @@ Each applied to a copy, tests run, never committed.
 
 ### Test runs
 
-- CTest (Debug, GCC, `-Werror`): 372 of 372, one of them skipped (`UdpFamily.Ipv6LoopbackRoundTrip`, no `::1` here). The same with Clang (Release) and with `-fsanitize=address,undefined`.
+- CTest (Debug, GCC, `-Werror`): 384 of 384, one of them skipped (`UdpFamily.Ipv6LoopbackRoundTrip`, no `::1` here). The same with Clang (Release) and with `-fsanitize=address,undefined`.
 - `go vet`, `gofmt`, `go test -race ./...`: pass.
 - `scripts/test-browser.sh`: exit 0; 242 checks, 0 failed (WebSocket 20, WebTransport 62, wake 36, bursts 46, direct paths 78).
 - On the way: one run of the first version failed a check of the new browser test that was too strict (exactly 8 `unroutable`; 7 is right when the page asks before the old member is there; it now accepts 1 to 8). The flood test ran into the 60 s limit of CTest with the sanitizers; it now sends fewer messages, and the long test of `vnet_set_direct()` was split in three.
