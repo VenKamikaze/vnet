@@ -711,7 +711,8 @@ uint64_t vnet_time(vnet *v);
  * directions, and the round-trip time changes with it: a game that measures
  * that once should allow for a drop back to the relay. During a change a
  * datagram may arrive out of order or be lost, as always. A path that dies
- * without a sign is noticed after about a second.
+ * without a sign is noticed after about a second, but only after several seconds
+ * by a program that calls vnet_poll() just once a second or so.
  * VNET_EINVAL for a NULL argument or an address that is not IPv4; VNET_ENOTSUP
  * on a backend that is not a relay backend.
  */

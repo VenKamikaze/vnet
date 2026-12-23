@@ -208,7 +208,7 @@ Messages with both ports 0 are not datagrams:
 
 A datagram on the channel says "I hear you" too, so **a member may send datagrams on the channel only while it hears the other side and the last message from there said that it is heard** (in the first 1.1 s the second half is taken for granted). Otherwise it sends them through the relay, and keeps the channel and the pings. It goes back when both are true again; vnet waits until it has heard the other side for 0.5 s, longer after repeated silences. After 15 s of silence it gives the session up with a `DOWN`.
 
-The relay does not say when a member leaves, so the other end of a channel can be a former member whose address has a new owner. Datagrams from that address through the relay, while the channel goes on saying "I hear you", are the sign of that. vnet closes the channel at the third such case (counting at most two a second, and none in the first second after it has switched to the channel, up to four times).
+The relay does not say when a member leaves, so the other end of a channel can be a former member whose address has a new owner. Such a member may say anything on the channel, "I don't hear you" included, so its word proves nothing. The sign is: datagrams from that address through the relay, and after them a datagram on the channel, or an "I hear you" that makes this side use it. An honest peer gives that sign once when it comes back after a silence. vnet closes the channel at the third such case, counts at most two a second, and leaves out the first four times it starts to use the channel, with the second that follows. The path is then set up anew, which only the owner of the address can do, because signalling goes through the relay.
 
 ## Limits
 

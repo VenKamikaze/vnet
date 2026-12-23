@@ -138,7 +138,9 @@ One `RTCPeerConnection` per peer, created from `EM_JS` code next to `relay_ws.c`
   - **The end:** after 15 s without a message, or as soon as the browser reports the connection dead, the path is torn down (`DOWN`) and retried as below. For the 30 s rule below it counts as having ended when the silence began.
   - **Our own standstill is not the peer's silence.** Waiting messages are taken before anything is judged, and time between two polls beyond 250 ms does not count.
   - **Relay data while the channel is quiet:** if an ordinary datagram comes through the relay and nothing has come on the channel for 450 ms, the peer has switched already. Do the same at once, and for 0.5 s don't believe messages that say it hears us. (When one direction dies, SCTP gets no acknowledgements and the messages of the *other* direction stop too, the "I don't hear you" among them.)
-- **A reused address:** the relay announces no departures, so the other end of a channel may be a member that has left while its address has a new owner. That one is heard through the relay. If the channel says "I hear you" after that, count it, at most once in 500 ms; at the third time the address has a new owner, and the path is torn down. Nothing takes a count back. For 1 s after switching to the path nothing is counted, because what the peer sent through the relay before may still arrive, but only the first 4 times. A peer that is on the relay because of a silence says that it does *not* hear this side, so it is not mistaken for a new owner.
+- **A reused address:** the relay announces no departures, so the other end of a channel may be a member that has left while its address has a new owner. That one is heard through the relay. The channel cannot be asked: a modified client can say "I don't hear you" there whenever the new owner is about to speak. So what is said on the channel does not matter for this. Whoever was heard through the relay, whatever the state of the path, and *then* uses the channel (sends a datagram on it) or makes this side use it (by saying "I hear you") is counted, at most once in 500 ms; at the third count the path is torn down. Nothing takes a count back.
+  - An honest peer does the same when it comes back from a silence. So the first 4 times this side starts to use the path (the first is when it comes up), what was heard before is forgotten and nothing is counted for 1 s. From then on every return counts, and after about 6 silences the path is set up anew. That is also a check: signalling goes through the relay, where only the owner of the address gets it.
+  - Datagrams that arrive on the channel in the 0.5 s of doubt above are not counted. They can be old ones that SCTP held back.
 - **Retry (relay to direct):** this works the same whichever relay transport the member is on.
   - After a failed attempt, try again after 30 s, doubling up to 5 min, and only if there is still traffic with that peer. **Stop after 5 failed attempts in a row**: a NAT's behaviour rarely changes mid-game.
   - After a direct path that worked drops, make the first new attempt after 2 s, since a network handover is the usual cause. If the path had lasted less than 30 s, continue the previous backoff instead, so a flapping path does not reset it.
@@ -305,7 +307,7 @@ Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one t
 
 ## Outcome
 
-*Written by the implementer, 23 Dec 2026; updated the same day with the fixes from a first independent review ([below](#fixes-after-the-first-review)) and then with [the ping](#the-ping).* Everything under In scope and Tests is there except the Firefox run (no Firefox in the container). Version 0.6.0.
+*Written by the implementer, 23 Dec 2026; updated the same day with the fixes from a first independent review ([below](#fixes-after-the-first-review)), [the ping](#the-ping) and the fixes from a [second review](#fixes-after-the-second-review).* Everything under In scope and Tests is there except the Firefox run (no Firefox in the container). Version 0.6.0.
 
 ### What landed
 
@@ -313,7 +315,7 @@ Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one t
 - **`src/relay_client.c`**: hooks in send, in receive (port-0 frames), in poll, in the wait deadline, on `READY`, on failure and on destroy.
 - **API** as designed, plus validation: `vnet_create()` returns `VNET_EINVAL` for an ICE server that is not `stun:`/`stuns:` (so `turn:` is refused until there is a brief for it), for more than 8 servers, and for a URL over 255 characters or with spaces or control characters.
 - **Relay:** `-direct=on|off` (`VNET_RELAY_DIRECT`; any other value stops the start-up), `Config.BlockDirect`, `direct_blocked` in `/stats`. A blocked frame does not count as room traffic.
-- **Tests:** 96 C tests (`tests/test_direct.cpp`), 5 Go tests, `tests/browser/direct_browser.test.js` (78 checks, wired into `scripts/test-browser.sh`), `examples/direct_probe.c` for the latter, `--direct` and `--stun` in `examples/relay_peer.c` and the test page.
+- **Tests:** 108 C tests (`tests/test_direct.cpp`), 5 Go tests, `tests/browser/direct_browser.test.js` (78 checks, wired into `scripts/test-browser.sh`), `examples/direct_probe.c` for the latter, `--direct` and `--stun` in `examples/relay_peer.c` and the test page.
 - **The 0.5.0 member** of the browser test is `direct_probe.c` compiled against a build of the tag `v0.5.0`. `test-browser.sh` fetches the tag if the clone lacks it (CI checks out without tags). That fetch has not run in CI yet.
 
 ### Numbers
@@ -340,7 +342,7 @@ Chromium 158 (headless, Playwright), all on one machine, so these say nothing ab
 1. **Events are polled, not called back.** The ops table has `event()` instead of callbacks: JavaScript queues, `vnet_poll()` collects, as in `relay_wt.c`. Nothing can call into a destroyed context.
 2. **An attempt has a 15 s limit.** The brief only limits unanswered messages; an ICE check that never ends would have held one of the 16 places. Time a suspended page could not use does not count.
 3. **The proof is repeated** every 250 ms while probing. The channel is unreliable, and one lost proof would leave one side on the relay. Once the path is up, the pings do this.
-4. **Relay data ends a path only if the channel says "I hear you" as well** (design 5, "a reused address"), and three times. The brief first had "relay data for more than 1 s". That tore down paths whose peer had simply not had our proof yet (12 of 2000 seeds of the lossy-room test at 20 % loss), and an earlier version, in which channel data cancelled what was heard, let a member that had left hold on to its address. The new owner's first three datagrams, or those of its first second or two, can still be answered to the old one. An honest peer can be counted when its last datagrams through the relay arrive late, after the fourth return to the path, or when all its "I don't hear you" are lost. Should that add up to three, the path is set up anew after 2 s.
+4. **Relay data ends a path only when the channel is used after it,** and at the third time (design 5, "a reused address"). The brief first had "relay data for more than 1 s". That tore down paths whose peer had simply not had our proof yet (12 of 2000 seeds of the lossy-room test at 20 % loss), and two earlier versions could be held off for ever by a member that had left: one by datagrams on the channel, one by "I don't hear you" ([below](#fixes-after-the-second-review)). The new owner's first datagrams can still be answered to the old member, and datagrams of the old one be taken for the new one's, until the owner has spoken about 3 to 7 times. An honest path is set up anew after about 6 silences, which takes 2 s and goes on the relay meanwhile.
 5. **"There is still traffic"** means a game datagram within the last 5 s.
 6. **`navigator.connection`'s `change`** counts only when `connection.type` changed. Chromium also fires it for every new bandwidth estimate, which would reset the backoff all the time. Where `type` is missing (desktop) only `online` is left.
 7. **A `HELLO(0)` within 10 s of the start of a session is ignored** as a late copy, so a new member at a reused address may wait for that long.
@@ -375,7 +377,7 @@ The review found three serious bugs, each with a proof. All three are fixed, wit
 
 Also: the description check (deviation 16), what the documents say about a player who has direct paths off, and tests for the timers and other mutations that had survived. Writing those tests showed that new `HELLO`s could overtake peers that had been told to wait; that is fixed too.
 
-The 2000-seed run of the lossy-room test (20 % loss) was repeated: 1 seed of 2000 is not direct in time, the same one as before (484, all `HELLO`s of an attempt lost). 300 seeds of the review's own soak test (15 % loss, connections cut at random): all recover.
+The 2000-seed run of the lossy-room test (20 % loss) was repeated: 1 seed of 2000 is not direct in time, the same one as before (484: none of 8 `HELLO`s was answered). The test in the repository covers seeds 1 to 200 only, so it never gets there; seed 484 has a test of its own: the attempt fails without a connection having been made, and both are direct after the 30 s backoff. 300 seeds of the review's own soak test (15 % loss, connections cut at random): all recover.
 
 **Tests that were changed.** Only tests of this brief. `APeerHeardThroughTheRelayForASecondHasSwitchedBack` demanded that a direct datagram cancels what was heard through the relay, which is bug 3; it now demands the opposite, and since the ping also that a peer which says it does not hear us is not torn down. With the ping, peers with an open channel ping in the tests' `Run()`, and tests that counted proofs or looked for "nothing due" on an open path were adapted. `NoRetryWithoutTraffic` allows for the one `NOPE` of deviation 15. In others the fake descriptions got an `m=` line, and time passes between repeated messages.
 
@@ -385,10 +387,25 @@ As in design 5; the numbers are 200 ms between pings and 1.1 s to silence rather
 
 - **What the API says.** While a silent path is watched, `vnet_peer_path()` returns `VNET_PATH_PROBING` ("through the relay, while a direct path is being tried" fits), and `vnet_stats` counts nothing: `direct_down` goes up only when the path is given up, `direct_up` only for a new connection. No new constant or counter.
 - **One dead direction needed more than the ping.** In Chromium the messages of the *working* direction stop as well after about 0.7 s, for want of SCTP acknowledgements, and then come in heaps. The first version therefore took 2.3 s on the side that still heard something (115 datagrams lost). Hence the rule about relay data on a quiet channel. It needs the deaf side to have something to send; if it has nothing but pings, the other side stops at its own 1.1 s of silence, after 1.16 s at the most here (1 run each with only one side sending).
-- **Loss** (C test, one side sending 17/s, the other nothing, so that it is heard by its pings only; 40 runs of ten minutes each): 0.03 switches to the relay in ten minutes at 10 %, 0.8 at 20 % and 5.6 at 30 %, on the direct path 99.1 % of the time or more. At 30 % the path was set up anew twice in those 400 minutes (deviation 4). With one datagram a second from the quiet side: 0, 0.1 and 2.0.
+- **Loss** (C test, one side sending 17/s, the other nothing, so that it is heard by its pings only; 40 runs of ten minutes each): 0.03 switches to the relay in ten minutes at 10 %, 0.8 at 20 % and 5.6 at 30 %, on the direct path 98.9 % of the time or more. At 30 % the path was set up anew 20 times in those 400 minutes (deviation 4; twice before the fixes after the second review), and it was direct 98.9 % of the time (99.1 % before); at 10 and 20 % never, before or after. With one datagram a second from the quiet side: 0, 0.1 and 2.0.
 - **A former member with pings** (C test, 11 ways of using them, for ten minutes against a new owner that sends every 2 s): it gets 0 to 4 of 300 replies.
 - **A page in the background**, tried by hand in a real hidden tab (Chromium with a window under Xvfb, 1 run each): with the wake callback the path stayed direct for all of 25 s. Without it the page does not poll at all; its peer was on the relay after the silence, gave the path up, and was direct again 2.4 s after the page came back. In the automated test (headless Chromium never hides a page) a page that polls once a second stays direct and loses nothing.
 - **A page that stands still for 3 s:** 0 of 50 datagrams a second lost, same path afterwards.
+
+### Fixes after the second review
+
+The review of the ping found that a former member could again hold a reused address without end, this time with pings: relay data was evidence only while this side was sending directly, and "I don't hear you" on the channel switched that off. (For a busy new owner this was worse than before the ping.) Now it counts in every state (design 5, "a reused address"). Ten minutes, this side sending 50 datagrams a second, the new owner every so often:
+
+| the old member | owner speaks every | before | now |
+|---|---|---|---|
+| sends a datagram and then "no", every 100 ms: datagrams taken for the owner's | 20 ms / 200 ms / 2 s / 10 s | 6000 / 5999 / 5990 / 5950, no end | 11 / 17 / 41 / 201, over after 1.0 / 1.6 / 4.0 / 20 s |
+| says "no" only when the owner speaks: datagrams that missed the owner | 200 ms / 2 s / 10 s / 60 s | 11998 / 28153 / 29393 / 28443 of 28500 to 29995, no end | 40 / 470 / 2470 / 14970, over after 2.1 / 10 / 50 / 300 s |
+
+So the damage is bounded by a number of words of the owner (3 when the old member sends datagrams, 6 when it only listens), not by time, and an owner that says something once a minute is robbed for five minutes. Two other ways found on the way are tested too: datagrams only in short bursts between silences, and only during the 0.5 s of doubt. A search through 2800 random ghosts (up to five phases of saying one thing or another, in step with the owner or not) found none that gains without end; 60 of them are in the test. A listener that never hears the owner at all is as before (follow-up 1).
+
+Honest pairs pay for it at heavy loss only, see "Loss" above.
+
+Also: `vnet_wait()` could return at once, again and again, for part of a silence (the time from which the path may be used again had passed, but the peer was quiet again); every direct-path test now checks after every poll that nothing is overdue. More tests for the small print: unknown bits of a ping, doubts that end with the path, a first `ACK` beyond the budget, what is owed after `vnet_set_direct()`, a late `NOPE`.
 
 ### Mutations
 
@@ -430,7 +447,16 @@ Each applied to a copy, tests run, never committed.
 | back at once; after one message; the wait does not grow, reset, or stop growing; does not start again after a gap | 4; 1; 1 each; 1 |
 | never given up; without a `DOWN`; the silence counts as time the path was up | 4; 1; 1 |
 | relay data on a quiet channel ignored; believed too soon again; also when the channel is alive | 1; 1; 7 |
-| relay evidence: never; although the peer says no; no grace; grace without limit; not spaced; once is enough; taken back | 5; 1; 3; 1; 2; 3; 1 |
+| relay evidence: never; no grace; grace without limit; not spaced; once is enough; taken back | 5; 3; 1; 2; 3; 1 |
+| *after the second review:* | |
+| relay evidence only while sending directly (the hole); datagrams not counted while not; "yes" not counted | 3; 1; 5 |
+| old datagrams counted in the time of doubt; "yes" counted although it changes nothing; "no" counted; doubt renewed while on the relay | 1; 2; 6; 1 |
+| free returns without limit; free again after 30 s; evidence dropped, or counts taken back, on every return | 4; 1; 3; 4 |
+| next-due in the past during the way back | 1 |
+| ping: any bit is a yes, only the byte 1 is, only a ping of one byte is; doubt inherited by a new path | 1 each |
+| first `ACK` beyond the budget not sent at all; what is owed survives `vnet_set_direct()` | 1; 1 |
+| `NOPE` taken for an ended session, in any state, for any session; not repeated to a `HELLO` that was put off; sent to every ended one | 4; 4; 3; 1; 1 |
+| `count_next` not reset for a new path | no difference possible (it ends at most 0.5 s after the old path, and a new one counts nothing in its first second): the reset is removed |
 | next-due without: ping, silence, the way back, the end, the first 1.1 s; due in the past | 1 each |
 | a fragment that arrives twice replaces the first copy | **survives:** no visible difference, both come from the same sender |
 
