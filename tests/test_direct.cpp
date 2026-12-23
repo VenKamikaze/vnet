@@ -1626,7 +1626,8 @@ TEST_F(DirectRoom, OneSideDropsAndBothRecover) {
 // ------------------------------------- what others can make us send, bounded
 
 // Up to 252 hostile members. A few send 600 messages a second each (the most the
-// relay lets through); many send 100, or this would take minutes.
+// relay lets through); many send 20, or this would take minutes (each gets 8
+// answers a second at most, so that is still a flood).
 class DirectFlood : public Direct {
 protected:
     enum { kDirectOff, kDirectOn, kNative };
@@ -1641,7 +1642,7 @@ protected:
     void Hostile(int first, int peers, const std::function<Ctl(int peer, uint32_t n)> &make) {
         clk.now += 10;
         if (clk.now % 1000 < 10) tp.in.push_back(B({RELAY_T_KEEPALIVE}));
-        for (int k = 0; k < (peers > 7 ? 1 : 6); k++)
+        for (int k = 0; k < (peers <= 7 ? 6 : clk.now % 50 < 10 ? 1 : 0); k++)
             for (int i = 0; i < peers; i++) {
                 Ctl c = make(first + i, ++n);
                 tp.in.push_back(DataToClient(c.peer, 0, 0, CtlBytes(c)));
@@ -2173,56 +2174,60 @@ TEST_F(Direct, ASessionRefusedForLackOfRoomStaysRefused) {
     EXPECT_EQ(h[0].session, 78u);
 }
 
-TEST_F(DirectRoom, AnyOrderOfTurningItOffAndOnEndsInADirectPath) {
+class DirectSwitches : public DirectRoom, public ::testing::WithParamInterface<int> {};
+
+TEST_P(DirectSwitches, AnyOrderOfTurningItOffAndOnEndsInADirectPath) {
     // Every sequence of up to six switches of two players that leaves both on,
     // with short and long pauses, and with either one, or both, talking.
+    const int talk = GetParam();
     int cases = 0;
     uint64_t worst = 0;
     for (int n = 1; n <= 6; n++)
         for (int seq = 0; seq < 1 << n; seq++) {
             if (__builtin_popcount((unsigned)seq) % 2 || (n - __builtin_popcount((unsigned)seq)) % 2) continue;
-            for (int pause : {0, 20, 300, 3000, 11000, -1})
-                for (int talk = 1; talk <= 3; talk++) {
-                    SCOPED_TRACE(testing::Message() << "n " << n << " seq " << seq << " pause " << pause << " talk " << talk);
-                    rnd = (uint32_t)(n * 1000 + seq);
-                    Member &a = Join(1), &b = Join(2);
-                    auto step = [&] {
-                        if (talk & 1) SendTo(a, b, "x");
-                        if (talk & 2) SendTo(b, a, "y");
-                        Step();
-                    };
-                    auto run = [&](int ms) { for (int t = 0; t < ms; t += 20) step(); };
-                    run(500);
-                    ASSERT_EQ(Path(a, b), VNET_PATH_DIRECT);
-                    bool on[2] = {true, true};
-                    for (int i = 0; i < n; i++) {
-                        int who = seq >> i & 1;
-                        on[who] = !on[who];
-                        vnet_set_direct(who ? b.v : a.v, on[who]);
-                        run(pause >= 0 ? pause : Roll(50) ? 40 : 4000);
-                    }
-                    ASSERT_TRUE(on[0] && on[1]);
-                    uint64_t t0 = clk.now;
-                    while (clk.now < t0 + 60000 && !(Path(a, b) == VNET_PATH_DIRECT && Path(b, a) == VNET_PATH_DIRECT)) step();
-                    ASSERT_EQ(Path(a, b), VNET_PATH_DIRECT);
-                    ASSERT_EQ(Path(b, a), VNET_PATH_DIRECT);
-                    worst = std::max(worst, clk.now - t0);
-                    // And it stays, without a word: no loop of HELLO and NOPE.
-                    run(3000);
-                    int before = signalled;
-                    run(5000);
-                    ASSERT_EQ(signalled, before);
-                    cases++;
-                    for (auto &m : members) vnet_destroy(m->v);
-                    members.clear();
+            for (int pause : {0, 20, 300, 3000, 11000, -1}) {
+                SCOPED_TRACE(testing::Message() << "n " << n << " seq " << seq << " pause " << pause << " talk " << talk);
+                rnd = (uint32_t)(n * 1000 + seq);
+                Member &a = Join(1), &b = Join(2);
+                auto step = [&] {
+                    if (talk & 1) SendTo(a, b, "x");
+                    if (talk & 2) SendTo(b, a, "y");
+                    Step();
+                };
+                auto run = [&](int ms) { for (int t = 0; t < ms; t += 20) step(); };
+                run(500);
+                ASSERT_EQ(Path(a, b), VNET_PATH_DIRECT);
+                bool on[2] = {true, true};
+                for (int i = 0; i < n; i++) {
+                    int who = seq >> i & 1;
+                    on[who] = !on[who];
+                    vnet_set_direct(who ? b.v : a.v, on[who]);
+                    run(pause >= 0 ? pause : Roll(50) ? 40 : 4000);
                 }
+                ASSERT_TRUE(on[0] && on[1]);
+                uint64_t t0 = clk.now;
+                while (clk.now < t0 + 60000 && !(Path(a, b) == VNET_PATH_DIRECT && Path(b, a) == VNET_PATH_DIRECT)) step();
+                ASSERT_EQ(Path(a, b), VNET_PATH_DIRECT);
+                ASSERT_EQ(Path(b, a), VNET_PATH_DIRECT);
+                worst = std::max(worst, clk.now - t0);
+                // And it stays, without a word: no loop of HELLO and NOPE.
+                run(3000);
+                int before = signalled;
+                run(5000);
+                ASSERT_EQ(signalled, before);
+                cases++;
+                for (auto &m : members) vnet_destroy(m->v);
+                members.clear();
+            }
         }
-    EXPECT_GT(cases, 500);
+    EXPECT_EQ(cases, 42 * 6);
     // Both have to be able to start again: at most one backoff (30 s), if an
     // attempt fell between two switches.
     EXPECT_LE(worst, 35000u);
     RecordProperty("worst_ms", (int)worst);
 }
+
+INSTANTIATE_TEST_SUITE_P(WhoTalks, DirectSwitches, ::testing::Values(1, 2, 3));
 
 TEST_F(DirectRoom, OffOnBothSidesInTurnWithALossyRelay) {
     relay_loss = 30;
