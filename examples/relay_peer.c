@@ -29,6 +29,13 @@
  *   --relay-wt URL         auto: the WebTransport URL (default: derived from a wss:// --relay)
  *   --cert-hash HEX        SHA-256 of the relay's -dev-cert certificate
  *   --wt-timeout MS        auto: how long WebTransport gets before the fallback (default 3000)
+ *   --direct               exchange the datagrams directly with the other browser if both
+ *                          players use this option and their networks allow it. SHOWS THE TWO
+ *                          PLAYERS EACH OTHER'S IP ADDRESS. The numbered datagrams wait up to
+ *                          5 s for the direct path, and may then arrive in any order. (Natively
+ *                          accepted, but everything stays on the relay.)
+ *   --stun URL             with --direct: the STUN server (default: vnet's, a third party);
+ *                          "none" uses none
  *
  * After entering the room it prints "ROOM <code> <virtual address>". The guest
  * sends HELLO to "room-host:5000" until the host answers WELCOME; then each
@@ -78,8 +85,13 @@ typedef struct peer {
     int peer_finished;
     uint64_t next_hello, next_finished, linger_until;
     int done, exit_code;
+    int direct;        /* --direct: the datagrams may come out of order */
+    uint64_t direct_by; /* when to stop waiting for the direct path */
     char error[160];
 } peer;
+
+#define MAX_COUNT 100000
+static uint8_t g_seen[MAX_COUNT]; /* --direct: the messages received so far */
 
 static uint32_t rd32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
@@ -109,10 +121,14 @@ static void finish(peer *p, int ok, const char *error) {
     p->done = 1;
     p->exit_code = ok ? 0 : 1;
     char json[400];
+    vnet_stats st = {0};
+    if (p->v) vnet_get_stats(p->v, &st);
     if (ok)
         snprintf(json, sizeof json,
-                 "{\"ok\":true,\"role\":\"%s\",\"room\":\"%s\",\"sent\":%d,\"received\":%d}",
-                 p->is_host ? "host" : "guest", p->room, p->sent, p->next_recv);
+                 "{\"ok\":true,\"role\":\"%s\",\"room\":\"%s\",\"sent\":%d,\"received\":%d,\"direct_sent\":%u,"
+                 "\"direct_received\":%u}",
+                 p->is_host ? "host" : "guest", p->room, p->sent, p->next_recv, (unsigned)st.direct_tx_datagrams,
+                 (unsigned)st.direct_rx_datagrams);
     else
         snprintf(json, sizeof json,
                  "{\"ok\":false,\"role\":\"%s\",\"room\":\"%s\",\"sent\":%d,\"received\":%d,\"error\":\"%s\"}",
@@ -176,7 +192,9 @@ static void on_message(peer *p, const uint8_t *m, size_t n, const vnet_addr *fro
             uint32_t seq = rd32(m + 1);
             size_t len = ((size_t)m[5] << 8) | m[6];
             int from_host = !p->is_host;
-            if ((int)seq != p->next_recv) {
+            if (p->direct && seq < (uint32_t)p->count) {
+                if (g_seen[seq]) break;  /* a copy */
+            } else if ((int)seq != p->next_recv) {
                 snprintf(p->error, sizeof p->error, "out of order or lost: got %u, expected %d", (unsigned)seq,
                          p->next_recv);
                 break;
@@ -191,7 +209,10 @@ static void on_message(peer *p, const uint8_t *m, size_t n, const vnet_addr *fro
                     snprintf(p->error, sizeof p->error, "message %u corrupted at byte %u", (unsigned)seq, (unsigned)j);
                     break;
                 }
-            if (!p->error[0]) p->next_recv++;
+            if (!p->error[0]) {
+                if (p->direct) g_seen[seq] = 1;
+                p->next_recv++;
+            }
             break;
         }
         default:
@@ -252,6 +273,11 @@ static void step(peer *p) {
         p->next_hello = now + 100;
     }
     if (!p->started) return;
+    if (p->direct && p->sent == 0) {
+        /* The greeting was traffic, so vnet is trying a direct path by now. */
+        if (p->direct_by == 0) p->direct_by = now + 5000;
+        if (now < p->direct_by && p->next_recv == 0 && vnet_peer_path(p->v, &p->other) != VNET_PATH_DIRECT) return;
+    }
 
     for (int k = 0; k < SEND_PER_STEP && p->sent < p->count; k++) send_data(p, p->sent++);
 
@@ -287,7 +313,8 @@ static void sleep_ms(void) {
 
 int main(int argc, char **argv) {
     static peer p; /* zero-initialised */
-    const char *relay = NULL, *relay_udp = NULL, *room = NULL, *backend = NULL, *relay_wt = NULL, *cert_hash = NULL;
+    const char *relay = NULL, *relay_udp = NULL, *room = NULL, *backend = NULL, *relay_wt = NULL, *cert_hash = NULL,
+               *stun = NULL;
     int wt_timeout = 0, verbose = 0;
     p.count = 100;
     p.port = 5000;
@@ -306,11 +333,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--relay-wt") && val) relay_wt = argv[++i];
         else if (!strcmp(a, "--cert-hash") && val) cert_hash = argv[++i];
         else if (!strcmp(a, "--wt-timeout") && val) wt_timeout = atoi(argv[++i]);
+        else if (!strcmp(a, "--stun") && val) stun = argv[++i];
+        else if (!strcmp(a, "--direct")) p.direct = 1;
         else if (!strcmp(a, "--verbose")) verbose = 1;
         else {
             fprintf(stderr,
                     "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--relay-udp HOST:PORT] [--room CODE] [--count N] [--port P] [--timeout MS]\n"
-                    "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS]\n",
+                    "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n",
                     argv[0]);
             return 2;
         }
@@ -319,7 +348,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "--maxlen is at most %d\n", VNET_MAX_DATAGRAM - 7);
         return 2;
     }
-    if (!relay || p.count < 1 || p.count > 100000 || p.port == 0 || p.port > 65535) {
+    if (!relay || p.count < 1 || p.count > MAX_COUNT || p.port == 0 || p.port > 65535) {
         fprintf(stderr, "bad arguments\n");
         return 2;
     }
@@ -344,6 +373,12 @@ int main(int argc, char **argv) {
     cfg.relay_wt = relay_wt;
     cfg.relay_cert_sha256 = cert_hash;
     cfg.wt_timeout_ms = wt_timeout;
+    const vnet_ice_server ice = {stun, NULL, NULL};
+    if (p.direct) cfg.direct = VNET_DIRECT_AUTO;
+    if (stun) {
+        cfg.ice_servers = &ice;
+        cfg.ice_server_count = strcmp(stun, "none") != 0;
+    }
     if (verbose) cfg.log = log_line;
     cfg.room = room;
     cfg.rx_queue_len = 512;

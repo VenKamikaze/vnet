@@ -6,7 +6,7 @@
 <title>vnet relay_peer</title>
 </head>
 <body>
-<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX</pre>
+<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX&amp;direct=1</pre>
 <script>
 // Arguments come from the page URL so that a test (or a person) can aim the
 // same wasm file at any relay and room.
@@ -20,6 +20,8 @@ if (q.get('wt')) args.push('--relay-wt', q.get('wt'));
 if (q.get('cert')) args.push('--cert-hash', q.get('cert'));
 if (q.get('wttimeout')) args.push('--wt-timeout', q.get('wttimeout'));
 if (q.get('maxlen')) args.push('--maxlen', q.get('maxlen'));
+if (q.get('direct')) args.push('--direct');
+if (q.get('stun')) args.push('--stun', q.get('stun'));
 if (q.get('verbose')) args.push('--verbose');
 if (q.get('mode')) args.push('--mode', q.get('mode'));
 // Anything else, verbatim and in order: ?arg=--peers&arg=3 (burst_probe's options).

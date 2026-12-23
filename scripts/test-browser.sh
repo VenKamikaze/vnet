@@ -7,8 +7,10 @@
 # development certificate and the fallback to WebSocket) and
 # tests/browser/wake_browser.test.js (the wake callback in a page whose loop is
 # frozen) and tests/browser/wt_burst.test.js (datagrams sent in a burst, and
-# back-pressure), which drive Chromium with Playwright against relays started on
-# loopback.
+# back-pressure) and tests/browser/direct_browser.test.js (direct peer paths over
+# WebRTC), which drive Chromium with Playwright against relays started on
+# loopback. The last one also has a member built from the tag v0.5.0, which knows
+# nothing about direct paths; the tag is fetched if this clone does not have it.
 #
 # Prerequisites: go, cmake, node with `playwright` resolvable by require()
 # (NODE_PATH), a Chromium that Playwright can launch, and an activated emsdk
@@ -32,12 +34,26 @@ echo "== Go relay"
 echo "== native relay_peer"
 cmake -S "$root" -B "$out/native" -DCMAKE_BUILD_TYPE=Release \
     -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF -DVNET_WARNINGS_AS_ERRORS=ON >/dev/null
-cmake --build "$out/native" --target relay_peer wake_probe burst_probe -j 4
+cmake --build "$out/native" --target relay_peer wake_probe burst_probe direct_probe -j 4
+
+echo "== native direct_probe with vnet 0.5.0"
+old=v0.5.0
+if ! git -C "$root" rev-parse -q --verify "refs/tags/$old" >/dev/null; then
+    git -C "$root" fetch -q --depth 1 origin "refs/tags/$old:refs/tags/$old"
+fi
+rm -rf "$out/old"
+mkdir -p "$out/old/src"
+git -C "$root" archive "$old" | tar -x -C "$out/old/src"
+cmake -S "$out/old/src" -B "$out/old/build" -DCMAKE_BUILD_TYPE=Release -DVNET_BUILD_EXAMPLES=OFF \
+    -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
+cmake --build "$out/old/build" --target vnet -j 4
+"${CC:-cc}" -std=c11 -O2 -I "$out/old/src/include" "$root/examples/direct_probe.c" \
+    "$out/old/build/libvnet.a" -o "$out/old/direct_probe"
 
 echo "== wasm relay_peer"
 emcmake cmake -S "$root" -B "$out/wasm" -DCMAKE_BUILD_TYPE=Release \
     -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF -DVNET_WARNINGS_AS_ERRORS=ON >/dev/null
-cmake --build "$out/wasm" --target relay_peer wake_probe burst_probe -j 4
+cmake --build "$out/wasm" --target relay_peer wake_probe burst_probe direct_probe -j 4
 
 echo "== Chromium: WebSocket"
 node "$root/tests/browser/relay_browser.test.js" \
@@ -54,3 +70,8 @@ node "$root/tests/browser/wake_browser.test.js" \
 echo "== Chromium: datagram bursts and back-pressure"
 node "$root/tests/browser/wt_burst.test.js" \
     --relay-bin "$out/vnet-relay" --probe-bin "$out/native/burst_probe" --web-dir "$out/wasm"
+
+echo "== Chromium: direct peer paths"
+node "$root/tests/browser/direct_browser.test.js" \
+    --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --probe-bin "$out/native/direct_probe" \
+    --old-probe-bin "$out/old/direct_probe" --web-dir "$out/wasm"

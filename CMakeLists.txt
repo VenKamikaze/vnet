@@ -138,6 +138,15 @@ if(VNET_BUILD_EXAMPLES)
         target_link_options(burst_probe PRIVATE
             "SHELL:--shell-file ${CMAKE_CURRENT_SOURCE_DIR}/examples/shell.html")
     endif()
+
+    # direct_probe: the test program for direct peer paths (brief 16).
+    add_executable(direct_probe examples/direct_probe.c)
+    target_link_libraries(direct_probe PRIVATE vnet)
+    if(EMSCRIPTEN)
+        set_target_properties(direct_probe PROPERTIES SUFFIX ".html")
+        target_link_options(direct_probe PRIVATE
+            "SHELL:--shell-file ${CMAKE_CURRENT_SOURCE_DIR}/examples/shell.html")
+    endif()
 endif()
 
 if(VNET_BUILD_TESTS OR VNET_BUILD_SMOKE)
