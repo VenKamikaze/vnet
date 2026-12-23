@@ -82,8 +82,8 @@ typedef struct path {
     uint8_t peer_hears;  // it hears us: what it said last
     uint8_t silences;    // how often we stopped hearing it, lately
     uint8_t tails;       // how often we switched to the path, up to DIRECT_TAILS
-    uint8_t relay_seen;  // a datagram came through the relay although we are `routed`
-    uint8_t heard;       // times that happened while the peer said it hears us
+    uint8_t relay_seen;  // a datagram came through the relay
+    uint8_t heard;       // how often the peer used the channel again after that
     uint64_t up_since;
     uint64_t last_in, last_out;  // the last message on the channel
     uint64_t good_since;     // not `hearing`: heard again since (0: not yet)
@@ -368,7 +368,6 @@ static void start_for_peer(vnet_direct *d, uint8_t octet, path *p, uint32_t sess
     answer_nope(d, octet, p, session, now);
 }
 
-// PROBING -> DIRECT: the channel is open and something came through it.
 // ---- a path that goes silent
 //
 // A path can die without the browser noticing for seconds, in one direction or in
@@ -446,12 +445,13 @@ static void direct_timers(vnet_direct *d, uint8_t octet, path *p, uint64_t gap, 
     if (now >= p->last_out + DIRECT_PING_MS) send_ping(d, p, now);
 }
 
+// PROBING -> DIRECT: the channel is open and something came through it.
 static void promote(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
     d->probing--;
     p->state = D_DIRECT;
     p->up_since = p->last_in = p->hearing_since = now;
     p->hearing = 1;
-    p->count_next = p->doubt_until = 0;
+    p->doubt_until = 0;  // (count_next would be over before tail_until in any case)
     update_route(d, octet, p, now);
     // This poll goes on with a ping: the peer may not have had a proof yet.
     free(p->att);  // the peer has our description: whatever is not acknowledged is not needed any more
@@ -709,9 +709,9 @@ static void on_message(vnet_direct *d, uint8_t octet, path *p, const uint8_t *m,
         d->v->stats.direct_rx_datagrams++;
         d->host.deliver(d->host.user, octet, dport, sport, m + DIRECT_CHAN_HDR, n - DIRECT_CHAN_HDR);
     }
-    if (p->relay_seen && p->peer_hears && p->routed) {
-        // Both sides hear each other, so this peer has no reason to use the relay
-        // (vnet__direct_heard).
+    if (p->relay_seen && ((dport != 0 && now >= p->doubt_until) || (p->peer_hears && p->routed))) {
+        // It was heard through the relay, and now it uses the channel, or makes us
+        // use it (vnet__direct_heard). (In doubt: old datagrams, late.)
         p->relay_seen = 0;
         p->count_next = now + DIRECT_RELAY_HEARD_MS;
         if (++p->heard >= DIRECT_RELAY_HEARD_MIN) drop_path(d, octet, p, "the address has a new owner", 1, now);
@@ -903,8 +903,9 @@ int vnet__direct_next_due(const vnet_direct *d, uint64_t now, uint64_t *due) {
             DUE(p->last_out + DIRECT_PING_MS);
             DUE(p->last_in + DIRECT_SILENT_DROP_MS);
             if (p->hearing) DUE(p->last_in + DIRECT_SILENT_MS);
-            else if (p->good_since && p->good_since + hold_ms(p) < p->last_in + DIRECT_QUIET_MS)
-                DUE(p->good_since + hold_ms(p));
+            else if (p->good_since && p->good_since + hold_ms(p) < p->last_in + DIRECT_QUIET_MS &&
+                     now < p->last_in + DIRECT_QUIET_MS)
+                DUE(p->good_since + hold_ms(p));  // (if it is quiet by then, its next message comes first)
             if (p->routed && !p->peer_hears) DUE(p->up_since + DIRECT_SILENT_MS);
         } else {
             uint64_t at = p->state == D_FAILED ? p->retry_at : now;
@@ -930,13 +931,16 @@ void vnet__direct_heard(vnet_direct *d, uint8_t octet, uint64_t now) {
     if (!is_peer(d, octet)) return;
     path *p = &d->paths[octet];
     note_traffic(p, now);
-    // Either the peer does not hear us on the channel, and will say so there (or
-    // say nothing); then this is as it should be. Or the address has a new owner,
-    // and at the other end of the channel is the old one, who has left the room.
-    // If that one says that it hears us, on_message() counts this against it, and
-    // nothing takes such a count back. If it does not, we do not send to it.
-    if (p->state != D_DIRECT || !p->routed) return;
+    // Either this is the peer, while one of us does not hear the other. Or the
+    // address has a new owner, and at the other end of the channel is the old one,
+    // who has left the room. What the channel says about that proves nothing: "I do
+    // not hear you" may be a lie, told whenever the new owner speaks. So whoever is
+    // heard here and then takes part in the path again is counted by on_message(),
+    // whatever was said in between, and nothing takes such a count back. A peer that
+    // came back for good reasons is spared the first few times (update_route).
+    if (p->state != D_DIRECT) return;
     if (now >= p->tail_until && now >= p->count_next) p->relay_seen = 1;
+    if (!p->routed) return;
     // If the channel has gone quiet as well, there is no need to wait until we
     // call it silence. When only our direction is dead, the peer's messages stop
     // too, because SCTP gets no acknowledgements, and so does its "no". Later
