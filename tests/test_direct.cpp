@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <random>
 #include <cstdio>
+#include <numeric>
 
 extern unsigned long g_alloc_calls;
 
@@ -2787,11 +2788,14 @@ protected:
         int sent = 0;     // of so many, all since the owner's first word
         int words = 0;    // how often the owner spoke until the path was gone
         int ms = -1;      // and how long that took after its first word (-1: never gone)
+        int last = -1;    // when the ghost last got something out of it, after the first word
+        int returns = 0;  // how often a went back to the path after a word since the time before
     };
     using Say = std::function<void(int t, const std::function<void(const Bytes &)> &)>;
 
     // The owner speaks every `gap` ms, first at gap / 2; a sends 50 datagrams a second.
-    Result Haunt(int gap, int ms, const Say &ghost) {
+    // With `stop`, it is over 5 s after the path has gone.
+    Result Haunt(int gap, int ms, const Say &ghost, bool stop = false) {
         Begin();
         b->octet = 200;
         b->rtc.on_send = nullptr;  // the ghost speaks below
@@ -2802,17 +2806,24 @@ protected:
         auto say = [&](const Bytes &m) {
             if (!a->rtc.pcs[1].closed) a->rtc.Event(1, DIRECT_EV_MESSAGE, m);
         };
-        int first = -1;
+        int first = -1, returned = 0;
+        bool heard = false, was = true;
         for (int t = 0; t < ms; t += 20) {
+            if (stop && r.ms >= 0 && t > first + r.ms + 5000) break;
             if (t % gap == gap / 2 / 20 * 20) {
                 SendTo(owner, *a, word);
                 if (first < 0) first = t;
                 r.words += r.ms < 0;
+                heard |= t >= returned + (int)DIRECT_TAIL_MS;
             }
             ghost(t, say);
             Step();
+            const int before = r.forged + r.missed;
             if (first >= 0) r.forged += (int)std::count(a->got.begin(), a->got.end(), forged);
             a->got.clear();
+            const bool is = Path(*a, owner) == VNET_PATH_DIRECT;
+            if (is && !was) r.returns += heard, heard = false, returned = t;
+            was = is;
             if (r.ms < 0 && a->rtc.pcs[1].closed) r.ms = t - first;
             owner.got.clear();
             SendTo(*a, owner, "x");
@@ -2822,8 +2833,15 @@ protected:
             bool there = false;
             while (Recv(owner.v, owner.sock, &s) >= 0) there = true;
             if (first >= 0) r.sent++, r.missed += !there;
+            if (r.forged + r.missed > before) r.last = t - first;
         }
         knows_nothing = nullptr;
+        // The rule itself: no return to the path is free but the first few (coming up was
+        // one), and the last that is counted ends the path.
+        EXPECT_LE(r.returns, DIRECT_TAILS - 1 + DIRECT_RELAY_HEARD_MIN - 1);
+        if (r.ms >= 0) {
+            EXPECT_LE(r.last, r.ms) << "nothing more once the path is gone";
+        }
         return r;
     }
 };
@@ -2853,19 +2871,24 @@ TEST_F(DirectGhost, ForgedDatagramsWhileTheRelayIsInUse) {
 
 TEST_F(DirectGhost, DenialsWheneverTheOwnerSpeaks) {
     // The rest of the time it says that it hears a, and gets the owner's datagrams.
-    // Or, instead of "no", it says nothing until a has stopped relying on it.
-    for (auto [gap, silent] : std::vector<std::pair<int, bool>>{
-             {200, false}, {2000, false}, {10000, false}, {60000, false}, {10000, true}, {60000, true}}) {
-        SCOPED_TRACE(testing::Message() << gap << (silent ? " silent" : " no"));
+    // Or, instead of "no", it says nothing until a has stopped relying on it. Or it
+    // sends forged datagrams all the time but then, which say that it hears a as well.
+    enum { kNo, kSilent, kForge };
+    const char *names[] = {"", " (silent)", " and forging"};
+    for (auto [gap, how] : std::vector<std::pair<int, int>>{{200, kNo}, {2000, kNo}, {10000, kNo}, {60000, kNo}, {10000, kSilent},
+                                                            {60000, kSilent}, {2000, kForge}, {60000, kForge}}) {
+        SCOPED_TRACE(testing::Message() << gap << names[how]);
+        const bool silent = how == kSilent, forge = how == kForge;
         const int before = silent ? 1300 : 60;
-        Result r = Haunt(gap, std::max(60000, 10 * gap), [&, gap = gap, silent = silent](int t, auto &say) {
+        Result r = Haunt(gap, std::max(60000, 10 * gap), [&, gap = gap](int t, auto &say) {
             const bool now = (t + gap - gap / 2 / 20 * 20 + before) % gap < before + 60;  // around its word
-            if (!now || !silent) say(Ping(now ? 0 : DIRECT_PING_HEARING));
+            if (!now && forge) say(Chan(kPort, kPort, "ghost"));
+            else if (!now || !silent) say(Ping(now ? 0 : DIRECT_PING_HEARING));
         });
         printf("taking%s, owner every %d ms: %d forged, %d of %d missed the owner, gone after %d words, %d ms\n",
-               silent ? " (silent)" : "", gap, r.forged, r.missed, r.sent, r.words, r.ms);
+               names[how], gap, r.forged, r.missed, r.sent, r.words, r.ms);
         EXPECT_GE(r.ms, 0) << "never gone";
-        EXPECT_EQ(r.forged, 0);
+        EXPECT_LE(r.forged, forge ? r.ms / 20 + 1 : 0);
         const int words = DIRECT_TAILS - 1 + DIRECT_RELAY_HEARD_MIN;  // (it has used up one return already)
         if (gap >= 1000) {
             EXPECT_LE(r.words, words);
@@ -2875,35 +2898,110 @@ TEST_F(DirectGhost, DenialsWheneverTheOwnerSpeaks) {
     }
 }
 
+TEST_F(DirectGhost, SilentOnceMoreJustBeforeItsWordIsTaken) {
+    // Silence, then "I hear you" for a little less than the time after which a relies on
+    // it again, then silence again. So a returns to the path with no message at that
+    // moment, and sends into the void until it calls that silence as well.
+    for (int gap : {20, 200, 2000, 10000, 60000}) {
+        SCOPED_TRACE(gap);
+        int cycle = 0, start = 0;
+        Result r = Haunt(gap, 600000, [&](int t, auto &say) {
+            const int hold = (int)DIRECT_HOLD_MS << std::min(cycle, DIRECT_HOLD_DOUBLINGS);
+            if (t - start >= 1200 + hold - 80) start = t, cycle++;
+            if (t - start >= 1200 && (t - start) % 100 == 0) say(Ping(DIRECT_PING_HEARING));
+        });
+        printf("just before, owner every %d ms: %d of %d missed the owner, the last after %d ms, gone after %d words, %d ms\n", gap,
+               r.missed, r.sent, r.last, r.words, r.ms);
+        EXPECT_GE(r.ms, 0) << "never gone";
+        EXPECT_LE(r.ms, (DIRECT_TAILS + DIRECT_RELAY_HEARD_MIN) * std::max(gap, 10000));
+        EXPECT_LE(r.missed, 50 * (gap > 10000 ? 40 : 10));
+    }
+}
+
+TEST_F(Direct, TheReturnThatEndsThePathLosesNoDatagram) {
+    // It may be an honest peer after all.
+    Start(1);
+    Up(2);
+    Run(3000);
+    const int returns = DIRECT_TAILS - 1 + DIRECT_RELAY_HEARD_MIN;
+    for (int i = 1; i <= returns; i++) {
+        peers_ping = false;
+        Pings(0);
+        Poll();
+        ASSERT_EQ(Path(2), VNET_PATH_PROBING) << i;
+        tp.in.push_back(DataToClient(2, kPort, kPort, {'x'}));
+        Poll();
+        std::string s;
+        while (Recv(v, sock, &s) >= 0) {}
+        rtc.Event(1, DIRECT_EV_MESSAGE, Chan(kPort, kPort, "back"));
+        Poll();
+        EXPECT_EQ(Recv(v, sock, &s), 4);
+        EXPECT_EQ(s, "back");
+        EXPECT_EQ(Path(2), i < returns ? VNET_PATH_DIRECT : VNET_PATH_RELAY) << i;
+        peers_ping = true;
+        Run(2000);
+    }
+    EXPECT_EQ(Stats().direct_down, 1u);
+}
+
 TEST_F(DirectGhost, WhateverItSaysAndWhenever) {
-    // Ghosts that go through up to five phases, in step with the owner or not, and in
-    // each say one thing (or nothing) at a certain rate.
+    // Ghosts that go through up to five phases again and again, beginning in step with
+    // the owner or at once, and in each say one thing (or nothing) at a certain rate. A
+    // phase lasts a fixed time, or as long as a wants to hear a peer after a silence,
+    // or nearly, or a little longer: a ghost knows how many silences there were.
     const int gaps[] = {20, 200, 1000, 2000, 5000};
     const int spans[] = {20, 60, 100, 200, 460, 500, 700, 1000, 1200, 1600, 2500, 4000};
+    const int nearly[] = {-440, -200, -80, -20, 20, 300};
     const int rates[] = {20, 100, 200, 400};
     const Bytes yes = Ping(DIRECT_PING_HEARING), no = Ping(0), forged = Chan(kPort, kPort, "ghost");
     const std::vector<Bytes> says[] = {{}, {yes}, {no}, {forged}, {forged, no}, {no, forged}, {yes, no}};
-    int gone = 0;
-    for (uint32_t seed = 1; seed <= 40; seed++) {
+    // The last four are those of the first 6000 that went on for ever while a return to
+    // the path without a message was not counted (SilentOnceMore...).
+    std::vector<uint32_t> seeds(40);
+    std::iota(seeds.begin(), seeds.end(), 1u);
+    for (uint32_t seed : {1122, 2472, 3184, 4542}) seeds.push_back(seed);
+    int gone = 0, gained = 0;
+    for (uint32_t seed : seeds) {
         SCOPED_TRACE(seed);
         std::mt19937 rng(seed);
         const int gap = gaps[rng() % 5], phases = 1 + (int)(rng() % 5);
-        int span[5], what[5], every[5];
-        for (int i = 0; i < phases; i++) span[i] = spans[rng() % 12], what[i] = (int)(rng() % 7), every[i] = rates[rng() % 4];
-        const int lead = spans[rng() % 12], period = rng() % 3 ? gap : 2 * spans[rng() % 12];
-        Result r = Haunt(gap, 90000, [&](int t, auto &say) {
-            int x = (t + lead + 100 * period - gap / 2 / 20 * 20) % period, i = 0;
-            for (; i < phases - 1 && x >= span[i]; i++) x -= span[i];
-            if (x % every[i] == 0)
-                for (auto &m : says[what[i]]) say(m);
-        });
+        struct {
+            int span, more, what, every;  // span 0: the hold time and `more`
+        } ph[5];
+        for (int i = 0; i < phases; i++)
+            ph[i] = {rng() % 3 ? spans[rng() % 12] : 0, nearly[rng() % 6], (int)(rng() % 7), rates[rng() % 4]};
+        const int lead = spans[rng() % 12];
+        const bool in_step = rng() % 2;
+        int i = 0, start = 0, quiet = 0, silences = 0;
+        bool waiting = in_step;
+        const int run = 240000;
+        Result r = Haunt(gap, run, [&](int t, auto &say) {
+            auto span = [&] {
+                return ph[i].span ? ph[i].span : ((int)DIRECT_HOLD_MS << std::min(std::max(silences - 1, 0), DIRECT_HOLD_DOUBLINGS)) + ph[i].more;
+            };
+            if (waiting && (t + lead + gap - gap / 2 / 20 * 20) % gap < 20) waiting = false, start = t;
+            if (waiting) return;
+            if (t - start >= span()) {
+                start = t;
+                if (++i == phases) {
+                    i = 0;
+                    waiting = in_step && gap >= 1000;
+                    if (waiting) return;
+                }
+            }
+            if ((t - start) % ph[i].every == 0)
+                for (auto &m : says[ph[i].what]) say(m), quiet = t;
+            silences += t - quiet == (int)DIRECT_SILENT_MS + 20;
+        }, true);
         gone += r.ms >= 0;
-        // Either it is gone after some words of the owner, or it gains (next to) nothing.
+        gained += r.forged + r.missed > 60;
+        // Whatever it gains, that ends when the owner has spoken often enough.
+        EXPECT_LE(r.last, run / 2) << "owner every " << gap << " ms: " << r.forged << " forged, " << r.missed << " missed, gone after " << r.ms;
         const int most = 50 * ((DIRECT_TAILS + DIRECT_RELAY_HEARD_MIN) * gap / 1000 + 12);
         EXPECT_LE(r.forged, most) << "owner every " << gap << " ms, " << r.ms;
         EXPECT_LE(r.missed, most) << "owner every " << gap << " ms, " << r.ms;
-        EXPECT_LE(r.ms, (DIRECT_TAILS + DIRECT_RELAY_HEARD_MIN) * gap + 60000);
     }
+    printf("%d ghosts, %d gained something, %d paths gone\n", (int)seeds.size(), gained, gone);
     EXPECT_GE(gone, 20);
 }
 

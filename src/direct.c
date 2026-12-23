@@ -381,6 +381,25 @@ static void start_for_peer(vnet_direct *d, uint8_t octet, path *p, uint32_t sess
 // and the pings go on, so that both sides find out when it works again. Nothing
 // answers a ping. What goes wrong at worst (loss, a peer that stands still) is
 // a while on the relay.
+//
+// The other end of the channel may also be a former member whose address has a new
+// owner. The one sign of that is a datagram from the address through the relay
+// (`relay_seen`, set by vnet__direct_heard, except for a moment after each free
+// return and each count, see below). An honest peer that falls back sends
+// them too, so nothing on the channel can explain them away, and a former member
+// must not get anything out of the path afterwards for free. Hence, after such a
+// datagram:
+//
+//   (1) `routed` never goes from 0 to 1 without one of the few free returns
+//       (`tails`) or a count (`heard`), whatever made it change.
+//   (2) `routed` does not stay 1 over another "I hear you", and no datagram is
+//       taken from the channel (but for the time of doubt, which begins only while
+//       `routed`), without a count.
+//
+// Neither is ever given back while the path is up, and the last count ends it. (1)
+// holds because `routed` is set nowhere but in update_route(), which sees to it; so
+// everything that touches `hearing`, `peer_hears` or `up_since` calls that. (2) is
+// the end of on_message().
 
 static void send_ping(vnet_direct *d, path *p, uint64_t now) {
     uint8_t m[DIRECT_CHAN_HDR + 1] = {0, 0, 0, 0, p->hearing ? DIRECT_PING_HEARING : 0};
@@ -393,6 +412,16 @@ static uint64_t hold_ms(const path *p) {
     return (uint64_t)DIRECT_HOLD_MS << (p->silences > 0 ? p->silences - 1 : 0);
 }
 
+// The address was heard through the relay, and now the other end has got something
+// out of the path: see above. May end the path.
+static void count_relay_seen(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
+    p->relay_seen = 0;
+    p->count_next = now + DIRECT_RELAY_HEARD_MS;
+    if (++p->heard >= DIRECT_RELAY_HEARD_MIN) drop_path(d, octet, p, "the address has a new owner", 1, now);
+}
+
+// Set `routed`, after any change to what it depends on. This may end the path (never
+// a new one, whose first returns are free): look at p->state afterwards.
 static void update_route(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
     // A path that has just come up works in our direction too as far as we know;
     // the peer has until then to say so.
@@ -414,6 +443,7 @@ static void update_route(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
         p->relay_seen = 0;
     }
     vnet__logf(d->v, VNET_LOG_DEBUG, "direct path to 10.0.0.%u: in use", (unsigned)octet);
+    if (p->relay_seen) count_relay_seen(d, octet, p, now);
 }
 
 // Every poll, after the messages that were waiting have been taken.
@@ -442,6 +472,7 @@ static void direct_timers(vnet_direct *d, uint8_t octet, path *p, uint64_t gap, 
         send_ping(d, p, now);
     }
     update_route(d, octet, p, now);
+    if (p->state != D_DIRECT) return;
     if (now >= p->last_out + DIRECT_PING_MS) send_ping(d, p, now);
 }
 
@@ -700,7 +731,6 @@ static void on_message(vnet_direct *d, uint8_t octet, path *p, const uint8_t *m,
                     (dport != 0 || (n > DIRECT_CHAN_HDR && (m[DIRECT_CHAN_HDR] & DIRECT_PING_HEARING)));
     if (!p->hearing && (p->good_since == 0 || now - p->last_in >= DIRECT_SILENT_MS)) p->good_since = now;
     p->last_in = now;
-    update_route(d, octet, p, now);
     if (n > DIRECT_CHAN_MAX) {
         d->v->stats.rx_oversize++;
     } else if (dport != 0) {
@@ -709,13 +739,10 @@ static void on_message(vnet_direct *d, uint8_t octet, path *p, const uint8_t *m,
         d->v->stats.direct_rx_datagrams++;
         d->host.deliver(d->host.user, octet, dport, sport, m + DIRECT_CHAN_HDR, n - DIRECT_CHAN_HDR);
     }
-    if (p->relay_seen && ((dport != 0 && now >= p->doubt_until) || (p->peer_hears && p->routed))) {
-        // It was heard through the relay, and now it uses the channel, or makes us
-        // use it (vnet__direct_heard). (In doubt: old datagrams, late.)
-        p->relay_seen = 0;
-        p->count_next = now + DIRECT_RELAY_HEARD_MS;
-        if (++p->heard >= DIRECT_RELAY_HEARD_MIN) drop_path(d, octet, p, "the address has a new owner", 1, now);
-    }
+    update_route(d, octet, p, now);
+    // (In doubt: old datagrams, late. If the path is gone, there is nothing to count.)
+    if (p->relay_seen && ((dport != 0 && now >= p->doubt_until) || (p->peer_hears && p->routed)))
+        count_relay_seen(d, octet, p, now);
 }
 
 static void network_changed(vnet_direct *d, uint64_t now) {
@@ -931,13 +958,9 @@ void vnet__direct_heard(vnet_direct *d, uint8_t octet, uint64_t now) {
     if (!is_peer(d, octet)) return;
     path *p = &d->paths[octet];
     note_traffic(p, now);
-    // Either this is the peer, while one of us does not hear the other. Or the
-    // address has a new owner, and at the other end of the channel is the old one,
-    // who has left the room. What the channel says about that proves nothing: "I do
-    // not hear you" may be a lie, told whenever the new owner speaks. So whoever is
-    // heard here and then takes part in the path again is counted by on_message(),
-    // whatever was said in between, and nothing takes such a count back. A peer that
-    // came back for good reasons is spared the first few times (update_route).
+    // Either this is the peer, while one of us does not hear the other, or the address
+    // has a new owner. What the channel says about that proves nothing: see "a path
+    // that goes silent".
     if (p->state != D_DIRECT) return;
     if (now >= p->tail_until && now >= p->count_next) p->relay_seen = 1;
     if (!p->routed) return;
