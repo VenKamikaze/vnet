@@ -41,8 +41,19 @@
 #define DIRECT_STABLE_MS 30000u         // a path that lasted this long forgets earlier failures
 #define DIRECT_DROP_RETRY_MS 2000u      // and is retried this soon when it drops
 #define DIRECT_HELLO_START_MS 10000u    // a peer's HELLOs start at most one attempt in this time
+#define DIRECT_STARTS 16                // and those of all peers together this many,
+#define DIRECT_START_EVERY_MS 1000u     // plus one in this time
 #define DIRECT_TRAFFIC_MS 5000u         // "there is still traffic": a game datagram this recently
-#define DIRECT_RELAY_HEARD_MS 1000u     // ordinary data through the relay for longer: the peer has switched back
+#define DIRECT_RELAY_HEARD_MS 1000u     // ordinary data through the relay for longer than this,
+#define DIRECT_RELAY_HEARD_MIN 3        // and at least this many datagrams: the peer has switched back
+// Limits on what other members can make us send (it counts against our own rate
+// limit at the relay). An honest peer repeats a message every DIRECT_RESEND_MS.
+#define DIRECT_ANSWER_MS 125u           // between two answers to one peer,
+#define DIRECT_ANSWER_SHARE_MS 25u      // or this times the peers that are asking, if that is more
+#define DIRECT_ASKING_MS 2000u          // "asking": wanted an answer this recently
+#define DIRECT_ACKS 32                  // repeated ACKs beyond that, for all peers together,
+#define DIRECT_FIRST_ACKS 256           // and first ACKs (a session has at most 63 each way),
+#define DIRECT_ACK_EVERY_MS 50u         // plus one of each in this time
 #define DIRECT_IDLE_FRAME_MS 60000u     // keeps the relay from closing a room whose traffic is all direct
 #define DIRECT_MAX_PROBING 16
 #define DIRECT_MAX_OUT_CANDIDATES 32

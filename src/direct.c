@@ -12,6 +12,11 @@
 // So a peer connection is made in exactly two places, both reached only after
 // both members have said HELLO for the same session: on_hello() of the lower
 // member (it offers) and on_description() of the higher one (it answers).
+//
+// Answers: whatever we send counts against our own rate limit at the relay, so
+// nobody may make us send much. What a peer can repeat at will is answered
+// through may_answer(); the messages of a session it has with us through ack_new()
+// and ack_again(); and new sessions are limited by start_for_peer().
 #include "direct.h"
 
 #include <stdlib.h>
@@ -55,7 +60,7 @@ typedef struct attempt {
 typedef struct path {
     uint8_t state;  // D_*
     uint8_t fails;  // attempts that failed in a row
-    uint8_t owed;   // we refused this peer for lack of room: ask it ourselves when there is some
+    uint8_t owed;   // this peer asked when we could not start: ask it ourselves when we can
     uint8_t has_traffic;
 
     // The attempt or the path (PROBING, DIRECT).
@@ -65,12 +70,12 @@ typedef struct path {
     uint8_t desc_made;   // our own description exists
     uint8_t hellos;      // sends of our HELLO
     uint8_t proofs;      // sends of the empty channel message
-    uint8_t heard;       // ordinary data is coming through the relay, since heard_since
+    uint8_t heard;       // datagrams that came through the relay although we are DIRECT, from heard_since on
     int pc;              // 0: none
     uint32_t session;    // 0: we asked the lower member for an attempt and wait for its HELLO
     uint16_t next_seq;
     uint64_t rx_done;    // bit per seq taken from the other side
-    uint64_t started, deadline, hello_next, proof_next, up_since, heard_since, heard_last;
+    uint64_t started, deadline, hello_next, proof_next, up_since, heard_since;
     attempt *att;        // PROBING only
 
     uint32_t ended;      // the last session that ended, so that a late message does not revive it
@@ -83,6 +88,8 @@ typedef struct path {
 
     uint64_t retry_at;       // FAILED: not before this
     uint64_t hello_start_ok; // a HELLO of the peer may start an attempt from here on
+    uint64_t asking_until;   // the peer counts as asking for answers (may_answer)
+    uint64_t answer_from;    // the last answer to it, plus DIRECT_ANSWER_MS
     uint64_t last_traffic;   // the last game datagram to or from the peer (has_traffic)
 } path;
 
@@ -96,6 +103,8 @@ struct vnet_direct {
     char *ice;  // ICE server URLs, one per line
     uint8_t self;  // 0: not in a room
     int probing;   // how many entries are PROBING
+    int scan;      // where the next search for a peer to try begins, so that all get their turn
+    uint64_t starts, acks, first_acks;  // take(): attempts begun for peers; ACKs
     uint64_t last_poll;
     int idle_activity;    // direct datagrams since the last room-idle frame
     uint64_t idle_last;   // when that was sent (or the room entered)
@@ -160,8 +169,55 @@ static void send_nope(vnet_direct *d, uint8_t octet, uint32_t session) {
     send_ctl(d, octet, DIRECT_T_NOPE, session, 0, NULL, 0);
 }
 
+// A budget of `burst`, refilled by one every `every` ms. *t is the time at which
+// it is full again.
+static int budget_left(uint64_t t, int burst, uint64_t every, uint64_t now) {
+    return t <= now + (uint64_t)(burst - 1) * every;
+}
+
+static int take(uint64_t *t, int burst, uint64_t every, uint64_t now) {
+    if (!budget_left(*t, burst, every, now)) return 0;
+    *t = (*t > now ? *t : now) + every;
+    return 1;
+}
+
+// May we answer this peer now? At most every DIRECT_ANSWER_MS, and when many are
+// asking, each has an equal share of one answer per DIRECT_ANSWER_SHARE_MS. So
+// the total is bounded, and those who ask all the time cannot use up the share of
+// one who asks now and then: its last answer was long enough ago.
+static int may_answer(vnet_direct *d, path *p, uint64_t now) {
+    p->asking_until = now + DIRECT_ASKING_MS;
+    if (now < p->answer_from) return 0;
+    uint64_t asking = 0;
+    for (int o = FIRST_OCTET; o <= LAST_OCTET; o++) asking += d->paths[o].asking_until > now;
+    uint64_t share = asking * DIRECT_ANSWER_SHARE_MS;
+    if (p->answer_from && share > DIRECT_ANSWER_MS && now < p->answer_from + share - DIRECT_ANSWER_MS) return 0;
+    p->answer_from = now + DIRECT_ANSWER_MS;
+    return 1;
+}
+
+static void answer_hello(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
+    if (may_answer(d, p, now)) send_hello(d, octet, p->session);
+}
+
+static void answer_nope(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint64_t now) {
+    if (may_answer(d, p, now)) send_nope(d, octet, session);
+}
+
 static void send_ack(vnet_direct *d, uint8_t octet, uint32_t session, uint16_t seq) {
     send_ctl(d, octet, DIRECT_T_ACK, session, seq, NULL, 0);
+}
+
+// The other side repeats a message, so our ACK was lost. On a bad line that can be
+// several at once.
+static void ack_again(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint16_t seq, uint64_t now) {
+    if (may_answer(d, p, now) || take(&d->acks, DIRECT_ACKS, DIRECT_ACK_EVERY_MS, now)) send_ack(d, octet, session, seq);
+}
+
+// The first ACK of a message. When there are too many, the peer has to ask again.
+static void ack_new(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint16_t seq, uint64_t now) {
+    if (take(&d->first_acks, DIRECT_FIRST_ACKS, DIRECT_ACK_EVERY_MS, now)) send_ack(d, octet, session, seq);
+    else ack_again(d, octet, p, session, seq, now);
 }
 
 static void send_down(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
@@ -275,16 +331,26 @@ static int start_attempt(vnet_direct *d, uint8_t octet, path *p, uint32_t sessio
     return 0;
 }
 
+// Is somebody waiting for an attempt that only the limit for all peers holds up?
+static int others_wait(const vnet_direct *d, uint64_t now) {
+    for (int o = FIRST_OCTET; o <= LAST_OCTET; o++)
+        if (d->paths[o].owed && now >= d->paths[o].hello_start_ok) return 1;
+    return 0;
+}
+
 // The peer's HELLO asks for an attempt that we have no part in yet.
 static void start_for_peer(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint64_t now) {
-    if (now < p->hello_start_ok) return;
-    if (start_attempt(d, octet, p, session, now) != 0) {
-        p->owed = 1;
-        if (session) p->ended = session;
-        send_nope(d, octet, session);
+    if (now >= p->hello_start_ok && !others_wait(d, now) && budget_left(d->starts, DIRECT_STARTS, DIRECT_START_EVERY_MS, now) &&
+        start_attempt(d, octet, p, session, now) == 0) {
+        take(&d->starts, DIRECT_STARTS, DIRECT_START_EVERY_MS, now);
+        p->hello_start_ok = now + DIRECT_HELLO_START_MS;
         return;
     }
-    p->hello_start_ok = now + DIRECT_HELLO_START_MS;
+    // Not now. Say so, and ask the peer ourselves as soon as we can.
+    p->owed = 1;
+    if (p->state == D_REFUSED) p->state = D_RELAY;  // it does want one now
+    if (session) p->ended = session;
+    answer_nope(d, octet, p, session, now);
 }
 
 // PROBING -> DIRECT: the channel is open and something came through it.
@@ -307,8 +373,12 @@ static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, c
                      uint64_t now) {
     int lower = we_offer(d, octet);
     if (!((len ? body[0] : 0) & our_caps(d))) {
-        // Off here, or nothing in common.
-        send_nope(d, octet, session);
+        // Off here, or nothing in common. If it is off, remember that the peer
+        // no longer refuses: our NOPE makes it wait for a HELLO of ours, so if we
+        // went on waiting for one of its own, neither would ever ask again. (Not
+        // when we are on: then both would go on asking and refusing.)
+        if (!our_caps(d) && p->state == D_REFUSED) p->state = D_RELAY;
+        answer_nope(d, octet, p, session, now);
         return;
     }
     if (lower && session != 0) {
@@ -324,21 +394,23 @@ static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, c
     }
     if (!lower && session == 0) return;  // the lower member never asks
     if (!lower && session == p->session) {
-        if (p->state == D_PROBING) send_hello(d, octet, session);  // our answer was lost
+        if (p->state == D_PROBING) answer_hello(d, octet, p, now);  // our answer was lost
         return;
     }
     if (!lower && session == p->ended) {
-        if (p->owed) send_nope(d, octet, session);
+        if (p->owed) answer_nope(d, octet, p, session, now);
         return;  // a late copy
     }
     if (p->state == D_PROBING && !p->agreed) {
         // We have asked as well. Lower: say (again) what the session is.
         // Higher: this is the answer.
-        if (!lower) {
-            p->session = session;
-            p->agreed = 1;
+        if (lower) {
+            answer_hello(d, octet, p, now);
+            return;
         }
-        send_hello(d, octet, p->session);
+        p->session = session;
+        p->agreed = 1;
+        send_hello(d, octet, session);
         return;
     }
     if (p->state == D_PROBING || p->state == D_DIRECT) {
@@ -379,28 +451,55 @@ static size_t reassemble(attempt *a, uint16_t seq, uint8_t frag, uint8_t nfrags,
     return total;
 }
 
+// Anything but a session description for one data channel is refused before the
+// browser sees it: an offer of audio or video would make it set up media engines,
+// and answer with a list of its codecs.
+static int is_data_only(const uint8_t *sdp, size_t len) {
+    static const char want[] = "m=application ";
+    int lines = 0;
+    for (size_t i = 0; i + 1 < len; i++) {
+        if (sdp[i] != 'm' || sdp[i + 1] != '=' || (i > 0 && sdp[i - 1] != '\n' && sdp[i - 1] != '\r')) continue;
+        if (len - i < sizeof want - 1 || memcmp(sdp + i, want, sizeof want - 1) != 0 || ++lines > 1) return 0;
+    }
+    return lines == 1;
+}
+
+// A description or candidate for a session we have no part in. If it is not a
+// late one, its sender takes us for somebody else, who had this address before:
+// tell it, so that it stops (these contain its IP address). A context with direct
+// paths off answers only what the protocol says it must: HELLO and OFFER.
+static void not_agreed(vnet_direct *d, uint8_t octet, path *p, uint8_t type, uint32_t session, uint64_t now) {
+    if (!d->on && type != DIRECT_T_OFFER) return;
+    if (session != 0 && session != p->session && session != p->ended) answer_nope(d, octet, p, session, now);
+}
+
 // OFFER (to the higher member) or ANSWER (to the lower one).
 static void on_description(vnet_direct *d, uint8_t octet, path *p, uint8_t type, uint32_t session, uint16_t seq,
                            uint8_t frag, uint8_t nfrags, const uint8_t *body, size_t len, uint64_t now) {
     int lower = we_offer(d, octet);
     if ((type == DIRECT_T_ANSWER) != lower) {
-        if (type == DIRECT_T_OFFER && session != p->session) send_nope(d, octet, session);
+        if (session != p->session) not_agreed(d, octet, p, type, session, now);
         return;  // the lower member offers, the higher one answers
     }
     if (session == 0 || session != p->session || !p->agreed) {
         // Not something we agreed to: nothing is made and nobody is contacted.
-        if (type == DIRECT_T_OFFER) send_nope(d, octet, session);
+        not_agreed(d, octet, p, type, session, now);
         return;
     }
     if (seq == 0 || seq > DIRECT_MAX_SEQ) return;
     if (p->rx_done & bit(seq)) {
-        send_ack(d, octet, session, seq);  // our ACK was lost
+        ack_again(d, octet, p, session, seq, now);
         return;
     }
     if (p->state != D_PROBING || p->remote_set) return;
     if (lower && !p->desc_made) return;  // an answer to an offer we have not made
     size_t total = reassemble(p->att, seq, frag, nfrags, body, len);
     if (total == 0) return;
+    if (!is_data_only(p->att->in_buf, total)) {
+        send_nope(d, octet, session);
+        fail_attempt(d, octet, p, "not a description of a data channel", 0, now);
+        return;
+    }
     if (!lower) {
         p->pc = d->ops->create(d->rtc, 0, d->ice);
         if (!p->pc) {
@@ -411,24 +510,29 @@ static void on_description(vnet_direct *d, uint8_t octet, path *p, uint8_t type,
     }
     p->rx_done |= bit(seq);
     p->remote_set = 1;
-    send_ack(d, octet, session, seq);
+    ack_new(d, octet, p, session, seq, now);
     d->ops->remote(d->rtc, p->pc, (const char *)p->att->in_buf, total);
 }
 
-static void on_candidate(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint16_t seq, const uint8_t *body,
-                         size_t len) {
-    if (session == 0 || session != p->session || !p->agreed || seq == 0 || seq > DIRECT_MAX_SEQ) return;
+static void on_candidate(vnet_direct *d, uint8_t octet, path *p, uint8_t type, uint32_t session, uint16_t seq, const uint8_t *body,
+                         size_t len, uint64_t now) {
+    if (session == 0 || session != p->session || !p->agreed) {
+        not_agreed(d, octet, p, type, session, now);
+        return;
+    }
+    if (seq == 0 || seq > DIRECT_MAX_SEQ) return;
     // Before the description there is nothing to add it to. It is not
     // acknowledged, so it comes again.
     if (!p->remote_set) return;
-    if (!(p->rx_done & bit(seq))) {
-        p->rx_done |= bit(seq);
-        int text = 1;
-        for (size_t i = 0; i < len; i++)
-            if (body[i] < 0x20 || body[i] > 0x7e) text = 0;
-        if (text) d->ops->candidate(d->rtc, p->pc, (const char *)body, len);
+    if (p->rx_done & bit(seq)) {
+        ack_again(d, octet, p, session, seq, now);
+        return;
     }
-    send_ack(d, octet, session, seq);
+    p->rx_done |= bit(seq);
+    ack_new(d, octet, p, session, seq, now);
+    for (size_t i = 0; i < len; i++)
+        if (body[i] < 0x20 || body[i] > 0x7e) return;
+    d->ops->candidate(d->rtc, p->pc, (const char *)body, len);
 }
 
 static void on_ack(path *p, uint32_t session, uint16_t seq) {
@@ -441,8 +545,12 @@ static void on_ack(path *p, uint32_t session, uint16_t seq) {
 
 static void on_down(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint16_t seq, uint64_t now) {
     if (session == 0 || (session != p->session && session != p->ended)) return;
-    send_ack(d, octet, session, seq);
-    if (session == p->session) end_current(d, octet, p, "the peer has stopped using it", now);
+    if (session != p->session) {
+        ack_again(d, octet, p, session, seq, now);
+        return;
+    }
+    ack_new(d, octet, p, session, seq, now);
+    end_current(d, octet, p, "the peer has stopped using it", now);
 }
 
 int vnet__direct_control(vnet_direct *d, uint8_t octet, const uint8_t *m, size_t n, uint64_t now) {
@@ -462,7 +570,7 @@ int vnet__direct_control(vnet_direct *d, uint8_t octet, const uint8_t *m, size_t
     if (nfrags != 1) return 1;  // nothing else is ever that long
     switch (type) {
         case DIRECT_T_HELLO: on_hello(d, octet, p, session, body, len, now); break;
-        case DIRECT_T_CANDIDATE: on_candidate(d, octet, p, session, seq, body, len); break;
+        case DIRECT_T_CANDIDATE: on_candidate(d, octet, p, type, session, seq, body, len, now); break;
         case DIRECT_T_ACK: on_ack(p, session, seq); break;
         case DIRECT_T_NOPE: on_nope(d, octet, p, session, now); break;
         case DIRECT_T_DOWN: on_down(d, octet, p, session, seq, now); break;
@@ -500,10 +608,6 @@ static void on_message(vnet_direct *d, uint8_t octet, path *p, const uint8_t *m,
         d->v->stats.rx_oversize++;
         return;
     }
-    // It uses the direct path, so what came through the relay a while ago was the
-    // tail of what it sent before. (Not if the relay data still goes on: then
-    // the address has a new owner, and this is the old one, still talking.)
-    if (now - p->heard_last > DIRECT_RELAY_HEARD_MS) p->heard = 0;
     note_traffic(p, now);
     d->idle_activity = 1;
     d->v->stats.direct_rx_datagrams++;
@@ -621,7 +725,8 @@ static int fresh_traffic(const path *p, uint64_t at) {
 static int wants_attempt(const vnet_direct *d, const path *p, uint64_t at) {
     if (!our_caps(d) || d->probing >= DIRECT_MAX_PROBING) return 0;
     if (p->state == D_PROBING || p->state == D_DIRECT) return 0;
-    if (p->owed) return 1;
+    if (p->owed)
+        return at >= p->hello_start_ok && budget_left(d->starts, DIRECT_STARTS, DIRECT_START_EVERY_MS, at);
     if (p->state == D_REFUSED || p->fails >= DIRECT_MAX_FAILS || !fresh_traffic(p, at)) return 0;
     return p->state == D_RELAY || at >= p->retry_at;
 }
@@ -640,7 +745,9 @@ void vnet__direct_poll(vnet_direct *d, uint64_t now) {
             on_event(d, pc, type, n, now);
         }
     }
-    for (int o = FIRST_OCTET; o <= LAST_OCTET; o++) {
+    int first = d->scan;
+    for (int i = 0; i <= LAST_OCTET - FIRST_OCTET; i++) {
+        int o = FIRST_OCTET + (first + i) % (LAST_OCTET - FIRST_OCTET + 1);
         path *p = &d->paths[o];
         uint8_t octet = (uint8_t)o;
         if (p->down_session && now >= p->down_next) {
@@ -653,6 +760,8 @@ void vnet__direct_poll(vnet_direct *d, uint64_t now) {
         } else if (p->state == D_DIRECT) {
             if (p->proofs < DIRECT_MAX_SENDS && now >= p->proof_next) send_proof(d, p, now);
         } else if (wants_attempt(d, p, now)) {
+            d->scan = o;  // the one after it is first next time
+            if (p->owed) take(&d->starts, DIRECT_STARTS, DIRECT_START_EVERY_MS, now);
             if (start_attempt(d, octet, p, 0, now) != 0) {  // no memory or no random numbers
                 p->owed = 0;
                 p->state = D_FAILED;
@@ -689,8 +798,14 @@ int vnet__direct_next_due(const vnet_direct *d, uint64_t now, uint64_t *due) {
         } else if (p->state == D_DIRECT) {
             if (p->proofs < DIRECT_MAX_SENDS) DUE(p->proof_next);
         } else {
-            uint64_t at = p->state == D_FAILED && p->retry_at > now ? p->retry_at : now;
-            if (wants_attempt(d, p, at)) DUE(p->owed ? now : at);
+            uint64_t at = p->state == D_FAILED ? p->retry_at : now;
+            if (p->owed) {
+                const uint64_t burst = (uint64_t)(DIRECT_STARTS - 1) * DIRECT_START_EVERY_MS;
+                at = d->starts > burst ? d->starts - burst : 0;
+                if (at < p->hello_start_ok) at = p->hello_start_ok;
+            }
+            if (at < now) at = now;
+            if (wants_attempt(d, p, at)) DUE(at);
         }
     }
     if (d->idle_activity) DUE(d->idle_last + DIRECT_IDLE_FRAME_MS);
@@ -706,14 +821,16 @@ void vnet__direct_heard(vnet_direct *d, uint8_t octet, uint64_t now) {
     if (!is_peer(d, octet)) return;
     path *p = &d->paths[octet];
     note_traffic(p, now);
-    // (Until our proofs have been sent it may just not have had one.)
+    // Until our proofs have been sent the peer may just not have had one.
     if (p->state != D_DIRECT || p->proofs < DIRECT_MAX_SENDS) return;
-    if (!p->heard) {
-        p->heard = 1;
-        p->heard_since = now;
-    }
-    p->heard_last = now;
-    if (now - p->heard_since > DIRECT_RELAY_HEARD_MS) drop_path(d, octet, p, "the peer is using the relay", 1, now);
+    // A peer that is DIRECT too sends nothing this way. What it sent before it
+    // switched can still arrive, but not for long. After that it has switched
+    // back, or the address has a new owner. What comes through the channel does not
+    // count against that: it may be the old one, still talking.
+    if (p->heard == 0) p->heard_since = now;
+    if (p->heard < DIRECT_RELAY_HEARD_MIN) p->heard++;
+    if (p->heard >= DIRECT_RELAY_HEARD_MIN && now - p->heard_since > DIRECT_RELAY_HEARD_MS)
+        drop_path(d, octet, p, "the peer is using the relay", 1, now);
 }
 
 int vnet__direct_send(vnet_direct *d, uint8_t octet, uint16_t dport, uint16_t sport, const void *buf, size_t len,

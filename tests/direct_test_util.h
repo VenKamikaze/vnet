@@ -23,11 +23,13 @@ struct DirectTp {
     std::vector<Bytes> out;
     std::function<void(const Bytes &)> on_send;
     int state = RELAY_TP_OPEN;
+    int send_rc = 0;  // what send() returns; when not 0 nothing is sent
     int waited = -1;  // the timeout vnet_wait() passed down
 };
 inline int DtState(void *p) { return static_cast<DirectTp *>(p)->state; }
 inline int DtSend(void *p, const uint8_t *f, size_t n) {
     auto *t = static_cast<DirectTp *>(p);
+    if (t->send_rc) return t->send_rc;
     if (t->on_send) t->on_send(Bytes(f, f + n));
     else t->out.emplace_back(f, f + n);
     return 0;
@@ -154,6 +156,11 @@ inline Bytes CtlBytes(const Ctl &c) {
             (uint8_t)(c.session >> 8), (uint8_t)c.session, (uint8_t)(c.seq >> 8), (uint8_t)c.seq, (uint8_t)c.frag,
             (uint8_t)c.nfrags};
     return Cat(b, c.body);
+}
+
+// The smallest thing that passes for a session description.
+inline Bytes Sdp(const std::string &name) {
+    return Str2Bytes("v=0\r\ns=" + name + "\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n");
 }
 
 // A client-to-relay DATA frame that is a peer control message.

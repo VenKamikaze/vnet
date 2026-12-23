@@ -719,7 +719,8 @@ int vnet_peer_path(vnet *v, const vnet_addr *peer);
  * Turn direct paths on or off (VNET_DIRECT_*) on a live context, for a setting
  * the player can change. Off closes every direct path (the peers are told and
  * switch back too), and later requests are refused; traffic goes on through the
- * relay. On starts trying again, also with peers where it had been given up.
+ * relay. On starts trying again, also with peers where it had been given up; if
+ * an attempt with a peer has just failed, that can take half a minute.
  * Returns 0; VNET_EINVAL (NULL context, unknown value); VNET_ENOTSUP on a
  * backend that is not a relay backend.
  */
