@@ -3,7 +3,7 @@
 - **Repo:** `VenKamikaze/vnet`
 - **Branch:** `vnet/16-direct-peer-paths`, from `claude`
 - **Depends on:** 15
-- **Status:** proposed (draft, 21 Dec 2026; revised 23 Dec 2026). Not started. The decisions under [Open questions](#open-questions) need the user's answer first, and the brief number has to be checked against Bit Riot's master plan (numbers are shared, see [README](README.md)).
+- **Status:** ready to start, not started (drafted 21 Dec 2026; design decisions settled by the user 23 Dec 2026, see [Decisions](#decisions)).
 
 ## Goal
 
@@ -13,7 +13,7 @@ This brief covers **browser↔browser** only, over WebRTC data channels. Native�
 
 What it buys:
 
-- **Lower latency.** A direct path skips the detour through the relay. This matters most to peer-to-peer games such as Bit Riot's lockstep, where every member sends to every other member and the slowest pair sets the pace.
+- **Lower latency.** A direct path skips the detour through the relay. For Bit Riot's lockstep, where every peer sends its inputs to the host and waits for them to come back confirmed (Bit Riot D2, D8), it shortens every round trip, and the slowest peer sets the input delay for all.
 - **Less relay bandwidth.** The relay only carries traffic for pairs that could not connect directly.
 
 The game sees no difference: peers are still `10.0.0.N:port`, datagrams are still unreliable and at most `VNET_MAX_DATAGRAM` bytes (D7), and `vnet_sendto()` and `vnet_recvfrom()` don't change.
@@ -70,8 +70,8 @@ Every member stays in the room over its relay transport for its whole life, exac
 
 A context starts a direct attempt with a peer **the first time it sends to, or receives a datagram from, that peer** while in `RELAY` state. Nothing is attempted with members it never talks to.
 
-- In a client-server game the clients only talk to the host, so only client↔host links form (a star with N−1 links at the host).
-- In a peer-to-peer game such as lockstep, everyone talks to everyone, so a full mesh forms (n(n−1)/2 links).
+- In a game where the clients only talk to a host, only client↔host links form (a star with N−1 links at the host). That covers client-server games and Bit Riot's lockstep, whose host rebroadcasts the inputs (Bit Riot D2).
+- In a peer-to-peer game where everyone sends to everyone, a full mesh forms (n(n−1)/2 links).
 
 vnet does not need to know which kind of game it is.
 
@@ -79,7 +79,7 @@ vnet does not need to know which kind of game it is.
 
 Signalling messages travel between two members as ordinary relay `DATA` frames **with both ports 0**, addressed to the other member. Call them **peer control messages**. They are a client-to-client convention inside protocol version 1, not a new relay frame.
 
-Why this route (see [Open questions](#open-questions) for the alternative):
+Why this route (see [Decisions](#decisions) for the alternative):
 
 - **No relay upgrade needed.** Every relay already deployed forwards them. Only an operator who wants to forbid direct paths needs the new relay (see 7).
 - **Authenticated source.** The relay fills in the sender's address, so a member cannot pretend to be another member during signalling. This is what ties a data channel to a room address (see 6).
@@ -140,6 +140,7 @@ One `RTCPeerConnection` per peer, created from `EM_JS` code next to `relay_ws.c`
   - After a `NOPE` (`REFUSED`), do not retry until that peer sends a `HELLO`.
 - **The relay transport itself is never upgraded.** A member that entered the room over WebSocket stays on WebSocket for its relay traffic; `RELAY_AUTO` settles that before `READY`, as today. It can still get direct paths.
 - **During a switch** a datagram may arrive twice or out of order (one copy by each path). D7 already allows that; nothing is deduplicated.
+- **Round-trip times change at a switch.** A game that measures them once and then relies on them has to allow for a drop back to the relay. Bit Riot picks its input delay from the lobby's pings and keeps it for the round, so a path that drops mid-round makes the game run slow until the next round picks a new delay. `vnet_peer_path()` lets a game notice.
 
 ### 6. Security and privacy
 
@@ -220,7 +221,7 @@ New counters at the end of `vnet_stats`: `direct_tx_datagrams`, `direct_rx_datag
 4. **Docs:**
    - `relay-protocol.md`: a "Peer control messages" section (format, the port-0 convention, the fact that relays forward them unchanged unless `-direct=off`).
    - `relay/README.md`: the `-direct` flag and its limit.
-   - `integration.md`: how to turn direct paths on, the player setting a game should offer, the IP-exposure warning, and how the choice of STUN server works.
+   - `integration.md`: how to turn direct paths on, the player setting a game should offer, the IP-exposure warning, how the choice of STUN server works, and what a path switch does to measured round-trip times.
    - README: one row or paragraph in the transport comparison.
 5. `examples/relay_peer.c` and the browser test page take a `--direct` option.
 
@@ -272,15 +273,15 @@ Every test below must fail without the change.
 - No member's address reaches another member unless both have direct paths on.
 - The IP-exposure trade-off is documented where a game author will see it.
 
-## Open questions
+## Decisions
 
-These need the user's decision before work starts.
+Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one turns out to be wrong, stop and raise it.
 
-1. **Brief number.** 16 is the next free vnet number, but brief numbers are shared with Bit Riot's plan. Check it there.
-2. **Signalling route.** This brief proposes peer control messages over `DATA` to port 0, so deployed relays work unchanged. The alternative is a new relay frame type (`SIGNAL`, client type `0x08`, relay type `0x83`), announced in another new frame sent after `ROOM` (not in `ROOM` itself, which released clients reject if it grows). It gives a clean, reliable channel on WebSocket and WebTransport, but needs a relay upgrade, needs the 64-byte WebTransport control-frame limit raised for that type, and the relay must only send it to members that announced support (an old WebTransport client would treat a longer frame as a protocol error). Recommendation: port 0.
-3. **Default STUN server.** The proposal defaults to `stun.cloudflare.com:3478` when the game names none. STUN reveals nothing about the game except the client's IP to Cloudflare, but a library that contacts a third party by default may surprise game authors. The alternative: no default, so without configured servers only LAN and open-NAT peers go direct. Recommendation: keep the default, document it, and make an empty list turn it off.
-4. **Off by default?** Because of the IP exposure (design 6), this brief makes direct paths opt-in on the game side, with the relay able to forbid them but not force them on (design 7). A game whose players are friends may want them on; a public matchmaking game may not. Confirm this split.
-5. **Should a member on the WebSocket fallback try at all?** It is on WebSocket because UDP failed, so ICE will usually fail too. Each attempt costs a few dozen small relay messages at most and one peer connection, and attempts stop after 5 failures in a row. The proposal tries anyway, because some networks block UDP/443 (WebTransport) but not other UDP ports.
+1. **Brief number: 16.** Checked against Bit Riot's plan (`doco/netplay/README.md` on its `claude` branch), whose table ends at 14; 15 is vnet's own.
+2. **Signalling: peer control messages over `DATA` to port 0**, so deployed relays work unchanged. Rejected: a new relay frame type (`SIGNAL`), announced in another new frame sent after `ROOM` (not in `ROOM` itself, which released clients reject if it grows). It would give a reliable channel on WebSocket and WebTransport, but needs a relay upgrade and a higher limit than today's 64 bytes for WebTransport control frames, and the relay could only send it to members that announced support (an old WebTransport client treats a longer frame as a protocol error).
+3. **Default STUN server: `stun.cloudflare.com:3478`** when the game names none. A non-NULL `ice_servers` with `ice_server_count` 0 turns it off. It is contacted only when direct paths are on and a peer has agreed to one, and it learns the client's IP address and nothing about the game. The integration docs must say that vnet contacts a third party in that case. Rejected: no default, which would leave direct paths working only on a LAN or with open NATs until the game sets a server.
+4. **Direct paths are off by default.** The game opts in, the relay can forbid them, and the relay cannot force them on (design 7), because of the IP exposure (design 6).
+5. **Members on the WebSocket fallback try too.** Often they are on WebSocket because UDP failed, and then ICE will usually fail as well. But some networks block only UDP/443 (WebTransport), and some relays offer no WebTransport at all. Each attempt costs a few dozen small relay messages at most and one peer connection, and attempts stop after 5 failures in a row.
 
 ## Follow-ups
 
