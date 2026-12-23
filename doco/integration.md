@@ -140,7 +140,7 @@ In browser builds, two players of a room can exchange datagrams directly (a WebR
 cfg.direct = settings.allow_direct ? VNET_DIRECT_AUTO : VNET_DIRECT_OFF;   /* off is the default */
 ```
 
-Nothing else changes: the same addresses, the same calls, the same size limit. vnet tries a direct path to every member the game exchanges datagrams with, so a game with a host gets a star and a peer-to-peer game a mesh. Pairs that cannot connect, or where one side is native, older or has it off, stay on the relay. A path that dies falls back to the relay by itself and is tried again later.
+Nothing else changes: the same addresses, the same calls, the same size limit. vnet tries a direct path to every member the game exchanges datagrams with, so a game with a host gets a star and a peer-to-peer game a mesh. Pairs that cannot connect, or where one side is native, older or has it off, stay on the relay. A path that dies falls back to the relay by itself and is tried again later. That also goes for one that dies without a sign (a firewall, a lost Wi-Fi): after about a second without a message both players send through the relay, and if the path works again within some seconds it is simply used again. While nothing else is sent on a path, vnet sends a ping of a few bytes on it five times a second.
 
 **It shows players each other's IP address. Ask the player.** The relay hides every member's address from the others; a direct path cannot. Any player who joins the room with direct paths on can learn the address of every other player who has them on, and somebody who knows an address can find out roughly where it is or flood the connection. Rooms are open to anyone with the code, so "only friends join" is not something vnet can promise. So:
 
@@ -159,6 +159,8 @@ cfg.ice_servers = &mine; cfg.ice_server_count = 0;    /* none: works on one LAN 
 If your privacy notice lists who receives players' addresses, add the server.
 
 **Round-trip times change when the path does.** Going direct usually shortens them; dropping back to the relay lengthens them again, at any moment. A game that measures once (a lockstep input delay chosen in the lobby, say) must allow for a drop back, or it runs slow until it measures again. `vnet_peer_path(v, &peer)` returns `VNET_PATH_RELAY`, `VNET_PATH_PROBING` or `VNET_PATH_DIRECT` and is cheap enough to call every frame: remember the last value and measure again when it changes. Around a change, datagrams can overtake each other or get lost, as ever.
+
+**Keep polling.** A player whose game does not call `vnet_poll()` for over a second (a level loads, a debugger) looks dead to the others: they send through the relay meanwhile and return to the direct path about half a second after the game goes on; after 15 s they give the path up, and it is set up again later. A page in the background gets no animation frames, so with a main loop driven by those alone the same happens. With the wake callback ([above](#hidden-browser-tabs)) every ping wakes the page and the path stays in use. vnet does not take its own standstill for silence of the others.
 
 For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up`, `direct_failed` and `direct_down`. `VNET_IMPAIR` applies to direct datagrams too. Native builds accept `VNET_DIRECT_AUTO` and stay on the relay, so one config serves every build; a backend without a relay refuses it (`VNET_EINVAL`).
 

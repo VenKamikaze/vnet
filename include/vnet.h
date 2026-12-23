@@ -701,7 +701,8 @@ uint64_t vnet_time(vnet *v);
 
 #define VNET_PATH_RELAY   0       /* through the relay */
 #define VNET_PATH_PROBING 1       /* through the relay, while a direct path is
-                                     being tried */
+                                     being tried, or has gone silent and is
+                                     watched in case it works again */
 #define VNET_PATH_DIRECT  2       /* straight to the peer */
 
 /*
@@ -709,7 +710,8 @@ uint64_t vnet_time(vnet *v);
  * matter). It can change at any vnet_poll() or vnet_sendto(), in both
  * directions, and the round-trip time changes with it: a game that measures
  * that once should allow for a drop back to the relay. During a change a
- * datagram may arrive out of order or be lost, as always.
+ * datagram may arrive out of order or be lost, as always. A path that dies
+ * without a sign is noticed after about a second.
  * VNET_EINVAL for a NULL argument or an address that is not IPv4; VNET_ENOTSUP
  * on a backend that is not a relay backend.
  */
@@ -772,7 +774,9 @@ typedef struct vnet_stats {
     uint64_t direct_up;          /* direct paths that came into use */
     uint64_t direct_failed;      /* attempts that came to nothing (a peer that
                                     refuses is not counted) */
-    uint64_t direct_down;        /* direct paths that dropped back to the relay */
+    uint64_t direct_down;        /* direct paths that were given up. Not counted: one
+                                    that is silent for some seconds and then used
+                                    again (vnet_peer_path: PROBING meanwhile) */
 } vnet_stats;
 
 /* Copy the counters out. A NULL `v` gives zeros. */

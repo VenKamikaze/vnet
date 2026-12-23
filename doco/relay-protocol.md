@@ -199,7 +199,16 @@ CANDIDATE(S)        <-> each way, each with its ACK
 
 ### On the channel
 
-One negotiated data channel (id 0, unordered, no retransmissions). A message is `dst_port(2) src_port(2) payload`, at most 1104 bytes; the source address is that of the member at the other end. An empty message with both ports 0 is sent when the channel opens, and repeated a few times: a member uses the channel once it is open **and** something has arrived on it.
+One negotiated data channel (id 0, unordered, no retransmissions). A message is `dst_port(2) src_port(2) payload`, at most 1104 bytes; the source address is that of the member at the other end.
+
+Messages with both ports 0 are not datagrams:
+
+- **Proof:** no payload. Sent when the channel opens and every 250 ms until something arrives. A member uses the channel once it is open **and** something has arrived on it.
+- **Ping:** at least one byte of payload. Bit 0 of the first byte: "I hear you on this channel" (something has arrived in the last 1.1 s); ignore other bits and further bytes. From then on a member sends one whenever it has sent nothing on the channel for 200 ms, and at once when bit 0 changes. Nothing answers a ping.
+
+A datagram on the channel says "I hear you" too, so **a member may send datagrams on the channel only while it hears the other side and the last message from there said that it is heard** (in the first 1.1 s the second half is taken for granted). Otherwise it sends them through the relay, and keeps the channel and the pings. It goes back when both are true again; vnet waits until it has heard the other side for 0.5 s, longer after repeated silences. After 15 s of silence it gives the session up with a `DOWN`.
+
+The relay does not say when a member leaves, so the other end of a channel can be a former member whose address has a new owner. Datagrams from that address through the relay, while the channel goes on saying "I hear you", are the sign of that. vnet closes the channel at the third such case (counting at most two a second, and none in the first second after it has switched to the channel, up to four times).
 
 ## Limits
 
