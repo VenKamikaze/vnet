@@ -879,16 +879,37 @@ TEST_F(Direct, APeerHeardThroughTheRelayForASecondHasSwitchedBack) {
     // It may have to wait for one of our proofs before it switches.
     Run(2500, 2);
     EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+    // The tail of what it sent before it switched is no reason either, however
+    // often that happens.
+    for (int i = 0; i < 5; i++) {
+        Run(1100);
+        rtc.Event(1, DIRECT_EV_MESSAGE, Chan(kPort, kPort, "x"));
+        Run(100);
+        Run(800, 2);
+        EXPECT_EQ(Path(2), VNET_PATH_DIRECT) << i;
+    }
+    Run(1100);
     rtc.Event(1, DIRECT_EV_MESSAGE, Chan(kPort, kPort, "x"));
-    // The tail of what it sent before it switched is no reason either.
+    Run(100);
     Run(1000, 2);
     EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
-    rtc.Event(1, DIRECT_EV_MESSAGE, Chan(kPort, kPort, "x"));
-    Run(1000, 2);
-    EXPECT_EQ(Path(2), VNET_PATH_DIRECT) << "a direct datagram starts the count again";
     Run(150, 2);
     EXPECT_EQ(Path(2), VNET_PATH_RELAY);
     EXPECT_EQ(Sent(DIRECT_T_DOWN).size(), 1u);
+}
+
+TEST_F(Direct, AFormerMemberCannotKeepItsAddressByTalkingOnTheChannel) {
+    // It has left the room but not closed the connection; the address has a new
+    // owner, who has direct paths off and so never says HELLO.
+    Start(1);
+    Up(2);
+    Run(3000);
+    for (int i = 0; i < 12; i++) {
+        rtc.Event(1, DIRECT_EV_MESSAGE, Chan(kPort, kPort, "still me"));
+        Run(100, 2);
+    }
+    EXPECT_EQ(Path(2), VNET_PATH_RELAY);
+    EXPECT_TRUE(rtc.last().closed);
 }
 
 TEST_F(Direct, ANewMemberAtAReusedAddressDoesNotInheritTheConnection) {

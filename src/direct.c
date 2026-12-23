@@ -65,12 +65,12 @@ typedef struct path {
     uint8_t desc_made;   // our own description exists
     uint8_t hellos;      // sends of our HELLO
     uint8_t proofs;      // sends of the empty channel message
-    uint8_t heard;       // ordinary data has come through the relay since the last direct datagram
+    uint8_t heard;       // ordinary data is coming through the relay, since heard_since
     int pc;              // 0: none
     uint32_t session;    // 0: we asked the lower member for an attempt and wait for its HELLO
     uint16_t next_seq;
     uint64_t rx_done;    // bit per seq taken from the other side
-    uint64_t started, deadline, hello_next, proof_next, up_since, heard_since;
+    uint64_t started, deadline, hello_next, proof_next, up_since, heard_since, heard_last;
     attempt *att;        // PROBING only
 
     uint32_t ended;      // the last session that ended, so that a late message does not revive it
@@ -500,7 +500,10 @@ static void on_message(vnet_direct *d, uint8_t octet, path *p, const uint8_t *m,
         d->v->stats.rx_oversize++;
         return;
     }
-    p->heard = 0;
+    // It uses the direct path, so what came through the relay a while ago was the
+    // tail of what it sent before. (Not if the relay data still goes on: then
+    // the address has a new owner, and this is the old one, still talking.)
+    if (now - p->heard_last > DIRECT_RELAY_HEARD_MS) p->heard = 0;
     note_traffic(p, now);
     d->idle_activity = 1;
     d->v->stats.direct_rx_datagrams++;
@@ -708,9 +711,9 @@ void vnet__direct_heard(vnet_direct *d, uint8_t octet, uint64_t now) {
     if (!p->heard) {
         p->heard = 1;
         p->heard_since = now;
-    } else if (now - p->heard_since > DIRECT_RELAY_HEARD_MS) {
-        drop_path(d, octet, p, "the peer is using the relay", 1, now);
     }
+    p->heard_last = now;
+    if (now - p->heard_since > DIRECT_RELAY_HEARD_MS) drop_path(d, octet, p, "the peer is using the relay", 1, now);
 }
 
 int vnet__direct_send(vnet_direct *d, uint8_t octet, uint16_t dport, uint16_t sport, const void *buf, size_t len,
