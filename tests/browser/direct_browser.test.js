@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT
 //
-// Browser test for direct peer paths (doco/16-direct-peer-paths.md): Chromium
-// (Playwright) pages running the Emscripten build of examples/direct_probe.c,
+// Browser test for direct peer paths (doco/16-direct-peer-paths.md): Chromium or
+// Firefox pages (driven with Playwright) running the Emscripten build of examples/direct_probe.c,
 // each in a browser context of its own, plus native members, against a real
 // relay. The proof that datagrams really go around the relay is the relay's own
 // /stats.
 //
 //   node direct_browser.test.js --relay-bin PATH --peer-bin PATH --probe-bin PATH
-//        --old-probe-bin PATH --web-dir DIR [--only WORD] [--report 0]
+//        --old-probe-bin PATH --web-dir DIR [--only WORD[,WORD...]] [--skip WORD[,WORD...]] [--report 0]
+//        [--browsers FIRST[,SECOND]] [--firefox-bin PATH]
 //
-// --old-probe-bin is direct_probe built with vnet 0.5.0. The only STUN server any
+// --browsers (chromium or firefox; chromium by default) says which browser the
+// first page of each scenario runs in, and which the second: the first page has
+// the lower address, so it makes the offer. --old-probe-bin is direct_probe built with vnet 0.5.0. The only STUN server any
 // page is given is a socket of this test, so nothing outside this machine is
 // contacted. The scenarios run
 // side by side where they can; "idle" needs more than two minutes by its nature
@@ -19,17 +22,20 @@ const { spawn, execFileSync } = require('child_process');
 const dgram = require('dgram');
 const os = require('os');
 const readline = require('readline');
-const { chromium, arg, check, failureCount, withTimeout, startRelay: startRelayProcess, getJSON, serveWeb,
+const { launchBrowser, arg, check, failureCount, withTimeout, startRelay: startRelayProcess, getJSON, serveWeb,
   openPeerPage, pageResult, pageRoom } = require('./harness');
 
 const PROBE_BIN = arg('probe-bin');
 const OLD_PROBE_BIN = arg('old-probe-bin');
-const ONLY = arg('only', '');
+const ONLY = arg('only', '').split(',').filter(Boolean);
+const SKIP = arg('skip', '').split(',').filter(Boolean);
+const [FIRST, SECOND = FIRST] = arg('browsers', 'chromium').split(',');
 if (!PROBE_BIN || !OLD_PROBE_BIN) { console.error('--probe-bin and --old-probe-bin are required'); process.exit(2); }
 
 // A failed scenario must not leave its relay (or a native member) running.
 const children = new Set();
 process.on('exit', () => children.forEach((c) => c.kill('SIGTERM')));
+process.on('SIGTERM', () => process.exit(143));
 // Nor may a hang block a CI job: the whole test takes about six minutes.
 setTimeout(() => { console.error('ERROR: watchdog: still running after 15 minutes'); process.exit(1); }, 15 * 60000).unref();
 async function startRelay(args) {
@@ -136,14 +142,14 @@ const close = (...pages) => Promise.all(pages.map((p) => p.ctx.close()));
 // ------------------------------------------------------------------ scenarios
 
 const scenarios = {
-  async pair({ browser, origin }, t) {
+  async pair({ browser, other, origin }, t) {
     const relay = await startRelay();
     const a = await openProbe(browser, origin, relay, null);
     const code = await a.room();
     await sleep(300);
     check((await a.pcs()) === 0, `${t}: alone in the room (and sending into it), a page makes no peer connection`);
     const t0 = Date.now();
-    const b = await openProbe(browser, origin, relay, code);
+    const b = await openProbe(other, origin, relay, code);
     await Promise.all([a.direct(2), b.direct(1)]);
     console.log(`        both direct ${Date.now() - t0} ms after the second page was opened`);
     const cfg = await a.page.evaluate(() => {
@@ -184,10 +190,10 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
-  async sizes({ browser, origin }, t) {
+  async sizes({ browser, other, origin }, t) {
     const relay = await startRelay();
     const a = await openProbe(browser, origin, relay, null, { args: ['--len', '1100', '--interval', '20'] });
-    const b = await openProbe(browser, origin, relay, await a.room(), { args: ['--len', '1100', '--interval', '20'] });
+    const b = await openProbe(other, origin, relay, await a.room(), { args: ['--len', '1100', '--interval', '20'] });
     await Promise.all([a.direct(2), b.direct(1)]);
     await sleep(500);
     const packets = () => a.page.evaluate(async () => {
@@ -209,10 +215,10 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
-  async idle({ browser, origin }, t) {
+  async idle({ browser, other, origin }, t) {
     const relay = await startRelay(['-room-idle', '75s']);
     const a = await openProbe(browser, origin, relay, null, { args: ['--interval', '200'] });
-    const b = await openProbe(browser, origin, relay, await a.room(), { args: ['--interval', '200'] });
+    const b = await openProbe(other, origin, relay, await a.room(), { args: ['--interval', '200'] });
     await Promise.all([a.direct(2), b.direct(1)]);
     await sleep(2000);
     const s0 = await getJSON(relay.stats, '/stats');
@@ -234,10 +240,10 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
-  async forbidden({ browser, origin }, t) {
+  async forbidden({ browser, other, origin }, t) {
     const relay = await startRelay(['-direct=off']);
     const a = await openProbe(browser, origin, relay, null);
-    const b = await openProbe(browser, origin, relay, await a.room());
+    const b = await openProbe(other, origin, relay, await a.room());
     await b.until(1, 'giving up', (x, s) => s.stats.direct_failed >= 1);
     await a.until(2, 'giving up', (x, s) => s.stats.direct_failed >= 1);
     const [ga, gb] = await Promise.all([arrivals(a, 2, 1000), arrivals(b, 1, 1000)]);
@@ -251,12 +257,12 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
-  async mixed({ browser, origin }, t) {
+  async mixed({ browser, other, origin }, t) {
     const relay = await startRelay(['-wt', '127.0.0.1:0', '-dev-cert']);
     const args = ['--peers', '3'];
     const a = await openProbe(browser, origin, relay, null, { args });
     const code = await a.room();
-    const b = await openProbe(browser, origin, relay, code, { args, backend: 'wt' });
+    const b = await openProbe(other, origin, relay, code, { args, backend: 'wt' });
     await b.room();
     const c = nativeProbe(PROBE_BIN, relay, code, [...args, '--direct', '--duration', '6000']);
     await c.entered;
@@ -276,11 +282,11 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
-  async death({ browser, origin }, t) {
+  async death({ browser, other, origin }, t) {
     const relay = await startRelay();
     const args = ['--interval', '20'];
     const a = await openProbe(browser, origin, relay, null, { args });
-    const b = await openProbe(browser, origin, relay, await a.room(), { args });
+    const b = await openProbe(other, origin, relay, await a.room(), { args });
     await Promise.all([a.direct(2), b.direct(1)]);
     await sleep(500);
     const before = [await a.state(), await b.state()];
@@ -303,10 +309,10 @@ const scenarios = {
   },
 
   // Nobody sends, so no failing send can give it away: the browser's events must.
-  async quiet({ browser, origin }, t) {
+  async quiet({ browser, other, origin }, t) {
     const relay = await startRelay();
     const a = await openProbe(browser, origin, relay, null);
-    const b = await openProbe(browser, origin, relay, await a.room());
+    const b = await openProbe(other, origin, relay, await a.room());
     await Promise.all([a.direct(2), b.direct(1)]);
     await Promise.all([a.cmd('stop'), b.cmd('stop')]);
     await sleep(500);
@@ -337,12 +343,12 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
-  async oneside({ browser, origin }, t) {
+  async oneside({ browser, other, origin }, t) {
     const relay = await startRelay();
     const stun = await stunSink();
     const args = ['--stun', stun.url];
     const a = await openProbe(browser, origin, relay, null, { args });
-    const b = await openProbe(browser, origin, relay, await a.room(), { direct: false, args });
+    const b = await openProbe(other, origin, relay, await a.room(), { direct: false, args });
     // A's first request is answered with a no, so the path never even looks tried.
     await a.until(2, 'hearing 2', (x) => x.got > 30);
     const s = await a.state();
@@ -365,14 +371,14 @@ const scenarios = {
 
   // The path goes silent without a word: what a page sends on its channel is
   // lost (as if by a firewall), in one direction or in both, and then not.
-  async silent({ browser, origin }, t) {
+  async silent({ browser, other, origin }, t) {
     const relay = await startRelay();
     const args = ['--interval', '20'];
     const mute = (p) => p.page.evaluate(() => { window.__pcs[0].__dc.send = () => {}; });
     const unmute = (p) => p.page.evaluate(() => { delete window.__pcs[0].__dc.send; });
     for (const [what, ma, mb] of [['a to b', 1, 0], ['b to a', 0, 1], ['both ways', 1, 1]]) {
       const a = await openProbe(browser, origin, relay, null, { args });
-      const b = await openProbe(browser, origin, relay, await a.room(), { args });
+      const b = await openProbe(other, origin, relay, await a.room(), { args });
       await Promise.all([a.direct(2), b.direct(1)]);
       await sleep(1500);
       const s0 = [await a.state(), await b.state()];
@@ -399,11 +405,11 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
   // A page that stands still for a while (a level loads).
-  async stall({ browser, origin }, t) {
+  async stall({ browser, other, origin }, t) {
     const relay = await startRelay();
     const args = ['--interval', '20'];
     const a = await openProbe(browser, origin, relay, null, { args });
-    const b = await openProbe(browser, origin, relay, await a.room(), { args });
+    const b = await openProbe(other, origin, relay, await a.room(), { args });
     await Promise.all([a.direct(2), b.direct(1)]);
     await sleep(1500);
     const m0 = (await b.state()).peers[1].missing;
@@ -422,10 +428,10 @@ const scenarios = {
   },
   // Like a page in the background whose game does not use the wake callback: no
   // animation frames, one timer a second. (Headless Chromium never hides a page.)
-  async background({ browser, origin }, t) {
+  async background({ browser, other, origin }, t) {
     const relay = await startRelay();
     const a = await openProbe(browser, origin, relay, null);
-    const b = await openProbe(browser, origin, relay, await a.room());
+    const b = await openProbe(other, origin, relay, await a.room());
     await Promise.all([a.direct(2), b.direct(1)]);
     await sleep(500);
     await b.page.evaluate(() => {
@@ -445,10 +451,10 @@ const scenarios = {
     await close(a, b);
     relay.child.kill('SIGTERM');
   },
-  async wake({ browser, origin }, t) {
+  async wake({ browser, other, origin }, t) {
     const relay = await startRelay();
     const a = await openProbe(browser, origin, relay, null);
-    const b = await openProbe(browser, origin, relay, await a.room(), { args: ['--wake'] });
+    const b = await openProbe(other, origin, relay, await a.room(), { args: ['--wake'] });
     await Promise.all([a.direct(2), b.direct(1)]);
     await b.cmd('freeze');
     await sleep(500);
@@ -465,12 +471,12 @@ const scenarios = {
     relay.child.kill('SIGTERM');
   },
 
-  async example({ browser, origin }, t) {
+  async example({ browser, other, origin }, t) {
     const relay = await startRelay();
     const extra = { backend: 'ws', direct: '1', stun: 'none', count: '300' };
     const ws = `ws://${relay.http}/vnet`;
     const host = await openPeerPage(browser, origin, ws, null, extra);
-    const guest = await openPeerPage(browser, origin, ws, (await pageRoom(host)).code, extra);
+    const guest = await openPeerPage(other, origin, ws, (await pageRoom(host)).code, extra);
     const [rh, rg] = await Promise.all([pageResult(host), pageResult(guest)]);
     check(rh.ok && rg.ok && rh.received === 300 && rg.received === 300, `${t}: relay_peer --direct: ${JSON.stringify(rh)}`);
     check(rh.direct_sent >= 300 && rg.direct_sent >= 300, `${t}: all its numbered datagrams went directly`);
@@ -500,7 +506,7 @@ function cpuSeconds() {
 
 async function mesh(origin, direct) {
   const N = 6;
-  const browser = await chromium.launch();
+  const browser = await launchBrowser(FIRST);
   const relay = await startRelay();
   const opt = { direct, args: ['--peers', String(N), '--interval', '33'] };
   const pages = [await openProbe(browser, origin, relay, null, opt)];
@@ -533,10 +539,14 @@ async function mesh(origin, direct) {
 async function main() {
   const web = await serveWeb();
   const origin = `http://127.0.0.1:${web.address().port}`;
-  const browser = await chromium.launch();
-  const env = { browser, origin };
+  const browser = await launchBrowser(FIRST);
+  const other = SECOND === FIRST ? browser : await launchBrowser(SECOND);
+  console.log(`first page: ${FIRST} ${browser.version()}; second page: ${SECOND} ${other.version()}`);
+  const env = { browser, other, origin };
+  const unknown = [...ONLY, ...SKIP].filter((n) => n !== 'mesh' && !scenarios[n]);
+  if (unknown.length) throw new Error('no such scenario: ' + unknown.join(', '));
   try {
-    const names = Object.keys(scenarios).filter((n) => !ONLY || n === ONLY);
+    const names = Object.keys(scenarios).filter((n) => (!ONLY.length || ONLY.includes(n)) && !SKIP.includes(n));
     // `idle` is all waiting: it runs beside the others.
     const idle = names.includes('idle') ? scenarios.idle(env, 'idle').then(() => null, (e) => e) : null;
     for (const n of names.filter((x) => x !== 'idle')) {
@@ -545,13 +555,13 @@ async function main() {
     }
     const err = await idle;
     if (err) throw err;
-    if (arg('report', '1') !== '0' && (!ONLY || ONLY === 'mesh')) {
+    if (arg('report', '1') !== '0' && !SKIP.includes('mesh') && (!ONLY.length || ONLY.includes('mesh'))) {
       console.log('mesh (report only)');
       await mesh(origin, true);
       await mesh(origin, false);
     }
   } finally {
-    await browser.close();
+    await Promise.all([browser.close(), other !== browser && other.close()]);
     web.close();
   }
 }

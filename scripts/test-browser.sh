@@ -12,6 +12,12 @@
 # loopback. The last one also has a member built from the tag v0.5.0, which knows
 # nothing about direct paths; the tag is fetched if this clone does not have it.
 #
+# The direct-path test is then repeated with Firefox: in two Firefox pages, and
+# between Firefox and Chromium with either of them first (the first page makes
+# the offer). That needs a Firefox: run scripts/setup-firefox.sh once, or set
+# VNET_FIREFOX to the program. Without one these runs are left out with a
+# warning, or are an error if VNET_REQUIRE_FIREFOX=1 (as in CI).
+#
 # Prerequisites: go, cmake, node with `playwright` resolvable by require()
 # (NODE_PATH), a Chromium that Playwright can launch, and an activated emsdk
 # (run scripts/setup-emsdk.sh once; this script sources it if emcc is not on
@@ -75,3 +81,31 @@ echo "== Chromium: direct peer paths"
 node "$root/tests/browser/direct_browser.test.js" \
     --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --probe-bin "$out/native/direct_probe" \
     --old-probe-bin "$out/old/direct_probe" --web-dir "$out/wasm"
+
+firefox="${VNET_FIREFOX:-$root/.firefox/firefox/firefox}"
+if [ ! -x "$firefox" ]; then
+    echo "== Firefox: NOT TESTED, there is no $firefox (run scripts/setup-firefox.sh)" >&2
+    [ "${VNET_REQUIRE_FIREFOX:-0}" != 1 ]
+    exit
+fi
+direct() {  # direct FIRST,SECOND [more arguments]
+    node "$root/tests/browser/direct_browser.test.js" --firefox-bin "$firefox" --browsers "$1" --report 0 \
+        --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --probe-bin "$out/native/direct_probe" \
+        --old-probe-bin "$out/old/direct_probe" --web-dir "$out/wasm" "${@:2}"
+}
+# "idle" is four minutes of waiting, so it runs beside the others.
+direct firefox,firefox --only idle >"$out/firefox-idle.log" 2>&1 &
+idle=$!
+trap 'kill "$idle" 2>/dev/null || true' EXIT
+echo "== Firefox: direct peer paths"
+direct firefox,firefox --skip idle
+echo "== Firefox and Chromium: direct peer paths"
+direct firefox,chromium --skip idle,old
+echo "== Chromium and Firefox: direct peer paths"
+direct chromium,firefox --skip idle,old
+echo "== Firefox: direct peer paths, a room without other traffic"
+status=0
+wait "$idle" || status=$?
+trap - EXIT
+cat "$out/firefox-idle.log"
+exit "$status"

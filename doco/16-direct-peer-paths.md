@@ -307,7 +307,7 @@ Settled by the user on 23 Dec 2026. Don't reopen them inside the brief; if one t
 
 ## Outcome
 
-*Written by the implementer, 23 Dec 2026; updated the same day with the fixes from a first independent review ([below](#fixes-after-the-first-review)), [the ping](#the-ping) and the fixes from a [second](#fixes-after-the-second-review) and a [third review](#fixes-after-the-third-review).* Everything under In scope and Tests is there except the Firefox run (no Firefox in the container). Version 0.6.0.
+*Written by the implementer, 23 Dec 2026; updated the same day with the fixes from a first independent review ([below](#fixes-after-the-first-review)), [the ping](#the-ping) and the fixes from a [second](#fixes-after-the-second-review) and a [third review](#fixes-after-the-third-review).* Everything under In scope and Tests is there; [Firefox](#firefox) was added on 24 Dec 2026. Version 0.6.0.
 
 ### What landed
 
@@ -490,9 +490,21 @@ Each applied to a copy, tests run, never committed.
 - On the way: one run of the first version failed a check of the new browser test that was too strict (exactly 8 `unroutable`; 7 is right when the page asks before the old member is there; it now accepts 1 to 8). The flood test ran into the 60 s limit of CTest with the sanitizers; it now sends fewer messages, and the long test of `vnet_set_direct()` was split in three.
 - No test from before this brief was changed. (Those of this brief that were: [above](#fixes-after-the-first-review).)
 
+### Firefox
+
+*Added 24 Dec 2026, at the user's request.* `direct_browser.test.js --browsers FIRST[,SECOND]` runs its scenarios with the first page of each pair in one browser and the second in another. `scripts/test-browser.sh` runs them for Firefox with Firefox, Firefox with Chromium, and Chromium with Firefox: the first page has the lower address and makes the offer, so each browser both offers and answers to the other. `idle` runs for Firefox with Firefox only (four minutes, beside the others), and `old`, which has a single page, is not repeated in the mixed runs.
+
+- **Which Firefox:** the ordinary release 162.0.2 from Mozilla, pinned with its SHA-256 in `scripts/setup-firefox.sh`, driven by Playwright 1.63 through its `moz-firefox` channel. CI installs it and sets `VNET_REQUIRE_FIREFOX=1`, so there the runs cannot be left out; elsewhere the script says that it did not test Firefox.
+- **Result:** no change to the library was needed. `scripts/test-browser.sh`: exit 0 after 11.6 minutes; 456 checks, 0 failed, 214 of them in the Firefox runs (Firefox with Firefox 73 and 5 for `idle`, 68 in each mixed run).
+- **Full datagram (1104 bytes on the channel):** Firefox does not fragment it: 152 messages, 153 packets of 1148 bytes on average (first page Firefox, second Chromium).
+- **Silent path:** both sides on the relay after 1.11 to 1.16 s in all three pairings, 54 to 56 datagrams lost at 50/s in a dead direction and none in the other.
+- **WebTransport:** in `mixed`, a Firefox page reaches the relay over WebTransport with a pinned certificate hash.
+- **The test can fail:** with a build that uses another channel id in Firefox only, the mixed pair does not become direct and the test fails, while Chromium with Chromium passes.
+
 ### Not tested
 
-- **Firefox and Safari.** Neither is available here.
+- **Safari.** Not available here.
+- **Firefox on a really blocked port.** The `silent` scenario drops messages in JavaScript in Firefox too; the `iptables` runs were made in Chromium only.
 - **A real network:** NATs, a real STUN server (the test page is given a local socket that only counts requests: none before both agreed, some after), a Wi-Fi to mobile handover, the `online` and `change` events in a browser (the C side is tested with a fake event).
 - **MinGW:** no toolchain in the container; CI builds it.
 

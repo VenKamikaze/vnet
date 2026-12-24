@@ -109,7 +109,8 @@ Everything after setup is the usual API: sockets are local ports, destinations a
 
 ```sh
 scripts/setup-emsdk.sh                 # once: installs emsdk into .emsdk (git clone + pinned release)
-scripts/test-browser.sh                # builds relay, native peer and wasm page; runs Chromium via Playwright
+scripts/setup-firefox.sh               # once, optional: a pinned Firefox release into .firefox (Linux x86-64)
+scripts/test-browser.sh                # builds relay, native peer and wasm page; runs Chromium, and Firefox if installed, via Playwright
 ```
 
 ## Transports compared
