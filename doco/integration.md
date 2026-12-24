@@ -104,14 +104,14 @@ int main(void) {
 }
 ```
 
-Nothing blocks in a browser: the connection is made by events between frames, and `vnet_poll()` moves what they queued into your sockets. Allocation: vnet itself allocates nothing in steady state, but Emscripten's WebSocket glue, vnet's WebTransport glue and the browser allocate for every message.
+Nothing blocks in a browser: the connection is made by events between frames, and `vnet_poll()` moves what they queued into your sockets. Allocation: vnet itself allocates nothing in steady state, but Emscripten's WebSocket glue, vnet's WebTransport and WebRTC glue and the browser allocate for every message.
 
 ## Hidden browser tabs
 
 A tab in the background stops `requestAnimationFrame` altogether and runs timers at about 1 Hz. Two facts make that survivable:
 
 1. **The session survives.** The relay keeps a WebSocket or WebTransport session alive for as long as the connection answers its pings, and browsers answer those by themselves. vnet does not read a pause as a dead relay: if more than one keepalive interval passes between two `vnet_poll()` calls it restarts its silence and handshake clocks and sends a `KEEPALIVE` at once. A page that comes back after a minute is still in its room. (Natively the same logic covers a debugger or a sleeping laptop, but over UDP the relay itself drops a member that was silent for 15 s, so a longer pause ends in `VNET_ECLOSED` as soon as the first `KEEPALIVE` is answered.)
-2. **Network events are not throttled, so poll from them, as well as from a timer.** Set `vnet_config.wake`; the WebSocket and WebTransport transports call it from the browser event that queues a frame or changes the transport's state:
+2. **Network events are not throttled, so poll from them, as well as from a timer.** Set `vnet_config.wake`; the WebSocket and WebTransport transports, and direct paths, call it from the browser event that queues a frame or changes their state:
 
 ```c
 static void on_wake(void *user) {
@@ -132,13 +132,49 @@ In a WebSocket page, control frames overtake queued datagrams (they have a queue
 
 Keeping a lockstep game stepping in a hidden tab (what to simulate when) is Bit Riot brief 12's business; this is the hook it needs.
 
+## Direct paths between players
+
+In browser builds, two players of a room can exchange datagrams directly (a WebRTC data channel) instead of through the relay ([brief 16](16-direct-peer-paths.md)). Turn it on in the config:
+
+```c
+cfg.direct = settings.allow_direct ? VNET_DIRECT_AUTO : VNET_DIRECT_OFF;   /* off is the default */
+```
+
+Nothing else changes: the same addresses, the same calls, the same size limit. vnet tries a direct path to every member the game exchanges datagrams with, so a game with a host gets a star and a peer-to-peer game a mesh. Pairs that cannot connect, or where one side is native, older or has it off, stay on the relay. A path that dies falls back to the relay by itself and is tried again later. That also goes for one that dies without a sign (a firewall, a lost Wi-Fi): after about a second without a message both players send through the relay, and if the path works again within some seconds it is simply used again. While nothing else is sent on a path, vnet sends a ping of a few bytes on it five times a second.
+
+**It shows players each other's IP address. Ask the player.** The relay hides every member's address from the others; a direct path cannot. Any player who joins the room with direct paths on can learn the address of every other player who has them on, and somebody who knows an address can find out roughly where it is or flood the connection. Rooms are open to anyone with the code, so "only friends join" is not something vnet can promise. So:
+
+- Leave it off unless the player has agreed. A good setting says what it does: *"Allow direct connections (faster; shares your IP address with other players)"*.
+- Apply a change at once with `vnet_set_direct(v, VNET_DIRECT_OFF)` or `(v, VNET_DIRECT_AUTO)`; no reconnect is needed.
+- A player who has it off never reveals an address, and nobody starts sending them one. (One case is left: the relay gives the address of a player who leaves to the next one who joins, and does not tell the others. Someone who was just setting up a path with the player who left can send the newcomer the rest of its messages, for a few seconds. The newcomer's vnet throws them away.)
+
+**It contacts a third party.** To find out its public address a browser asks a STUN server, which therefore learns the player's IP address (and nothing about the game). The default is Cloudflare's, `VNET_DEFAULT_STUN`. It is contacted only when direct paths are on **and** another player in the room has agreed to one. To choose:
+
+```c
+vnet_ice_server mine = {.url = "stun:stun.example.org:3478"};
+cfg.ice_servers = &mine; cfg.ice_server_count = 1;    /* your own server; copied by vnet_create() */
+cfg.ice_servers = &mine; cfg.ice_server_count = 0;    /* none: works on one LAN and with public addresses only */
+```
+
+If your privacy notice lists who receives players' addresses, add the server.
+
+**Round-trip times change when the path does.** Going direct usually shortens them; dropping back to the relay lengthens them again, at any moment. A game that measures once (a lockstep input delay chosen in the lobby, say) must allow for a drop back, or it runs slow until it measures again. `vnet_peer_path(v, &peer)` returns `VNET_PATH_RELAY`, `VNET_PATH_PROBING` (through the relay, while a direct path is being tried, or while one that has gone silent is watched) or `VNET_PATH_DIRECT` and is cheap enough to call every frame: remember the last value and measure again when it changes. Around a change, datagrams can overtake each other or get lost, as ever.
+
+**Keep polling.** A player whose game does not call `vnet_poll()` for over a second (a level loads, a debugger) looks dead to the others: they send through the relay meanwhile and return to the direct path about half a second after the game goes on; after 15 s they give the path up, and it is set up again later. A page in the background gets no animation frames, so with a main loop driven by those alone the same happens. With the wake callback ([above](#hidden-browser-tabs)) every ping wakes the page and the path stays in use. vnet does not take its own standstill for silence of the others. The price: a page that polls only about once a second needs several seconds, not one, to notice that a path has gone silent, and what it sends until then is lost.
+
+**A player who has left can linger.** The relay does not say when a member leaves. One who leaves the room with a modified client, but keeps its direct path to you, can still pass for the player who gets its address next, and receive what you send to that player, for a few short stretches. Each ends at about the new player's next datagram, but they can come much later, and if the new player sends you nothing there is no end to it. A game that cares should put its own session id or authentication inside its datagrams.
+
+For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up`, `direct_failed` and `direct_down`. `VNET_IMPAIR` applies to direct datagrams too. Native builds accept `VNET_DIRECT_AUTO` and stay on the relay, so one config serves every build; a backend without a relay refuses it (`VNET_EINVAL`).
+
+The relay's operator can forbid direct paths ([`-direct=off`](../relay/README.md#direct-paths)); the game then simply stays on the relay.
+
 ## Setup details
 
 - **Ports.** `vnet_open(v, 0)` picks an ephemeral port; `vnet_local_addr(v, s, &a)` tells you which. UDP sockets are bound to all local addresses, so tell peers `127.0.0.1:port` or your real address (the wildcard is what `vnet_local_addr` shows). Test harnesses should open port 0 and publish the result instead of fixing numbers.
 - **One backend constant for every build.** Use `VNET_BACKEND_RELAY_AUTO` and fill both `relay` (the `wss://host/vnet` URL, used by browser builds) and `relay_udp` (`host:port`, used by native builds); no `#ifdef __EMSCRIPTEN__` is needed.
 - **DNS.** `vnet_create()` with a relay *host name* resolves it with `getaddrinfo()` inside the call, which can freeze a frame for the resolver's timeout. Recommended: resolve once, at settings-load time or on a worker thread, with `vnet_resolve_host("relay.example.org:7777", VNET_FAMILY_ANY, &addr)`, turn the result into a numeric string with `vnet_addr_to_string()` and pass *that* as `relay_udp`. A numeric address never blocks. (`vnet_resolve()` itself is numeric-only and never blocks; the other blocking call is `vnet_wait()`.) A game connecting directly (`--join host:port`) can use `vnet_resolve_host()` the same way instead of its own lookup.
 - **The clock.** `vnet_time(v)` is the context's clock in ms: the system monotonic clock, `vnet_config.clock` if you supplied one, or the loopback network's virtual clock. Do RTT and timeout arithmetic with it so the same code runs on virtual time in tests.
-- **Direct UDP across the internet** has no hole punching or STUN: one side needs a forwarded port. The relay is the answer when neither has one.
+- **Direct UDP across the internet** (`VNET_BACKEND_UDP`) has no hole punching or STUN: one side needs a forwarded port. The relay is the answer when neither has one. (The [direct paths](#direct-paths-between-players) of relay rooms are for browsers.)
 
 ## Testing
 
@@ -149,9 +185,9 @@ Keeping a lockstep game stepping in a hidden tab (what to simulate when) is Bit 
 
 ## Vendoring without CMake
 
-For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 13 C files and one header with no dependencies:
+For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 15 C files and one header with no dependencies:
 
-- Add **all** of `src/*.c` to your build. Include paths: `-Ivnet/include -Ivnet/src`. Language: C11. (The browser-only files, `relay_ws.c` and `relay_wt.c`, compile to `VNET_ENOTSUP` stubs natively, and `relay_udp.c` and `udp.c` to stubs under Emscripten, so the list does not change per platform.)
+- Add **all** of `src/*.c` to your build. Include paths: `-Ivnet/include -Ivnet/src`. Language: C11. (The browser-only files, `relay_ws.c`, `relay_wt.c` and `direct_rtc.c`, compile to `VNET_ENOTSUP` stubs natively, and `relay_udp.c` and `udp.c` to stubs under Emscripten, so the list does not change per platform.)
 - POSIX: define `_POSIX_C_SOURCE=200809L` for those files (`_DARWIN_C_SOURCE` on macOS). Windows: link `ws2_32` and define `_WIN32_WINNT=0x0601` and `WIN32_LEAN_AND_MEAN` for them. Emscripten: link `-lwebsocket.js` (no ports are needed).
 - Your own sources include `vnet.h` only (valid C and C++).
 - `cmake/banned.h` is a developer-build guard for vnet's own development; do not copy it.
@@ -163,6 +199,6 @@ A `pkg-config` file and a single-file amalgamation are not provided.
 
 - From **0.3.0** on, 0.x releases are **additive only**: new functions, error codes, backends and config/status/impairment fields. New fields go at the **end** of `vnet_config`, `vnet_impair`, `vnet_status_info` and `vnet_stats` (`tx_dropped` is the first addition to the last), so code written for an older version, with its structs zeroed or `vnet_config_init`ed, keeps its meaning **when rebuilt**. Nothing is removed, renamed or reinterpreted. This is *source* compatibility, not binary: vnet is a static library whose structs grow (an old object file would hand a new `vnet_create()` a config that is too short, and a `vnet_status()` a struct that is too small), so rebuild your code against the header of the vnet you link, and never mix a new library with objects built against an old header. Relay protocol version 1 is frozen (see [Versioning](relay-protocol.md#versioning)).
 - **1.0** comes after Bit Riot's native and browser netplay (briefs 07 and 12) have consumed the API.
-- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.5.0`) and bump it on purpose.
+- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.6.0`) and bump it on purpose.
 - A shared-library build, if one is ever offered, would add a `size` field to `vnet_status_info` first; as a static library it needs none.
-- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`).
+- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`).

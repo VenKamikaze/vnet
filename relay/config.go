@@ -25,6 +25,11 @@ type Config struct {
 	PrefixFactor      int           // an IPv6 /48 may hold this many times the per-address caps above; default 4
 	RoomIdleTimeout   time.Duration // a room with no DATA for this long is closed; default 30 min
 
+	// BlockDirect stops members from setting up direct paths with each other
+	// (doco/16-direct-peer-paths.md): DATA to port 0 of another member, which
+	// carries nothing but the signalling for them, is dropped. Default: allowed.
+	BlockDirect bool
+
 	// Liveness.
 	KeepaliveInterval     time.Duration // advertised to clients in ROOM; default 5 s
 	SessionTimeout        time.Duration // no frame (or WebSocket pong) for this long drops a member; default 15 s

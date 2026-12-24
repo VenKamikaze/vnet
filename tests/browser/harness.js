@@ -2,12 +2,15 @@
 //
 // Shared pieces of the browser tests: a relay started on loopback ports,
 // native relay_peer processes, the Emscripten page served over HTTP, and
-// Chromium pages (Playwright) running the same relay_peer program.
+// Chromium or Firefox pages (driven with Playwright) running the same relay_peer
+// program.
 //
 //   --relay-bin PATH --peer-bin PATH --web-dir DIR [--count N]
 //
 // Needs `playwright` (require() must find it; set NODE_PATH if it is
-// installed elsewhere) and a Chromium that Playwright can launch.
+// installed elsewhere) and a Chromium that Playwright can launch. Firefox is the
+// ordinary release, not Playwright's patched build: --firefox-bin, or
+// $VNET_FIREFOX, or the one scripts/setup-firefox.sh installs.
 'use strict';
 const { spawn } = require('child_process');
 const http = require('http');
@@ -122,6 +125,16 @@ async function openPeerPage(browser, webOrigin, wsUrl, room, extra = {}, initScr
   await page.goto(`${webOrigin}/relay_peer.html?${q}`);
   return { ctx, page, errors };
 }
+// name: 'chromium' or 'firefox'.
+function launchBrowser(name) {
+  const pw = require('playwright');
+  if (name === 'chromium') return pw.chromium.launch();
+  if (name !== 'firefox') throw new Error('unknown browser: ' + name);
+  const bin = arg('firefox-bin', process.env.VNET_FIREFOX || path.join(__dirname, '../../.firefox/firefox/firefox'));
+  if (!fs.existsSync(bin)) throw new Error(`no Firefox at ${bin}: run scripts/setup-firefox.sh`);
+  // This channel drives an unmodified Firefox (over WebDriver BiDi).
+  return pw.firefox.launch({ channel: 'moz-firefox', executablePath: bin });
+}
 const pageResult = (p) =>
   withTimeout(p.page.waitForFunction(() => window.vnetResult, null, { timeout: 45000, polling: 20 }).then((h) => h.jsonValue()), 50000, 'the page result');
 const pageRoom = async (p) => {
@@ -135,5 +148,5 @@ module.exports = {
   chromium: require('playwright').chromium,
   arg, RELAY_BIN, PEER_BIN, WEB_DIR, COUNT,
   check, failureCount, withTimeout,
-  startRelay, getJSON, startPeer, serveWeb, openPeerPage, pageResult, pageRoom,
+  launchBrowser, startRelay, getJSON, startPeer, serveWeb, openPeerPage, pageResult, pageRoom,
 };

@@ -35,10 +35,11 @@
  *    context; create/destroy can be repeated freely.
  *  - After setup, steady-state send/receive/poll performs no heap
  *    allocation (queues are sized and allocated in vnet_create() and
- *    vnet_open()). That is vnet's own code: in a browser build, Emscripten's
- *    WebSocket glue, vnet's WebTransport glue (a copy of every frame in each
- *    direction, in JavaScript) and the browser allocate for every message or
- *    datagram that arrives or is sent.
+ *    vnet_open(); setting up a direct path allocates a buffer that is freed
+ *    when the attempt ends). That is vnet's own code: in a browser build,
+ *    Emscripten's WebSocket glue, vnet's WebTransport and WebRTC glue (a copy
+ *    of every frame in each direction, in JavaScript) and the browser allocate
+ *    for every message or datagram that arrives or is sent.
  *  - Threading: a vnet context, and every loopback network and context
  *    attached to it, must be used from one thread at a time. Separate
  *    UDP contexts may be used from separate threads.
@@ -81,7 +82,7 @@ extern "C" {
 #endif
 
 #define VNET_VERSION_MAJOR 0
-#define VNET_VERSION_MINOR 5
+#define VNET_VERSION_MINOR 6
 #define VNET_VERSION_PATCH 0
 
 /* The version of the library that is linked in, e.g. "0.4.0": for logs and bug
@@ -316,7 +317,7 @@ typedef uint64_t (*vnet_clock_fn)(void *user);
 /*
  * Wake callback (browser relay transports only; see vnet_config.wake). It is
  * called from a browser event: when a frame has been queued for vnet_poll()
- * and when the transport opens, fails or closes. It must do nothing but
+ * and when the transport opens, fails or closes, and likewise for direct paths. It must do nothing but
  * arrange for vnet_poll() to run soon (set a flag, post a message, call
  * emscripten_async_call()): it must NOT call any vnet function, and it must
  * not block. It is called from browser events only (never from inside a vnet
@@ -328,6 +329,38 @@ typedef uint64_t (*vnet_clock_fn)(void *user);
  * wake to poll sooner.
  */
 typedef void (*vnet_wake_fn)(void *user);
+
+/*
+ * Direct paths between players (relay contexts in browser builds; see
+ * "Direct paths" in doco/integration.md). With vnet_config.direct set, datagrams
+ * to a member of the room go straight to that member (a WebRTC data channel)
+ * whenever both members have it on and their networks allow it, and through the
+ * relay otherwise. Nothing else changes: same addresses, same calls, same size
+ * limit, still unreliable.
+ *
+ * IT SHOWS PLAYERS EACH OTHER'S IP ADDRESS, which the relay otherwise hides:
+ * every player who joins the room with this on can learn it. That is why it is
+ * off by default. Ask the player, with a setting that says so. A member that
+ * has it off never reveals its address.
+ *
+ * It also contacts a STUN server (by default VNET_DEFAULT_STUN, a third party),
+ * which learns the player's IP address and nothing about the game, but only
+ * once a member that also has direct paths on has agreed to one.
+ */
+#define VNET_DIRECT_OFF  0
+#define VNET_DIRECT_AUTO 1        /* try a direct path to every member this
+                                     context exchanges datagrams with. Native
+                                     builds accept it, but have no direct path
+                                     yet: everything stays on the relay */
+
+#define VNET_DEFAULT_STUN "stun:stun.cloudflare.com:3478"
+
+typedef struct vnet_ice_server {
+    const char *url;              /* "stun:host:port" ("turn:" is for a later
+                                     version: VNET_EINVAL in this one) */
+    const char *username;         /* NULL for STUN; not used yet */
+    const char *credential;       /* NULL for STUN; not used yet */
+} vnet_ice_server;
 
 /* A set of loopback hosts that can reach one another. Opaque. */
 typedef struct vnet_loopback_network vnet_loopback_network;
@@ -439,6 +472,20 @@ typedef struct vnet_config {
                                      poll; see vnet_wake_fn. Native backends
                                      (UDP, loopback, relay-UDP) never call it. */
     void *wake_user;              /* passed to `wake` */
+
+    /* Added in 0.6.0 (again at the end). */
+    int direct;                   /* relay backends: VNET_DIRECT_OFF (0, the
+                                     default) or VNET_DIRECT_AUTO, which shows
+                                     the players' IP addresses to each other;
+                                     read the comment at VNET_DIRECT_OFF. On
+                                     another backend AUTO is VNET_EINVAL. Can be
+                                     changed later with vnet_set_direct() */
+    const vnet_ice_server *ice_servers; /* the STUN servers for direct paths, at
+                                     most 8. NULL: VNET_DEFAULT_STUN only. Needs
+                                     to live only during vnet_create() */
+    int ice_server_count;         /* with ice_servers != NULL; 0 = none, so only
+                                     players on one network, or with public
+                                     addresses, find each other */
 } vnet_config;
 
 /* Set `cfg` to defaults (equivalent to zeroing it). */
@@ -649,6 +696,40 @@ int vnet_status(vnet *v, vnet_status_info *out);
 uint64_t vnet_time(vnet *v);
 
 /* ------------------------------------------------------------------ */
+/* Direct paths                                                        */
+/* ------------------------------------------------------------------ */
+
+#define VNET_PATH_RELAY   0       /* through the relay */
+#define VNET_PATH_PROBING 1       /* through the relay, while a direct path is
+                                     being tried, or has gone silent and is
+                                     watched in case it works again */
+#define VNET_PATH_DIRECT  2       /* straight to the peer */
+
+/*
+ * The path that datagrams to `peer` take now: VNET_PATH_* (the port does not
+ * matter). It can change at any vnet_poll() or vnet_sendto(), in both
+ * directions, and the round-trip time changes with it: a game that measures
+ * that once should allow for a drop back to the relay. During a change a
+ * datagram may arrive out of order or be lost, as always. A path that dies
+ * without a sign is noticed after about a second, but only after several seconds
+ * by a program that calls vnet_poll() just once a second or so.
+ * VNET_EINVAL for a NULL argument or an address that is not IPv4; VNET_ENOTSUP
+ * on a backend that is not a relay backend.
+ */
+int vnet_peer_path(vnet *v, const vnet_addr *peer);
+
+/*
+ * Turn direct paths on or off (VNET_DIRECT_*) on a live context, for a setting
+ * the player can change. Off closes every direct path (the peers are told and
+ * switch back too), and later requests are refused; traffic goes on through the
+ * relay. On starts trying again, also with peers where it had been given up; if
+ * an attempt with a peer has just failed, that can take half a minute.
+ * Returns 0; VNET_EINVAL (NULL context, unknown value); VNET_ENOTSUP on a
+ * backend that is not a relay backend.
+ */
+int vnet_set_direct(vnet *v, int direct);
+
+/* ------------------------------------------------------------------ */
 /* Statistics                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -682,10 +763,21 @@ typedef struct vnet_stats {
                                     EWOULDBLOCK/EAGAIN/ENOBUFS; relay-udp (the
                                     same, on the inner UDP socket); relay-ws
                                     bufferedAmount over 64 KiB; relay-wt send
-                                    queue over its cap or stalled. Never the
+                                    queue over its cap or stalled; a direct
+                                    path's bufferedAmount over 64 KiB. Never the
                                     loopback network. Relay control frames
                                     (handshake, keepalive) are not counted.
                                     Added in 0.5.0. */
+    /* Added in 0.6.0: direct paths. */
+    uint64_t direct_tx_datagrams; /* datagrams sent straight to a peer (part of
+                                    wire_datagrams) */
+    uint64_t direct_rx_datagrams; /* datagrams that came straight from a peer */
+    uint64_t direct_up;          /* direct paths that came into use */
+    uint64_t direct_failed;      /* attempts that came to nothing (a peer that
+                                    refuses is not counted) */
+    uint64_t direct_down;        /* direct paths that were given up. Not counted: one
+                                    that is silent for some seconds and then used
+                                    again (vnet_peer_path: PROBING meanwhile) */
 } vnet_stats;
 
 /* Copy the counters out. A NULL `v` gives zeros. */

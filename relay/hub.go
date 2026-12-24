@@ -657,6 +657,13 @@ func (h *Hub) forward(s *session, d *dataFrame, frameLen int, now time.Time, scr
 	if h.panicHook != nil {
 		h.panicHook("forward")
 	}
+	// No socket has port 0: between two members it carries only the signalling
+	// for direct paths. (To the sender's own address it is the datagram-size
+	// probe or the frame that keeps a room open.)
+	if h.cfg.BlockDirect && d.dstPort == 0 && vaddrOctet(d.addr[:]) != s.octet {
+		h.stats.directBlocked.Add(1)
+		return
+	}
 	rm.lastData.Store(now.UnixNano())
 	var dst *session
 	if o := vaddrOctet(d.addr[:]); o != 0 {

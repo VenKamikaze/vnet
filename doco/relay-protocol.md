@@ -136,6 +136,80 @@ A UDP session's address is **proved when the session is created** (the handshake
 
 An attacker who has stolen a token can send as that member, and can cause one 9-byte challenge per second at a spoofed address; it cannot make the relay's traffic go to an address that does not answer.
 
+## Peer control messages
+
+Since vnet 0.6.0 two members can agree to exchange datagrams **directly** (WebRTC data channels between browsers; [brief 16](16-direct-peer-paths.md)). They arrange that with messages to each other. These are a convention between clients inside protocol version 1, not relay frames: the relay sees ordinary `DATA` with **both ports 0**, addressed to the other member, and forwards it unchanged, with the sender's address filled in as always. No relay needs an upgrade for it.
+
+**Port 0.** No socket has port 0, so `DATA` with both ports 0 never carries game data. It means:
+
+| From | Means |
+|---|---|
+| another member, payload starting with `'V' 'D'` | a peer control message |
+| yourself, 1100 bytes, while probing | the WebTransport size probe ([Client guidance](#client-guidance)) |
+| yourself, empty | the room-idle frame, below |
+
+A client that knows none of this (vnet 0.2.0 to 0.5.0) drops such frames and counts them in `vnet_stats.unroutable`.
+
+**`-direct=off`.** The relay forwards peer control messages unless it is started with `-direct=off`. Then it drops `DATA` with destination port 0 whose destination is not the sender itself, counts it as `direct_blocked`, and does not let it keep the room open. Clients get no notice: their requests go unanswered and everything stays on the relay. This stops vnet's signalling, not a modified client that sends its address inside game datagrams.
+
+**Room-idle frame.** The relay closes a room that carries no `DATA`. A client whose datagrams have gone directly (either way) since the last such frame sends one empty `DATA`, both ports 0, to **its own** address, at most once every 60 s, and ignores it when it comes back.
+
+### Format
+
+At most 1100 bytes, all integers big-endian:
+
+```
+'V' 'D'  ver(1)  type(1)  session(4)  seq(2)  frag(1)  nfrags(1)  body
+```
+
+- `ver` is 1. Unknown versions and types are ignored.
+- `session` names one attempt. The member with the **lower** address draws it at random (never 0); it is 0 only in a `HELLO` with which the higher member asks for an attempt, and in the `NOPE` to such a `HELLO`.
+- `seq` counts the `OFFER`/`ANSWER`, `CANDIDATE` and `DOWN` messages one member sends in one session, from 1. vnet takes no more than 63 in a session. It is 0 in `HELLO` and `NOPE`, and in an `ACK` it is the number acknowledged.
+- `frag` and `nfrags`: an `OFFER` or `ANSWER` longer than 1088 bytes is cut into up to 8 fragments of 1088 bytes (the last may be shorter) with the same `seq`. Everything else has `frag` 0 and `nfrags` 1.
+
+| Type | | Body | |
+|---|---|---|---|
+| 1 | `HELLO` | capability flags (1 byte; bit 0: WebRTC data channel; ignore other bits and further bytes) | "direct paths are on here, and I would like one with you" |
+| 2 | `OFFER` | the SDP as the browser made it | lower member only |
+| 3 | `ANSWER` | the SDP as the browser made it | higher member only |
+| 4 | `CANDIDATE` | one ICE candidate line; empty: no more | |
+| 5 | `ACK` | empty | acknowledges one `seq`, all its fragments |
+| 6 | `NOPE` | empty | "no": off here, no capability in common, no resources, not yet (see below), or a message of a session nobody agreed to |
+| 7 | `DOWN` | empty | "I have stopped using this session's path" |
+
+### Exchange
+
+```
+lower (offers)                          higher
+                    <-- HELLO(0)              only if the higher member asks first
+HELLO(S)            -->
+                    <-- HELLO(S)              or NOPE(S): the end
+OFFER(S)            -->  <-- ACK
+                    <-- ANSWER(S)   ACK -->
+CANDIDATE(S)        <-> each way, each with its ACK
+```
+
+- **Neither side makes a peer connection, contacts a STUN server or sends an SDP or a candidate before both have sent `HELLO` for the same session**, because those reveal its IP address. An `OFFER` for a session the receiver has not agreed to gets a `NOPE` and has no other effect. An `ANSWER` or `CANDIDATE` gets the same from a member that has direct paths on, and nothing from one that has them off.
+- `OFFER`, `ANSWER`, `CANDIDATE` and `DOWN` are repeated every 250 ms until acknowledged, 8 times in all; a `HELLO` until a `HELLO` or `NOPE` answers it. `ACK` and `NOPE` are sent again when the message they answer comes again, within the limits below. A `CANDIDATE` that overtakes the description is not acknowledged, so it comes again.
+- A `HELLO` with a new session closes whatever connection was held for that address: it was given up, or the address has a new owner.
+- A `NOPE` ends the attempt. The refused member does not ask again until it gets a `HELLO`. A member that has direct paths off answers that `HELLO` with a `NOPE` and must remember it: when it turns them on, it is the one that has to ask.
+- **Answers are limited**, because every frame a member sends counts against its own rate limit at the relay, and anyone in the room can send it messages. vnet answers what a peer can repeat at will at most every 125 ms per peer, and 40 times a second in all, shared equally among the peers that are asking. `ACK`s have budgets on top of that (256 first ones and 32 repeats at once, then 20 of each a second). An implementation needs limits of this kind; a peer that repeats every 250 ms must still get an answer to one of its 8 tries.
+- A `HELLO` starts at most one attempt per peer in 10 s, and those of all peers together 16 at once and then one a second. One that comes too early gets a `NOPE`, and the member asks that peer itself as soon as it may.
+- A description that has an `m=` line other than one `m=application` ends the attempt with a `NOPE`; the browser never sees it.
+
+### On the channel
+
+One negotiated data channel (id 0, unordered, no retransmissions). A message is `dst_port(2) src_port(2) payload`, at most 1104 bytes; the source address is that of the member at the other end.
+
+Messages with both ports 0 are not datagrams:
+
+- **Proof:** no payload. Sent when the channel opens and every 250 ms until something arrives. A member uses the channel once it is open **and** something has arrived on it.
+- **Ping:** at least one byte of payload. Bit 0 of the first byte: "I hear you on this channel" (something has arrived in the last 1.1 s); ignore other bits and further bytes. From then on a member sends one whenever it has sent nothing on the channel for 200 ms, and at once when bit 0 changes. Nothing answers a ping.
+
+A datagram on the channel says "I hear you" too, so **a member may send datagrams on the channel only while it hears the other side and the last message from there said that it is heard** (in the first 1.1 s the second half is taken for granted). Otherwise it sends them through the relay, and keeps the channel and the pings. It goes back when both are true again; vnet waits until it has heard the other side for 0.5 s, longer after repeated silences. After 15 s of silence it gives the session up with a `DOWN`.
+
+The relay does not say when a member leaves, so the other end of a channel can be a former member whose address has a new owner. Such a member may say anything on the channel, "I don't hear you" included, so its word proves nothing. The sign is: datagrams from that address through the relay, and after them a datagram on the channel, or this side's own return to the channel, whatever brought it about (an "I hear you", or a timer that has run out since). An honest peer gives that sign too, when it comes back after a silence, and one outage can make it do so more than once. vnet closes the channel at the third such case, counts at most two a second, and leaves out the first four times it starts to use the channel, with the second that follows. The path is then set up anew, which only the owner of the address can do, because signalling goes through the relay.
+
 ## Limits
 
 All configurable; the defaults are in `relay/config.go`, the flags in `relay/cmd/vnet-relay`.
@@ -223,6 +297,7 @@ The vnet backends implement this; another client should:
 - accept `ROOM`/`ERROR` only if the nonce matches during the handshake, and frames only from the relay's address;
 - send `KEEPALIVE` at the suggested interval and treat silence for three intervals as a lost session, counting only time you were running (see [Sessions, keepalive and timeouts](#sessions-keepalive-and-timeouts));
 - time the `KEEPALIVE` round trip if you want the distance to the relay (vnet: `relay_rtt_ms`); the room's `max_members` is in `ROOM` for a lobby that wants to say "full" early (vnet: `max_members`);
+- not count or answer `DATA` with both ports 0 from **its own** address; from others it is a [peer control message](#peer-control-messages), which a client may ignore (to refuse at once instead, answer a `HELLO` with a `NOPE` of the same session);
 - drop `DATA` for ports it has not opened, and payloads over 1100 bytes;
 - on `WebSocket` backpressure (`bufferedAmount` large), drop new datagrams instead of queueing stale ones.
 
@@ -233,6 +308,7 @@ The vnet backends implement this; another client should:
 - **What may still be added to version 1** (old clients keep working because they ignore what they do not know): new frame types, new `ERROR` reasons (old clients treat an unknown reason as a protocol error, `VNET_EPROTO`, so a new reason should only be sent in reply to a new frame type that an old client cannot have sent), and more trailing bytes in a `ROOM` that answers one of the new `*_EXT` handshakes below, which only a client that knows them can have sent. **Not allowed:** a longer `ROOM` in answer to a plain `CREATE_ROOM`/`JOIN_ROOM` (corrected Dec 2026: this document used to say old clients ignore the extra bytes, but every vnet client from v0.2.0 to v0.5.0 drops a `ROOM` that is not exactly 38 bytes, so it would never enter the room; send new information in a new frame type instead), a new meaning for the padding, a new field inside an existing frame, a different length for an existing frame's fixed part.
 - **How version 1 is extended (decided in vnet 0.4.0): by new frame types, never by giving meaning to the padding.** The padding bytes of `CREATE_ROOM`/`JOIN_ROOM` (and the 64-byte minimum) exist to bound amplification and stay **zero, and ignored**, forever. A feature that needs options at handshake time takes new frame types: `CREATE_ROOM_EXT` and `JOIN_ROOM_EXT` (type bytes allocated from `0x08` upward for client frames; `0x83` upward for relay frames), each carrying a length-prefixed list of tagged options, answered by `ROOM` with whatever trailing bytes the feature defines. A relay of this version that is sent a type it does not know drops it silently over UDP (counted as `malformed`) and, over WebSocket and WebTransport, answers `ERROR(MALFORMED)` and closes the connection, as for any malformed first frame; the client sees a handshake timeout or error and can retry with the plain frame. (The type numbers are proposals; the brief that first needs them confirms them.) One mechanism, so two features can never claim the same padding byte.
 - The WebTransport carriage (control stream with 2-byte lengths, `DATA` in datagrams) is part of version 1; it adds no frame types.
+- [Peer control messages](#peer-control-messages) (vnet 0.6.0) are a convention between clients inside version 1; they have a version byte of their own and change no frame.
 - Not in version 1, and left to later briefs: peer join/leave notifications, broadcast addresses, host migration, rejoin after a drop (Bit Riot brief 13), encryption of the UDP path, and the items under Future extensions.
 
 ## Future extensions

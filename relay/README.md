@@ -39,6 +39,7 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-ipv6-prefix-factor` | 4 | an IPv6 /48 may hold this many times the per-address caps in total, so many /64s of one subscriber cannot take the whole relay |
 | `-ws-queue-bytes` | 65536 | bytes queued per WebSocket client before its datagrams are dropped (worst-case memory is roughly this times the number of stuck clients) |
 | `-room-idle` | 30m | close a room that has carried no data for this long |
+| `-direct` | `on` | `off` keeps members from setting up [direct paths](#direct-paths) with each other |
 | `-session-timeout` | 15s | drop a member silent for this long |
 | `-keepalive` | 5s | keepalive interval suggested to clients |
 | `-client-pps`, `-client-bps` | 600, 600000 | per-client sustained packet and byte rates (bursts are twice that) |
@@ -56,6 +57,14 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-v` | off | log room creation and closure |
 
 The public HTTP listener serves only `/vnet` and `/healthz`; the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
+
+### Direct paths
+
+Two browser players who both have direct paths on (`vnet_config.direct`, vnet 0.6.0 or later) can exchange datagrams without the relay. That is faster and takes their traffic off the relay, and it **shows the two players each other's IP address**, which the relay otherwise hides. It is off unless the game turns it on, and the relay cannot turn it on for them.
+
+The members set such a path up with messages to each other that the relay forwards like any other `DATA` (destination port 0; [`doco/relay-protocol.md`](../doco/relay-protocol.md#peer-control-messages)). With `-direct=off` (or `VNET_RELAY_DIRECT=off`) the relay drops those and counts them as `direct_blocked` in `/stats`; everyone then stays on the relay, and no game datagram is affected, because nothing can send one to port 0. A member's own port-0 frames, to its own address, still pass.
+
+**The limit of `-direct=off`:** it stops vnet's own signalling. It cannot stop a modified client from sending its address to others inside ordinary game datagrams.
 
 If `/stats` shows `panics` > 0, restart the relay soon: a recovered panic is not guaranteed to have left its state consistent.
 
