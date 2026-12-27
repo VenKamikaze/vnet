@@ -121,6 +121,63 @@ async function longest(browser, relay, webOrigin) {
   }
 }
 
+// What the page looks like with awkward rooms on it: the longest name without a
+// space beside ordinary rooms, and text whose accents pile up far beyond its
+// line.
+async function layout(browser, relay, webOrigin) {
+  console.log(`${BROWSER}: the page's layout`);
+  const wide = 'M'.repeat(32);
+  const stacked = 'Z' + '\u0301'.repeat(49) + '\u0323'.repeat(50);
+  const rooms = [['Doom II', 'MAP01 co-op'], [wide, 'ctf'], ['Quake 2', stacked], ['UT2004', 'gjpqy שלום']];
+  const hosts = [];
+  for (const [game, info] of rooms) {
+    const h = startPeer(relay.udp, null, ['--list', game, '--info', info, '--join-url', `${webOrigin}/?j={code}`]);
+    hosts.push(h);
+    children.push(h.child);
+    await withTimeout(h.entered, 15000, 'a host');
+  }
+  const end = Date.now() + 15000;
+  let listed;
+  do {
+    await new Promise((r) => setTimeout(r, 250));
+    listed = (await getJSON(relay.http, '/rooms.json')).rooms.filter((r) => hosts.some((h) => h.code === r.code));
+  } while (!(listed.length === rooms.length && listed.every((r) => r.info && r.join_url)) && Date.now() < end);
+
+  for (const width of [390, 641, 768, 1280]) {
+    const ctx = await browser.newContext({ viewport: { width, height: 900 } });
+    const page = await ctx.newPage();
+    await page.goto(`http://${relay.http}/rooms`);
+    // A font in which accents stack, if the machine has it. (The page's policy
+    // lets a script's style through, not a style sheet.)
+    await page.evaluate(() => (document.body.style.fontFamily = '"DejaVu Serif",FreeSerif,serif'));
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
+      `${width} px: no sideways scrolling`);
+    const row = (h) => page.locator('tbody tr', { hasText: h.code });
+    // Table rows are two lines at most; the phone's cards have three parts.
+    const most = width > 640 ? 75 : 140;
+    for (const i of [0, 2]) {
+      const box = await row(hosts[i]).boundingBox();
+      check(box.height <= most, `${width} px: the row of ${rooms[i][0]} is ${Math.round(box.height)} px high`);
+    }
+    // Its neighbours look the same whether the accents are there or not. (Less
+    // their edges: rounded corners are not drawn to the same pixel every time.)
+    const inside = async () => {
+      const shots = [];
+      for (const i of [0, 1, 3]) {
+        const b = await row(hosts[i]).boundingBox();
+        shots.push(await page.screenshot({ clip: { x: b.x + 4, y: b.y + 4, width: b.width - 8, height: b.height - 8 } }));
+      }
+      return shots;
+    };
+    const before = await inside();
+    await row(hosts[2]).locator('.info bdi').evaluate((e) => (e.textContent = 'Z'));
+    const after = await inside();
+    check(before.every((shot, i) => shot.equals(after[i])), `${width} px: stacked accents stay in their own box`);
+    await ctx.close();
+  }
+  hosts.forEach((h) => h.child.kill('SIGTERM'));
+}
+
 // The new client on the old relay: it stays in its room and says UNSUPPORTED.
 async function oldRelay(browser, webOrigin) {
   console.log(`${BROWSER}: the relay of vnet 0.5.0`);
@@ -212,6 +269,7 @@ async function main() {
     const relay = await relayWith(['-rooms', '-rooms-link-sites', webOrigin, '-wt', '127.0.0.1:0', '-dev-cert']);
     await joinFromTheList(browser, relay, webOrigin);
     await longest(browser, relay, webOrigin);
+    await layout(browser, relay, webOrigin);
     if (OLD_PEER_BIN) await oldClient(relay);
     check(await statusOf((await relayWith([])).http, '/rooms') === 404, 'without -rooms there is no page');
     if (OLD_RELAY_BIN) await oldRelay(browser, webOrigin);
