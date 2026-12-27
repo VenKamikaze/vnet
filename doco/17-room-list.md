@@ -87,8 +87,8 @@ int vnet_set_listing(vnet *v, const vnet_listing *listing);
 3. `rev` goes up with each change (starting at 1; compared as a serial number, so it may wrap), and a late copy of an old one is ignored. A repeat of the current one is answered again and changes nothing. A `ROOM_INFO` or `ROOM_LINK` counts only with the `rev` of the `LISTING` that announced it.
 4. When a new `LISTING` announces a text or a link, the old one stays on the page until the new one is there, so the page does not flicker. When it announces none, the old one goes at once.
 5. Once a relay has answered, it is known to know the frames. Later changes are then repeated every 2 s for as long as the session lives, and are never `UNSUPPORTED` for want of an answer.
-   - A new change waits until every part of the one before has been answered. Otherwise a text that changes all the time would keep the link, which goes last, from ever being sent.
-   - **Taking the room off the page waits for nothing**, also when the relay has not answered yet. It goes out at once, is repeated every second for five times and then as above, until it is answered. The status is `NONE` only when that has been confirmed or nothing was ever sent; until then it is `PENDING`, and `UNSUPPORTED` after five tries without an answer from a relay that has never answered.
+   - A new change waits until every part of the one before has been answered. Otherwise a text that changes all the time would keep the link, which goes last, from ever being sent. The exception is a `ROOM_INFO` or `ROOM_LINK` that a relay which has answered before leaves unanswered through five tries, as on a path that loses large packets: then a waiting change goes ahead.
+   - **Taking the room off the page waits for nothing**, also when the relay has not answered yet. It goes out at once and is repeated until it is answered: before the relay's first answer, every second for five times and then every 30 s; after it, every 2 s. The status is `NONE` only when that has been confirmed or nothing was ever sent; until then it is `PENDING`, and `UNSUPPORTED` after five tries without an answer from a relay that has never answered.
 6. 100 characters of UTF-8 are at most 400 bytes.
 
 `0x08` and `0x83` are the first numbers of the ranges that `relay-protocol.md` sets aside. It suggests them for `CREATE_ROOM_EXT`, which nobody has built; its proposal moves up.
@@ -249,6 +249,8 @@ Settled by the user on 27 Dec 2026. Don't reopen them inside the brief; if one t
 - `?game=` no longer folds other letters onto ASCII; useless `-rooms-link-sites` entries stop the relay; an IPv6 address is one site however written.
 - A `LISTING` refused with result 1 (a correct client cannot cause one) is `UNSUPPORTED` until the next change, and the room can still be taken off.
 - `scripts/test-browser.sh` runs the relay and client of v0.6.0 as well as v0.5.0, and a v0.6.0 page on a direct path to a 0.7.0 one that lists its room.
+- From the second review: a session that the client itself gives up (the relay silent, or full-size datagrams not fitting) sends one `LEAVE`, and every failed session closes its transport. Before, a browser's WebSocket stayed open, answered the relay's pings and kept the room on the page until `vnet_destroy()`.
+- From the second review: a part that never arrives no longer holds up later changes for ever (design 3 item 5).
 
 That no rendering happens under the hub's lock is from the code, not from a test.
 

@@ -344,7 +344,8 @@ The vnet backends implement this; another client should:
 - time the `KEEPALIVE` round trip if you want the distance to the relay (vnet: `relay_rtt_ms`); the room's `max_members` is in `ROOM` for a lobby that wants to say "full" early (vnet: `max_members`);
 - not count or answer `DATA` with both ports 0 from **its own** address; from others it is a [peer control message](#peer-control-messages), which a client may ignore (to refuse at once instead, answer a `HELLO` with a `NOPE` of the same session);
 - to [list a room](#room-listing), send `LISTING` first and the longer frames only after its answer, and repeat until answered. Before the first answer, slow down after a few tries (the relay may be older), but do not stop: it may have listed the room while its answers were lost (vnet: five, one a second, then `VNET_LISTING_UNSUPPORTED` and one every 30 s). Only result 2 is final;
-- finish one revision (every part answered) before starting the next, or a text that changes often keeps the link from being sent; taking the room off is the exception and goes at once;
+- finish one revision (every part answered) before starting the next, or a text that changes often keeps the link from being sent; taking the room off is the exception and goes at once, and so is a part that a relay which has answered before leaves unanswered after five tries: then go on to the newer content;
+- on giving up a session that the relay may still have (it has gone silent), send one `LEAVE` and close the connection, or the room stays listed for as long as the connection answers pings;
 - drop `DATA` for ports it has not opened, and payloads over 1100 bytes;
 - on `WebSocket` backpressure (`bufferedAmount` large), drop new datagrams instead of queueing stale ones.
 

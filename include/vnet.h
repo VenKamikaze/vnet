@@ -827,8 +827,8 @@ int vnet_set_direct(vnet *v, int direct);
  * said that its page is off.
  *   listing NULL, or `listed` 0: take the room off the page. This waits for
  * nothing: it goes at the next vnet_poll() and is repeated until the relay
- * confirms it (PENDING, or UNSUPPORTED after 5 s without an answer, until
- * then NONE).
+ * confirms it: PENDING until then, or UNSUPPORTED after five tries if this
+ * relay has never answered; NONE once confirmed.
  * Returns 0; VNET_EINVAL (NULL context, or a field that breaks its rules:
  * nothing changes) or VNET_ENOTSUP (a joiner, or a backend that is not a relay).
  */
