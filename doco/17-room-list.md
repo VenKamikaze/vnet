@@ -199,3 +199,38 @@ Settled by the user on 27 Dec 2026. Don't reopen them inside the brief; if one t
 2. **A list in a game's own menu**, from `/rooms.json`.
 3. **Doom Legacy in the browser** joins with `?join=CODE`. Its page has no parameter for PWADs yet (5 Dec 2026): a joiner gets them from the host during the join. If it gets one, its `join_url` names them.
 4. **Quake 2 in the browser** joins with `?join=CODE` and takes `?data=URL`. Its `join_url` has to name the public files the room needs, and leave out registered ones.
+
+## Outcome
+
+*Written by the implementer, 27 Dec 2026, before review.* Everything under In scope and Tests is there. Version 0.7.0.
+
+**What landed**
+
+- Relay: `relay/listing.go` (the frames), `relay/rooms_page.go` (`/rooms`, `/rooms.json`), the flags `-rooms`, `-rooms-info`, `-rooms-link-sites`, the counters. The page is a table that becomes cards on a phone, has a dark form, and runs no script.
+- Client: `src/listing.c` (the checks and the sending), `vnet_listing`, `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`.
+- Example: `relay_peer --list GAME --info TEXT --max-players N --join-url URL`; `shell.html?list=GAME` lists its room with a link to itself that carries the `file=` parameters.
+- Tests: `relay/listing_test.go`, `tests/test_listing.cpp`, three cases in `tests/test_relay_integration.cpp`, `tests/browser/rooms_browser.test.js`.
+
+**Results (Linux)**
+
+- 412 ctest cases pass with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
+- `go vet`, `gofmt` and `go test -race` are clean; the three fuzz targets ran 30 s each.
+- `scripts/test-browser.sh` passes with Chromium and Firefox, including Join clicked on the page, the longest text and link from a browser over WebSocket (both) and WebTransport (Chromium), and vnet 0.5.0's relay and client against the new ones.
+- MinGW-w64 cross build: compiles with warnings as errors; not run under Wine here.
+- Not tried: macOS, a phone (the narrow layout was looked at in Chromium's phone emulation), a relay behind Caddy or nginx.
+
+**Choices the design left open**
+
+- A `LISTING` from a member who is not the creator is ignored without an answer (and counted), as is a `ROOM_INFO` or `ROOM_LINK` with another `rev` or one nothing announced.
+- A refused link leaves the room listed without a link, the old one included; a refused text leaves the old text.
+- Until the relay has answered once, the client keeps repeating the first revision and sends newer content after the answer, so that the five tries are counted even for a game that changes its text every frame.
+- Only valid changes are charged to the room's change limit.
+- `age_s`, and "newest" in the order, are the room's age, not the listing's.
+- A `?game=` that no game could have is not echoed into the page.
+- The page's request limit (5/s, burst 20) is in `Config` without a flag.
+- The page's CSP also has `img-src data:` for an empty icon: without one, Firefox reports the refused `/favicon.ico` in its console.
+
+**Follow-ups**
+
+- Those listed above.
+- The page's request limit as a flag, if a busy front page needs it.
