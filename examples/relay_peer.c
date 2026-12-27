@@ -37,6 +37,16 @@
  *   --stun URL             with --direct: the STUN server (default: vnet's, a third party);
  *                          "none" uses none
  *
+ * The host can put its room on the relay's page (relay -rooms). This makes the
+ * room public:
+ *   --list GAME            list it, under this game name
+ *   --info TEXT            a line of text beside it
+ *   --max-players N        shown beside the count
+ *   --join-url URL         where a browser joins, with {code} for the room code;
+ *                          the relay's operator must allow the site. A line
+ *                          "LISTING <state> refused=<bits>" is printed when the
+ *                          state changes.
+ *
  * After entering the room it prints "ROOM <code> <virtual address>". The guest
  * sends HELLO to "room-host:5000" until the host answers WELCOME; then each
  * side sends N numbered datagrams of varying length and content to the other
@@ -88,6 +98,7 @@ typedef struct peer {
     int direct;        /* --direct: the datagrams may come out of order */
     uint64_t direct_by; /* when to stop waiting for the direct path */
     char error[160];
+    int listing, listing_refused; /* as last printed */
 } peer;
 
 #define MAX_COUNT 100000
@@ -240,6 +251,14 @@ static void step(peer *p) {
     }
     if (state != VNET_STATUS_READY) return;
 
+    if (p->entered && (st.listing != p->listing || st.listing_refused != p->listing_refused)) {
+        static const char *const names[] = {"none", "pending", "listed", "unsupported"};
+        p->listing = st.listing;
+        p->listing_refused = st.listing_refused;
+        printf("LISTING %s refused=%d\n", names[st.listing], st.listing_refused);
+        fflush(stdout);
+    }
+
     if (!p->entered) {
         p->entered = 1;
         snprintf(p->room, sizeof p->room, "%s", st.room);
@@ -316,6 +335,7 @@ int main(int argc, char **argv) {
     const char *relay = NULL, *relay_udp = NULL, *room = NULL, *backend = NULL, *relay_wt = NULL, *cert_hash = NULL,
                *stun = NULL;
     int wt_timeout = 0, verbose = 0;
+    vnet_listing listing = {0};
     p.count = 100;
     p.port = 5000;
     p.timeout_ms = 30000;
@@ -334,12 +354,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--cert-hash") && val) cert_hash = argv[++i];
         else if (!strcmp(a, "--wt-timeout") && val) wt_timeout = atoi(argv[++i]);
         else if (!strcmp(a, "--stun") && val) stun = argv[++i];
+        else if (!strcmp(a, "--list") && val) {
+            listing.listed = 1;
+            listing.game = argv[++i];
+        }
+        else if (!strcmp(a, "--info") && val) listing.info = argv[++i];
+        else if (!strcmp(a, "--join-url") && val) listing.join_url = argv[++i];
+        else if (!strcmp(a, "--max-players") && val) listing.max_players = atoi(argv[++i]);
         else if (!strcmp(a, "--direct")) p.direct = 1;
         else if (!strcmp(a, "--verbose")) verbose = 1;
         else {
             fprintf(stderr,
                     "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--relay-udp HOST:PORT] [--room CODE] [--count N] [--port P] [--timeout MS]\n"
-                    "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n",
+                    "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n"
+                    "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL]\n",
                     argv[0]);
             return 2;
         }
@@ -381,6 +409,7 @@ int main(int argc, char **argv) {
     }
     if (verbose) cfg.log = log_line;
     cfg.room = room;
+    if (!room) cfg.listing = &listing;  /* only the creator describes a room; unlisted unless --list */
     cfg.rx_queue_len = 512;
     int err = 0;
     p.v = vnet_create(&cfg, &err);

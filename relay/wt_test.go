@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -845,11 +846,19 @@ func FuzzHandleWT(f *testing.F) {
 	f.Add([]byte{0, 0, 0})
 	f.Add([]byte{2, 3, TypeCreate, 1, 2, 4, TypeKeepalive, 0, 0, 0xff, 0xff, 1})
 	f.Add(append(append([]byte{0}, create...), ctlFrame(handshakeFrame(2, "ZZZZZZ", 0))...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeListing}, listingBody(1, listListed|listHasInfo|listHasLink, 4, "g")...))...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomInfo}, partBody(1, strings.Repeat("i", 100))...))...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomLink}, partBody(1, "https://a.example/{code}")...))...))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		if len(in) == 0 {
 			return
 		}
-		th := newTestHub(t, func(c *Config) { c.HandshakePerSec = 1e9; c.HandshakeBurst = 1e9; c.WTWriteTimeout = time.Second })
+		th := newTestHub(t, func(c *Config) {
+			c.HandshakePerSec = 1e9
+			c.HandshakeBurst = 1e9
+			c.WTWriteTimeout = time.Second
+			c.Rooms = true
+		})
 		// A second member so there is somebody to route to.
 		other := th.wtClient("192.0.2.9").create()
 		c := th.wtClient("192.0.2.1")
@@ -884,6 +893,10 @@ func FuzzHandleWT(f *testing.F) {
 				case TypeError:
 					if len(b)-2 != errorLen {
 						t.Fatalf("ERROR of %d bytes", len(b)-2)
+					}
+				case TypeListingAck:
+					if len(b)-2 != listingAckLen {
+						t.Fatalf("LISTING_ACK of %d bytes", len(b)-2)
 					}
 				case TypeKeepalive:
 					if len(b)-2 != 1 {

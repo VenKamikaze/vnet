@@ -50,6 +50,7 @@ func ipKey(a netip.Addr) netip.Addr {
 type ipEntry struct {
 	handshake bucket
 	reply     bucket
+	page      bucket
 	last      time.Time
 }
 
@@ -62,6 +63,7 @@ type ipLimiter struct {
 	global bucket // handshakes of every source once the table is full
 	greply bucket // replies to unauthenticated packets, overall (ERRORs to unproven sources)
 	gvital bucket // RETRY and PATH_CHALLENGE, overall: what an honest client needs to make progress
+	gpage  bucket // requests for the room page of every source once the table is full
 }
 
 func newIPLimiter(cfg *Config) *ipLimiter {
@@ -108,6 +110,18 @@ func (l *ipLimiter) allowReply(ip netip.Addr, now time.Time, vital bool) bool {
 		return l.gvital.allow(now, l.cfg.GlobalVitalReplyPerSec, l.cfg.GlobalVitalReplyBurst, 1)
 	}
 	return l.greply.allow(now, l.cfg.GlobalReplyPerSec, l.cfg.GlobalReplyBurst, 1)
+}
+
+// allowPage reports whether ip may ask for the room page again.
+func (l *ipLimiter) allowPage(ip netip.Addr, now time.Time) bool {
+	ip = ipKey(ip)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := &l.gpage
+	if e := l.entry(ip, now); e != nil {
+		b = &e.page
+	}
+	return b.allow(now, l.cfg.RoomsPerSec, l.cfg.RoomsBurst, 1)
 }
 
 // gc drops entries that have been quiet long enough to be full again.

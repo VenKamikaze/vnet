@@ -36,6 +36,11 @@ type stats struct {
 	pathMigrations    atomic.Uint64 // sessions moved after a validated path change
 	badPathResponses  atomic.Uint64
 	panics            atomic.Uint64 // recovered panics (a bug; the relay keeps running)
+
+	listingChanges     atomic.Uint64 // LISTINGs with a new rev that were applied
+	listingRefused     atomic.Uint64 // room descriptions refused: bad, turned off, or not from the creator
+	listingRateLimited atomic.Uint64 // changes ignored because the room made too many
+	roomsPageRefused   atomic.Uint64 // requests for /rooms or /rooms.json answered 429
 }
 
 // Stats is a snapshot of the relay's counters and gauges.
@@ -75,11 +80,23 @@ type Stats struct {
 	PathMigrations    uint64 `json:"path_migrations"`
 	BadPathResponses  uint64 `json:"bad_path_responses"`
 	Panics            uint64 `json:"panics"`
+
+	RoomsListed        int    `json:"rooms_listed"`
+	ListingChanges     uint64 `json:"listing_changes"`
+	ListingRefused     uint64 `json:"listing_refused"`
+	ListingRateLimited uint64 `json:"listing_rate_limited"`
+	RoomsPageRefused   uint64 `json:"rooms_page_refused"`
 }
 
 func (h *Hub) snapshot() Stats {
 	h.mu.RLock()
 	rooms, sessions := len(h.rooms), len(h.byToken)
+	listed := 0
+	for _, rm := range h.rooms {
+		if rm.listing != nil && rm.listing.listed {
+			listed++
+		}
+	}
 	var wss, wts int
 	for c := range h.conns {
 		if c.kind() == kindWT {
@@ -106,5 +123,8 @@ func (h *Hub) snapshot() Stats {
 		WTEarlyDatagrams: s.wtEarlyDatagrams.Load(), WTBadStreams: s.wtBadStreams.Load(), PathChallenges: s.pathChallenges.Load(),
 		PathMigrations: s.pathMigrations.Load(), BadPathResponses: s.badPathResponses.Load(),
 		Panics: s.panics.Load(),
+
+		RoomsListed: listed, ListingChanges: s.listingChanges.Load(), ListingRefused: s.listingRefused.Load(),
+		ListingRateLimited: s.listingRateLimited.Load(), RoomsPageRefused: s.roomsPageRefused.Load(),
 	}
 }

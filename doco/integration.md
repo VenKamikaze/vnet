@@ -168,6 +168,65 @@ For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`
 
 The relay's operator can forbid direct paths ([`-direct=off`](../relay/README.md#direct-paths)); the game then simply stays on the relay.
 
+## Showing your room on the relay's page
+
+A relay can show a page of the games on it (`/rooms`, and the same as `/rooms.json`), with the number of players, the game's name, a line of text and a **Join** link ([brief 17](17-room-list.md)). The room's creator asks for it:
+
+```c
+vnet_listing l = {0};
+l.listed = settings.public_game;       /* off by default: ask the player */
+l.game = "Doom";                       /* required: 1 to 32 bytes of printable ASCII */
+l.info = "MAP01 co-op";                /* up to 100 characters of UTF-8, or NULL */
+l.max_players = 4;                     /* shown beside the count; 0 = not shown */
+l.host_not_playing = 0;                /* 1 for a dedicated server */
+l.join_url = join_url;                 /* or NULL, see below */
+cfg.listing = &l;                      /* at vnet_create() ... */
+vnet_set_listing(v, &l);               /* ... or at any time; NULL takes the room off */
+```
+
+**A listed room is public.** Anyone who sees the page can join, so it is a setting the player understands, such as *"Show this game on the relay's public page"*, and it is off unless they turn it on.
+
+Call `vnet_set_listing()` again whenever something changes (the map in the text, the mods in the link), as often as is convenient: the same content does nothing, and changes go out at most one every 2 s, each after the relay has answered the one before. The relay counts the players itself. The text limits are refused, not cut (`VNET_EINVAL`), so cut your own strings first, at a character boundary.
+
+`vnet_status()` tells what happened, for the host's screen:
+
+| `listing` | meaning |
+|---|---|
+| `VNET_LISTING_NONE` | not listed: the relay has confirmed it, or nothing was ever sent |
+| `VNET_LISTING_PENDING` | asked, not yet answered in full. The room may already be on the page, with a change (or its removal) on its way |
+| `VNET_LISTING_LISTED` | on the page, as last asked; see `listing_refused` for parts that are not |
+| `VNET_LISTING_UNSUPPORTED` | this relay has the page off, or has not answered: it is too old, or its answers are being lost. The game goes on as before |
+
+"No answer" does not prove the relay is old, and the room may be on its page, so vnet goes on asking every 30 s and the state recovers when an answer arrives. Do not tell the player "your game is not public" on `UNSUPPORTED` alone; offer the setting to turn it off, which works in every state.
+
+Taking the room off (`vnet_set_listing(v, NULL)`) goes at the next `vnet_poll()`, whatever else is going on, and is repeated until the relay confirms it. Keep polling until the state is `NONE` if it matters (leaving the room, `vnet_destroy()`, takes it off too).
+
+`listing_refused` has `VNET_LISTING_NO_INFO` (the operator shows no text) and `VNET_LISTING_NO_LINK` (the operator allows no link to that site).
+
+### The join link
+
+`join_url` is where a browser joins this room, with `{code}` where the room code goes, for example `https://play.example.org/doom/?join={code}`. The relay shows it only if its operator has listed the site (`-rooms-link-sites`, see [`relay/README.md`](../relay/README.md#room-list)). It is at most `VNET_MAX_JOIN_URL` (1024) bytes, and it carries **whatever the page needs to start the same game**: mod files, map, game mode. For example, for a page that takes a repeated `data=` parameter:
+
+```js
+var parts = publicMods.map(function (u) { return 'data=' + encodeURIComponent(u); });
+parts.push('join={code}');                 // plain text, after everything else
+var joinUrl = location.origin + location.pathname + '?' + parts.join('&');
+```
+
+**Do not put `{code}` through `URLSearchParams` or `encodeURIComponent()`.** They turn it into `%7Bcode%7D`, which is not the placeholder, and vnet refuses the link (`VNET_EINVAL`). Build the other parameters first and append `join={code}` as text.
+
+If the mods or the map change during the session, call `vnet_set_listing()` again with the new link.
+
+**The link is as public as the room.** Name only files anyone may fetch. A link to files that only the host may have (registered game data, say) must not be listed: leave those out, or leave out the link.
+
+**The page behind the link must treat its address as untrusted.** Anyone can write a room's link, or type one. So:
+
+- load files only from the page's own site or its own catalogue, never from an arbitrary address found in the link, and check what you load;
+- treat names, maps and numbers as input: check them, and never put them into the page as HTML;
+- do not take the relay from the address. A stranger's room could then send your players to a relay of theirs. (`examples/shell.html` does, because it is a test page.)
+
+The relay checks only the form of the link and its site; the parameters are passed on byte for byte. A browser may still write one differently in its address bar (an apostrophe in the query becomes `%27`), so read them decoded, with `URLSearchParams`: decoded, they are unchanged.
+
 ## Setup details
 
 - **Ports.** `vnet_open(v, 0)` picks an ephemeral port; `vnet_local_addr(v, s, &a)` tells you which. UDP sockets are bound to all local addresses, so tell peers `127.0.0.1:port` or your real address (the wildcard is what `vnet_local_addr` shows). Test harnesses should open port 0 and publish the result instead of fixing numbers.
@@ -185,7 +244,7 @@ The relay's operator can forbid direct paths ([`-direct=off`](../relay/README.md
 
 ## Vendoring without CMake
 
-For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 15 C files and one header with no dependencies:
+For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 16 C files and one header with no dependencies:
 
 - Add **all** of `src/*.c` to your build. Include paths: `-Ivnet/include -Ivnet/src`. Language: C11. (The browser-only files, `relay_ws.c`, `relay_wt.c` and `direct_rtc.c`, compile to `VNET_ENOTSUP` stubs natively, and `relay_udp.c` and `udp.c` to stubs under Emscripten, so the list does not change per platform.)
 - POSIX: define `_POSIX_C_SOURCE=200809L` for those files (`_DARWIN_C_SOURCE` on macOS). Windows: link `ws2_32` and define `_WIN32_WINNT=0x0601` and `WIN32_LEAN_AND_MEAN` for them. Emscripten: link `-lwebsocket.js` (no ports are needed).
@@ -199,6 +258,6 @@ A `pkg-config` file and a single-file amalgamation are not provided.
 
 - From **0.3.0** on, 0.x releases are **additive only**: new functions, error codes, backends and config/status/impairment fields. New fields go at the **end** of `vnet_config`, `vnet_impair`, `vnet_status_info` and `vnet_stats` (`tx_dropped` is the first addition to the last), so code written for an older version, with its structs zeroed or `vnet_config_init`ed, keeps its meaning **when rebuilt**. Nothing is removed, renamed or reinterpreted. This is *source* compatibility, not binary: vnet is a static library whose structs grow (an old object file would hand a new `vnet_create()` a config that is too short, and a `vnet_status()` a struct that is too small), so rebuild your code against the header of the vnet you link, and never mix a new library with objects built against an old header. Relay protocol version 1 is frozen (see [Versioning](relay-protocol.md#versioning)).
 - **1.0** comes after Bit Riot's native and browser netplay (briefs 07 and 12) have consumed the API.
-- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.6.0`) and bump it on purpose.
+- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.7.0`) and bump it on purpose.
 - A shared-library build, if one is ever offered, would add a `size` field to `vnet_status_info` first; as a static library it needs none.
-- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`).
+- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`), 0.7.0 the room list (adds `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`).

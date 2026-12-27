@@ -5,6 +5,7 @@
 // relay_ws.c) only moves whole frames. See doco/relay-protocol.md. Paths that go
 // around the relay (direct.c) hang off the send, receive and poll functions.
 #include "direct.h"
+#include "listing.h"
 #include "relay_proto.h"
 #include "vnet_internal.h"
 
@@ -93,6 +94,7 @@ typedef struct rc_state {
     uint16_t next_eph;
 
     vnet_direct *direct;  // path table and signalling; never NULL
+    vnet_listing_state listing;  // the room list; only a creator's is ever set
 } rc_state;
 
 // ---------------------------------------------------------------- helpers
@@ -112,12 +114,17 @@ static int normalise_code(const char *in, char out[RELAY_CODE_LEN + 1]) {
     return 0;
 }
 
+// The session is over. The transport is closed with it: a WebSocket left open
+// would go on answering the relay's pings, and so keep the room on its page.
+// Afterwards st->tp is NULL.
 static void fail(vnet *v, rc_state *st, int err) {
     if (st->phase == RC_FAILED) return;
     st->phase = RC_FAILED;
     st->error = err;
     vnet__direct_leave(st->direct);
     vnet__logf(v, VNET_LOG_WARN, "relay session failed: %s", vnet_strerror(err));
+    if (st->tp) st->ops->destroy(st->tp);
+    st->tp = NULL;
 }
 
 static int error_from_reason(int reason) {
@@ -182,6 +189,13 @@ static void send_simple(vnet *v, rc_state *st, uint8_t type) {
     }
     int rc = st->ops->send(st->tp, buf, n);
     if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", type, rc);
+}
+
+// The client's own decision to end a session: the relay does not know yet, so
+// it is told, as well as it can be. (Not for what the relay itself ended.)
+static void give_up(vnet *v, rc_state *st, int err) {
+    if ((st->phase == RC_READY || st->phase == RC_PROBE) && st->tp) send_simple(v, st, RELAY_T_LEAVE);
+    fail(v, st, err);
 }
 
 // A KEEPALIVE, timed: the relay answers it with a one-byte KEEPALIVE, and the
@@ -267,6 +281,7 @@ static int send_port0(void *user, uint8_t octet, const uint8_t *p, size_t len) {
     const uint8_t addr[4] = {10, 0, 0, octet};
     size_t n = data_header(st, frame, addr, 0, 0);
     if (len) memcpy(frame + n, p, len);
+    if (!st->tp) return VNET_ENOTCONN;  // the session has failed
     return st->ops->send(st->tp, frame, n + len);
 }
 
@@ -281,6 +296,24 @@ static void enter_ready(rc_state *st, uint64_t now) {
     vnet__direct_enter(st->direct, st->octet, now);
     st->ka_next = now + st->keepalive_ms;
     st->ka_pending = 0;
+}
+
+// The room list's frame that is due, if any.
+static void send_listing(vnet *v, rc_state *st, uint64_t now) {
+    uint8_t body[LISTING_FRAME_MAX];
+    size_t len = vnet__listing_poll(&st->listing, now, body);
+    if (!len) return;
+    uint8_t frame[RELAY_TOKEN_LEN + LISTING_FRAME_MAX];
+    size_t n = 0;
+    frame[n++] = body[0];
+    if (st->udp_style) {
+        memcpy(frame + n, st->token, RELAY_TOKEN_LEN);
+        n += RELAY_TOKEN_LEN;
+    }
+    memcpy(frame + n, body + 1, len - 1);
+    n += len - 1;
+    int rc = st->ops->send(st->tp, frame, n);  // a failure counts as an attempt, like a lost frame
+    if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", body[0], rc);
 }
 
 static uint8_t probe_byte(size_t i, uint8_t octet) { return (uint8_t)(i * 7u + octet + 0x5au); }
@@ -432,6 +465,12 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
                 memcpy(r + 1, st->token, RELAY_TOKEN_LEN);
                 memcpy(r + 1 + RELAY_TOKEN_LEN, p + 1, RELAY_COOKIE_LEN);
                 st->ops->send(st->tp, r, sizeof r);
+            }
+            break;
+        case RELAY_T_LISTING_ACK:
+            if (n == RELAY_LISTING_ACK_LEN && st->phase == RC_READY) {
+                st->last_rx = now;
+                vnet__listing_ack(&st->listing, get16(p + 1), p[3], p[4], now);
             }
             break;
         case RELAY_T_DATA:
@@ -674,19 +713,22 @@ static void rc_poll(vnet *v) {
             vnet__logf(v, VNET_LOG_WARN, "a %d byte datagram does not fit over %s", (int)VNET_MAX_DATAGRAM,
                        st->ops->name);
             if (st->fb) switch_transport(v, st, "datagrams of full size do not fit", now);
-            else fail(v, st, VNET_EMSGSIZE);
+            else give_up(v, st, VNET_EMSGSIZE);
         } else if (now >= st->probe_next) {
             send_probe(v, st);
             st->probe_next = now + RELAY_PROBE_RETRY_MS;
         }
     } else {  // READY
         if (now - st->last_rx > 3u * st->keepalive_ms) {
-            fail(v, st, VNET_ETIMEDOUT);
+            give_up(v, st, VNET_ETIMEDOUT);
         } else if (now >= st->ka_next) {
             send_keepalive(v, st, now);
             st->ka_next = now + st->keepalive_ms;
         }
-        if (st->phase == RC_READY) vnet__direct_poll(st->direct, now);
+        if (st->phase == RC_READY) {
+            vnet__direct_poll(st->direct, now);
+            send_listing(v, st, now);  // after the replies above
+        }
     }
 }
 
@@ -712,6 +754,7 @@ static int rc_wait(vnet *v, int timeout_ms) {
             next = st->ka_next < silent ? st->ka_next : silent;
             uint64_t due;
             if (vnet__direct_next_due(st->direct, now, &due) && due < next) next = due ? due : 1;
+            if (vnet__listing_next_due(&st->listing, &due) && due < next) next = due ? due : 1;
             break;
         }
         default:
@@ -721,6 +764,10 @@ static int rc_wait(vnet *v, int timeout_ms) {
         uint64_t left = next > now ? next - now : 0;
         if (left < (uint64_t)timeout_ms) timeout_ms = (int)left;
     }
+    if (!st->tp) {  // failed: nothing can arrive
+        vnet__sleep(timeout_ms);
+        return 0;
+    }
     return st->ops->wait(st->tp, timeout_ms);
 }
 
@@ -728,6 +775,11 @@ static int rc_status(vnet *v, vnet_status_info *out) {
     rc_state *st = v->bs;
     out->transport = st->ops->name;
     out->relay_rtt_ms = -1;  // unknown until a KEEPALIVE has been answered
+    if (st->phase != RC_FAILED) {
+        out->listing = vnet__listing_status(&st->listing);
+        if (out->listing == VNET_LISTING_PENDING || out->listing == VNET_LISTING_LISTED)
+            out->listing_refused = st->listing.refused;
+    }
     switch (st->phase) {
         case RC_READY:
             out->state = VNET_STATUS_READY;
@@ -789,6 +841,16 @@ static const vnet_backend rc_backend = {
 
 vnet_direct *vnet__relay_direct(vnet *v) {
     return v->be == &rc_backend ? ((rc_state *)v->bs)->direct : NULL;
+}
+
+int vnet__relay_set_listing(vnet *v, const vnet_listing *listing) {
+    if (v->be != &rc_backend) return VNET_ENOTSUP;
+    rc_state *st = v->bs;
+    if (st->is_join) return VNET_ENOTSUP;  // only the creator describes the room
+    int rc = vnet__listing_check(listing);
+    if (rc != VNET_OK) return rc;
+    vnet__listing_set(&st->listing, listing);  // goes out from vnet_poll()
+    return VNET_OK;
 }
 
 int vnet__relay_init_fallback(vnet *v, const vnet_config *cfg, const relay_transport_ops *ops, void *tp,
@@ -859,6 +921,7 @@ int vnet__relay_init_fallback(vnet *v, const vnet_config *cfg, const relay_trans
     st->last_rx = st->t_start;
     st->last_poll = st->t_start;
     st->rtt_ms = -1;
+    vnet__listing_set(&st->listing, cfg->listing);  // checked by vnet_create()
     // First poll sends the handshake once the transport is open. Do it now
     // too, so that a UDP relay is asked immediately.
     rc_poll(v);

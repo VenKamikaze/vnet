@@ -137,6 +137,51 @@ TEST_F(RelayWsStyle, FramesCarryNoToken) {
     EXPECT_TRUE(tp.destroyed);
 }
 
+TEST_F(RelayWsStyle, ASessionThatTimesOutLeavesAndClosesItsConnection) {
+    v = Make();
+    Open();
+    Enter(1);
+    int s = vnet_open(v, 4000);
+    size_t leaves = 0;
+    for (int i = 0; i < 40 && vnet_status(v, nullptr) == VNET_STATUS_READY; i++) {
+        clk.now += 1000;
+        vnet_poll(v);
+    }
+    vnet_status_info st;
+    ASSERT_EQ(vnet_status(v, &st), VNET_STATUS_FAILED);
+    EXPECT_EQ(st.error, VNET_ETIMEDOUT);
+    EXPECT_STREQ(st.transport, "relay-ws");
+    for (const Bytes &f : tp.out) leaves += f == B({RELAY_T_LEAVE});
+    EXPECT_EQ(leaves, 1u);
+    EXPECT_EQ(tp.out.back(), B({RELAY_T_LEAVE}));
+    EXPECT_TRUE(tp.destroyed);
+    // Nothing touches the closed transport.
+    size_t sent = tp.out.size();
+    vnet_poll(v);
+    EXPECT_EQ(Send(v, s, "abc", A("10.0.0.2:5000")), VNET_ENOTCONN);
+    EXPECT_EQ(vnet_wait(v, 1), VNET_ENOTSUP);
+    vnet_destroy(v);
+    v = nullptr;
+    EXPECT_EQ(tp.out.size(), sent) << "no second LEAVE";
+}
+
+TEST_F(RelayWsStyle, ASessionTheRelayEndsSendsNoLeaveButCloses) {
+    for (bool closed : {false, true}) {
+        vnet_destroy(v);
+        tp = ScriptTp();
+        v = Make();
+        Open();
+        Enter(1);
+        size_t sent = tp.out.size();
+        if (closed) tp.state = RELAY_TP_FAILED;
+        else tp.in.push_back(ErrorFrame(Bytes(), RELAY_E_CLOSED));
+        vnet_poll(v);
+        EXPECT_EQ(vnet_status(v, nullptr), VNET_STATUS_FAILED);
+        EXPECT_EQ(tp.out.size(), sent);
+        EXPECT_TRUE(tp.destroyed);
+    }
+}
+
 TEST_F(RelayWsStyle, ReceivesDataLikeTheUdpStyle) {
     v = Make();
     Open();

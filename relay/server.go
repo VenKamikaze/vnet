@@ -30,6 +30,8 @@ type Server struct {
 	wg   sync.WaitGroup
 	stop chan struct{}
 	once sync.Once
+
+	roomsWriteTimeout time.Duration // for one answer of the room list
 }
 
 // New validates cfg and returns a server that is not yet listening.
@@ -38,7 +40,8 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, hub: newHub(cfg), stop: make(chan struct{})}
+	s := &Server{cfg: cfg, hub: newHub(cfg), stop: make(chan struct{}),
+		roomsWriteTimeout: roomsWriteTimeout}
 	return s, nil
 }
 
@@ -94,14 +97,19 @@ func (s *Server) handleUDP(p []byte, src netip.AddrPort, scratch *[]byte) {
 	s.hub.HandleUDP(p, src, scratch)
 }
 
-// Handler serves /vnet (WebSocket) and /healthz. It is meant for the public
-// listener, so it does not expose /stats: see StatsHandler.
+// Handler serves /vnet (WebSocket), /healthz and, with Config.Rooms, the room
+// page at /rooms and /rooms.json. It is meant for the public listener, so it
+// does not expose /stats: see StatsHandler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/vnet", s.serveWS)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	if s.cfg.Rooms {
+		mux.HandleFunc("/rooms", s.boundWrite(s.serveRooms))
+		mux.HandleFunc("/rooms.json", s.boundWrite(s.serveRoomsJSON))
+	}
 	return mux
 }
 

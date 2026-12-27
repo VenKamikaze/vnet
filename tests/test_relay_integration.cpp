@@ -64,6 +64,7 @@ public:
             return line.substr(i, line.find(' ', i) - i);
         };
         udp_ = field("udp");
+        web_ = field("http");  // clients, and the room list
         http_ = field("stats");  // /stats is served on its own listener
         EXPECT_FALSE(udp_.empty()) << "relay did not start; output: " << line;
     }
@@ -88,31 +89,38 @@ public:
 
     // A counter from /stats ("sessions", "rooms_created", ...), or -1.
     long Stat(const std::string &name) const {
-        size_t colon = http_.rfind(':');
+        std::string resp = Get(http_, "/stats");
+        size_t i = resp.find("\"" + name + "\":");
+        if (i == std::string::npos) return -1;
+        return std::atol(resp.c_str() + i + name.size() + 3);
+    }
+    // GET /rooms.json from the client listener: the whole answer.
+    std::string Rooms() const { return Get(web_, "/rooms.json"); }
+
+    static std::string Get(const std::string &addr, const std::string &path) {
+        size_t colon = addr.rfind(':');
         sockaddr_in a{};
         a.sin_family = AF_INET;
-        a.sin_port = htons((uint16_t)std::stoi(http_.substr(colon + 1)));
-        inet_pton(AF_INET, http_.substr(0, colon).c_str(), &a.sin_addr);
+        a.sin_port = htons((uint16_t)std::stoi(addr.substr(colon + 1)));
+        inet_pton(AF_INET, addr.substr(0, colon).c_str(), &a.sin_addr);
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         timeval tv{3, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         if (connect(fd, (sockaddr *)&a, sizeof a) != 0) {
             close(fd);
-            return -1;
+            return "";
         }
-        const char req[] = "GET /stats HTTP/1.0\r\n\r\n";
-        if (write(fd, req, sizeof req - 1) < 0) {
+        std::string req = "GET " + path + " HTTP/1.0\r\n\r\n";
+        if (write(fd, req.data(), req.size()) < 0) {
             close(fd);
-            return -1;
+            return "";
         }
         std::string resp;
         char buf[1024];
         ssize_t n;
         while ((n = read(fd, buf, sizeof buf)) > 0) resp.append(buf, (size_t)n);
         close(fd);
-        size_t i = resp.find("\"" + name + "\":");
-        if (i == std::string::npos) return -1;
-        return std::atol(resp.c_str() + i + name.size() + 3);
+        return resp;
     }
     bool WaitStat(const std::string &name, long want) const {
         auto deadline = In(5000);
@@ -126,7 +134,7 @@ public:
 private:
     pid_t pid_ = -1;
     int out_ = -1;
-    std::string udp_, http_;
+    std::string udp_, http_, web_;
 };
 
 vnet *RelayClientFor(const std::string &relay, const char *room, const vnet_impair *imp = nullptr,
@@ -747,6 +755,266 @@ TEST_F(RelayIntegration, SessionSurvivesNatRebindingBecauseTheTokenIsTheIdentity
     EXPECT_GE(relay.Stat("path_challenges"), 1);
     vnet_destroy(guest);
     vnet_destroy(host);
+}
+
+// ------------------------------------------------------------ the room list
+
+// Poll every context until the listing state of the first is `want`.
+int AwaitListing(const std::vector<vnet *> &pumps, int want, int timeout_ms = 8000) {
+    auto deadline = In(timeout_ms);
+    vnet_status_info st;
+    for (;;) {
+        for (vnet *p : pumps) vnet_poll(p);
+        vnet_status(pumps[0], &st);
+        if (st.listing == want || Clock::now() > deadline) return st.listing;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+bool Contains(const std::string &hay, const std::string &needle) { return hay.find(needle) != std::string::npos; }
+
+TEST_F(RelayIntegration, AListedRoomIsOnTheRelaysPageUntilItIsTakenOff) {
+    RelayProc relay({"-rooms", "-rooms-link-sites", "https://a.example"});
+    // The longest link there is, with a game's own parameters.
+    std::string url = "https://a.example/?data=%2Ffiles%2Fmymod.zip&data=Bob's.wad&join={code}&pad=";
+    url += std::string(VNET_MAX_JOIN_URL - url.size(), 'p');
+    vnet_listing l{};
+    l.listed = 1;
+    l.game = "Test \"game\"";
+    l.info = "Gr\xc3\xbc\xc3\x9f" "e \xf0\x9f\x98\x80";
+    l.join_url = url.c_str();
+    l.max_players = 8;
+    vnet *host = RelayClientFor(relay.udp(), nullptr);
+    ASSERT_EQ(Settle(host), VNET_STATUS_READY);
+    EXPECT_TRUE(Contains(relay.Rooms(), "{\"rooms\":[]}")) << "a room is not listed unless it asks";
+    ASSERT_EQ(vnet_set_listing(host, &l), VNET_OK);
+    ASSERT_EQ(AwaitListing({host}, VNET_LISTING_LISTED), VNET_LISTING_LISTED);
+    vnet_status_info st;
+    vnet_status(host, &st);
+    EXPECT_EQ(st.listing_refused, 0);
+    std::string want = url;
+    want.replace(want.find("{code}"), 6, st.room);
+    for (size_t i; (i = want.find('&')) != std::string::npos;) want.replace(i, 1, "\x01");
+    for (size_t i; (i = want.find('\x01')) != std::string::npos;) want.replace(i, 1, "\\u0026");
+    vnet *guest = RelayClientFor(relay.udp(), st.room);
+    ASSERT_EQ(Settle(guest), VNET_STATUS_READY);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));  // the page is kept for 2 s
+    std::string rooms = relay.Rooms();
+    EXPECT_TRUE(Contains(rooms, std::string("\"code\":\"") + st.room + "\"")) << rooms;
+    EXPECT_TRUE(Contains(rooms, "\"game\":\"Test \\\"game\\\"\"")) << rooms;
+    EXPECT_TRUE(Contains(rooms, "\"players\":2,\"max_players\":8,\"full\":false")) << rooms;
+    EXPECT_TRUE(Contains(rooms, std::string("\"info\":\"") + l.info + "\"")) << rooms;
+    EXPECT_TRUE(Contains(rooms, "\"join_url\":\"" + want + "\"")) << rooms;
+
+    // A change, then off.
+    l.info = "second map";
+    ASSERT_EQ(vnet_set_listing(host, &l), VNET_OK);
+    EXPECT_EQ(AwaitListing({host, guest}, VNET_LISTING_LISTED), VNET_LISTING_LISTED);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    EXPECT_TRUE(Contains(relay.Rooms(), "\"info\":\"second map\""));
+    ASSERT_EQ(vnet_set_listing(host, nullptr), VNET_OK);
+    EXPECT_EQ(AwaitListing({host, guest}, VNET_LISTING_NONE), VNET_LISTING_NONE);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    EXPECT_TRUE(Contains(relay.Rooms(), "{\"rooms\":[]}"));
+    vnet_destroy(guest);
+    vnet_destroy(host);
+}
+
+TEST_F(RelayIntegration, AListingTheOperatorAllowsOnlyInPart) {
+    RelayProc relay({"-rooms", "-rooms-info=false", "-rooms-link-sites", "https://a.example"});
+    vnet_listing l{};
+    l.listed = 1;
+    l.game = "g";
+    l.info = "x";
+    l.join_url = "https://elsewhere.example/?j={code}";
+    vnet_config cfg;
+    vnet_config_init(&cfg);
+    cfg.backend = VNET_BACKEND_RELAY_UDP;
+    std::string addr = relay.udp();
+    cfg.relay = addr.c_str();
+    cfg.ignore_env = 1;
+    cfg.listing = &l;  // from the start
+    vnet *host = vnet_create(&cfg, nullptr);
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(AwaitListing({host}, VNET_LISTING_LISTED), VNET_LISTING_LISTED);
+    vnet_status_info st;
+    vnet_status(host, &st);
+    EXPECT_EQ(st.listing_refused, VNET_LISTING_NO_INFO | VNET_LISTING_NO_LINK);
+    std::string rooms = relay.Rooms();
+    EXPECT_TRUE(Contains(rooms, "\"game\":\"g\"")) << rooms;
+    EXPECT_FALSE(Contains(rooms, "join_url")) << rooms;
+    EXPECT_FALSE(Contains(rooms, "\"info\"")) << rooms;
+    vnet_destroy(host);
+}
+
+TEST_F(RelayIntegration, ARelayWithThePageOffIsUnsupportedAtOnce) {
+    RelayProc relay;
+    vnet *host = RelayClientFor(relay.udp(), nullptr);
+    ASSERT_EQ(Settle(host), VNET_STATUS_READY);
+    vnet_listing l{};
+    l.listed = 1;
+    l.game = "g";
+    ASSERT_EQ(vnet_set_listing(host, &l), VNET_OK);
+    // Well inside the 5 s an older relay takes to be given up on.
+    EXPECT_EQ(AwaitListing({host}, VNET_LISTING_UNSUPPORTED, 3000), VNET_LISTING_UNSUPPORTED);
+    EXPECT_EQ(vnet_status(host, nullptr), VNET_STATUS_READY);
+    EXPECT_TRUE(Contains(relay.Rooms(), " 404 "));
+    vnet_destroy(host);
+}
+
+// A forwarder that can be told to lose everything the relay sends.
+class DeafProxy {
+public:
+    explicit DeafProxy(uint16_t relay_port) {
+        server_.sin_family = AF_INET;
+        server_.sin_port = htons(relay_port);
+        inet_pton(AF_INET, "127.0.0.1", &server_.sin_addr);
+        front_ = Bound();
+        back_ = Bound();
+        sockaddr_in a{};
+        socklen_t len = sizeof a;
+        getsockname(front_, (sockaddr *)&a, &len);
+        addr_ = "127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+        thread_ = std::thread([this] { Run(); });
+    }
+    ~DeafProxy() {
+        stop_ = true;
+        thread_.join();
+        close(front_);
+        close(back_);
+    }
+    const std::string &addr() const { return addr_; }
+    std::atomic<bool> deaf{false};
+
+private:
+    static int Bound() {
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        EXPECT_EQ(bind(fd, (sockaddr *)&a, sizeof a), 0);
+        return fd;
+    }
+    void Run() {
+        sockaddr_in client{};
+        socklen_t client_len = 0;
+        uint8_t buf[2048];
+        while (!stop_) {
+            pollfd p[2] = {{front_, POLLIN, 0}, {back_, POLLIN, 0}};
+            if (poll(p, 2, 5) <= 0) continue;
+            if (p[0].revents & POLLIN) {
+                client_len = sizeof client;
+                ssize_t n = recvfrom(front_, buf, sizeof buf, 0, (sockaddr *)&client, &client_len);
+                if (n > 0) sendto(back_, buf, (size_t)n, 0, (sockaddr *)&server_, sizeof server_);
+            }
+            if (p[1].revents & POLLIN) {
+                ssize_t n = recv(back_, buf, sizeof buf, 0);
+                if (n > 0 && !deaf && client_len) sendto(front_, buf, (size_t)n, 0, (sockaddr *)&client, client_len);
+            }
+        }
+    }
+    sockaddr_in server_{};
+    int front_ = -1, back_ = -1;
+    std::string addr_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+// Listed while the relay's answers are lost for 5.2 s, on a clock that runs
+// fifty times as fast: the relay has the room, the client has given up counting.
+struct AnswersLost {
+    RelayProc relay{{"-rooms"}};
+    DeafProxy proxy{relay.udp_port()};
+    TestClockState clk;
+    vnet *v = nullptr;
+
+    ~AnswersLost() { vnet_destroy(v); }
+    int Listing() {
+        vnet_status_info st;
+        vnet_status(v, &st);
+        return st.listing;
+    }
+    // Let `ms` of the client's time pass.
+    void Run(int ms) {
+        for (int t = 0; t < ms; t += 100) {
+            clk.now += 100;
+            vnet_poll(v);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    // Let time pass until the state is `want`, at most `ms`.
+    int Until(int want, int ms) {
+        for (int t = 0; t < ms && Listing() != want; t += 100) Run(100);
+        return Listing();
+    }
+    bool OnThePage() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));  // the page is kept for 2 s
+        return relay.Rooms().find("\"game\":\"g\"") != std::string::npos;
+    }
+    void Start() {
+        v = RelayClientFor(proxy.addr(), nullptr, nullptr, TestClockFn, &clk);
+        ASSERT_NE(v, nullptr);
+        ASSERT_EQ(Settle(v), VNET_STATUS_READY);
+        proxy.deaf = true;
+        vnet_listing l{};
+        l.listed = 1;
+        l.game = "g";
+        l.info = "x";
+        ASSERT_EQ(vnet_set_listing(v, &l), VNET_OK);
+        Run(5200);
+        ASSERT_EQ(Listing(), VNET_LISTING_UNSUPPORTED);
+        proxy.deaf = false;
+        ASSERT_TRUE(OnThePage()) << "the relay had the LISTING all along";
+        ASSERT_EQ(vnet_status(v, nullptr), VNET_STATUS_READY);
+    }
+};
+
+TEST_F(RelayIntegration, ARoomListedIsGoneSoonAfterTheClientTimesOut) {
+    RelayProc relay{{"-rooms"}};
+    DeafProxy proxy{relay.udp_port()};
+    TestClockState clk;
+    vnet *v = RelayClientFor(proxy.addr(), nullptr, nullptr, TestClockFn, &clk);
+    ASSERT_NE(v, nullptr);
+    ASSERT_EQ(Settle(v), VNET_STATUS_READY);
+    vnet_listing l{};
+    l.listed = 1;
+    l.game = "g";
+    ASSERT_EQ(vnet_set_listing(v, &l), VNET_OK);
+    vnet_status_info st{};
+    auto run = [&] {
+        clk.now += 100;
+        vnet_poll(v);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        vnet_status(v, &st);
+    };
+    for (int i = 0; i < 50 && st.listing != VNET_LISTING_LISTED; i++) run();
+    ASSERT_EQ(st.listing, VNET_LISTING_LISTED);
+    proxy.deaf = true;
+    for (int i = 0; i < 400 && st.state == VNET_STATUS_READY; i++) run();
+    ASSERT_EQ(st.state, VNET_STATUS_FAILED);
+    // Well inside the relay's own 15 s (real time: about 1 s so far).
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));  // the page is kept for 2 s
+    EXPECT_EQ(relay.Rooms().find("\"game\":\"g\""), std::string::npos) << relay.Rooms();
+    vnet_destroy(v);
+}
+
+TEST_F(RelayIntegration, ARoomListedWhileTheAnswersWereLostCanStillBeTakenOff) {
+    AnswersLost t;
+    t.Start();
+    if (HasFatalFailure()) return;
+    ASSERT_EQ(vnet_set_listing(t.v, nullptr), VNET_OK);
+    EXPECT_EQ(t.Listing(), VNET_LISTING_PENDING);
+    EXPECT_EQ(t.Until(VNET_LISTING_NONE, 3000), VNET_LISTING_NONE);
+    EXPECT_FALSE(t.OnThePage());
+}
+
+TEST_F(RelayIntegration, ARoomListedWhileTheAnswersWereLostIsSeenToBeListedInTheEnd) {
+    AnswersLost t;
+    t.Start();
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(t.Until(VNET_LISTING_LISTED, 40000), VNET_LISTING_LISTED);
+    EXPECT_TRUE(t.OnThePage());
+    EXPECT_NE(t.relay.Rooms().find("\"info\":\"x\""), std::string::npos);
 }
 
 }  // namespace

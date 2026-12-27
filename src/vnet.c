@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "direct.h"
+#include "listing.h"
 #include "vnet_internal.h"
 
 #include <stdio.h>
@@ -148,6 +149,12 @@ static vnet *create(const vnet_config *cfg_in, int *err, const relay_transport_o
                                       "servers are \"stun:host:port\")");
         goto fail;
     }
+    if (cfg.listing && cfg.listing->listed &&
+        (!is_relay || (cfg.room && cfg.room[0]) || vnet__listing_check(cfg.listing) != VNET_OK)) {
+        vnet__logf(v, VNET_LOG_ERROR, "bad `listing` (only the creator of a relay room can list it; see vnet_listing)");
+        rc = VNET_EINVAL;
+        goto fail;
+    }
     if (ops) {  // test seam: a relay backend over the caller's transport
         owns_tp = 0;  // vnet__relay_init destroys it itself on failure
         if (fb) rc = vnet__relay_init_fallback(v, &cfg, ops, tp, fb->primary_timeout_ms, fb->fn, fb->arg, fb->arg_len);
@@ -274,6 +281,15 @@ int vnet_set_impair(vnet *v, const vnet_impair *imp) {
     return rc;
 }
 
+void vnet__sleep(int ms) {
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&t, NULL);  // a signal ends it early: the caller looks around
+#endif
+}
+
 int vnet_wait(vnet *v, int timeout_ms) {
     if (!v || timeout_ms < 0) return VNET_EINVAL;
     if (!v->be->wait) return VNET_ENOTSUP;
@@ -320,6 +336,11 @@ int vnet_set_direct(vnet *v, int direct) {
     if (direct != VNET_DIRECT_OFF && direct != VNET_DIRECT_AUTO) return VNET_EINVAL;
     vnet__direct_set(d, direct, vnet__now(v));
     return VNET_OK;
+}
+
+int vnet_set_listing(vnet *v, const vnet_listing *listing) {
+    if (!v) return VNET_EINVAL;
+    return vnet__relay_set_listing(v, listing);
 }
 
 void vnet_get_stats(const vnet *v, vnet_stats *out) {

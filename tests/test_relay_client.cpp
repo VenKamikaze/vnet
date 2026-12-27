@@ -1192,6 +1192,34 @@ TEST_F(RelayClient, DestroyBeforeTheRoomSendsNoLeave) {
     EXPECT_FALSE(relay.TryRecv(&b));
 }
 
+TEST_F(RelayClient, ASessionThatTimesOutSendsOneLeave) {
+    Start(nullptr, 1000);
+    Enter(1);
+    int s = vnet_open(v, 4000);
+    for (int i = 0; i < 40 && vnet_status(v, nullptr) == VNET_STATUS_READY; i++) {
+        clk.now += 200;
+        vnet_poll(v);
+    }
+    vnet_status_info st;
+    ASSERT_EQ(vnet_status(v, &st), VNET_STATUS_FAILED);
+    EXPECT_EQ(st.error, VNET_ETIMEDOUT);
+    Bytes b;
+    ASSERT_TRUE(relay.RecvType(RELAY_T_LEAVE, &b));
+    ASSERT_EQ(b.size(), (size_t)(1 + RELAY_TOKEN_LEN));
+    for (int i = 0; i < RELAY_TOKEN_LEN; i++) EXPECT_EQ(b[1 + i], 0xA0 + i);
+    // A datagram that arrives late must not make vnet_wait() spin.
+    relay.Send(Bytes{RELAY_T_KEEPALIVE});
+    relay.Flush();
+    auto from = std::chrono::steady_clock::now();
+    EXPECT_EQ(vnet_wait(v, 60), 0);
+    EXPECT_GE(std::chrono::steady_clock::now() - from, std::chrono::milliseconds(40));
+    vnet_poll(v);
+    EXPECT_EQ(Send(v, s, "abc", A("10.0.0.2:5000")), VNET_ENOTCONN);
+    vnet_destroy(v);
+    v = nullptr;
+    EXPECT_FALSE(relay.TryRecv(&b)) << "nothing more, and no second LEAVE";
+}
+
 // ---------------------------------------------------------------- the rest
 
 TEST_F(RelayClient, ResolveRoomHostWorksBeforeTheRoomIsEntered) {

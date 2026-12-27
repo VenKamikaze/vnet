@@ -26,13 +26,13 @@ As a subdirectory or with `FetchContent` (use `GIT_REPOSITORY`; archive download
 include(FetchContent)
 FetchContent_Declare(vnet
     GIT_REPOSITORY https://github.com/VenKamikaze/vnet.git
-    GIT_TAG        v0.6.0)          # pin a release tag or commit
+    GIT_TAG        v0.7.0)          # pin a release tag or commit
 FetchContent_MakeAvailable(vnet)
 
 target_link_libraries(mygame PRIVATE vnet::vnet)
 ```
 
-Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
+Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
 
 Or install it and use `find_package`:
 
@@ -158,6 +158,18 @@ With `vnet_config.direct = VNET_DIRECT_AUTO`, two browser players of a room who 
 
 **It is off by default because of the last row.** Offer it as a setting the player understands; see [`doco/integration.md`](doco/integration.md#direct-paths-between-players). An operator can forbid it with the relay's `-direct=off`.
 
+### A page of the games on a relay
+
+A room's creator can ask to have it shown on the relay's public page, `/rooms` (and `/rooms.json`), with the game's name, the players, a line of text and a link that joins from a browser:
+
+```c
+vnet_listing l = {.listed = 1, .game = "Doom", .info = "MAP01 co-op",
+                  .join_url = "https://play.example.org/doom/?join={code}"};
+vnet_set_listing(v, &l);
+```
+
+It is off on both sides until asked for: **a listed room is public**, and the relay shows a page only with `-rooms` (links only to the sites named in `-rooms-link-sites`). See [`doco/integration.md`](doco/integration.md#showing-your-room-on-the-relays-page) and [`relay/README.md`](relay/README.md#room-list).
+
 ## Testing under bad network conditions
 
 Any context can be impaired from code (`vnet_config.impair`) or, with no code changes, from the environment:
@@ -180,7 +192,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on
 
 `vnet_version()` returns the library's version string for logs. `vnet_wait(v, ms)` sleeps until a datagram may be waiting (UDP and relay-UDP; loopback and the browser say `VNET_ENOTSUP`), for headless peers and servers. `vnet_resolve_host()` is the blocking DNS lookup, for a worker thread or settings load. `vnet_time(v)` gives the context's clock in milliseconds (virtual time on loopback), so timeout and RTT code can run on loopback in tests.
 
-With Go installed, the same `ctest` run also builds the relay, runs its Go tests (`relay_go_tests`) and the integration tests that start it (option `VNET_BUILD_RELAY`, default on when `go` is found). `scripts/test-browser.sh` runs the Chromium test, and `scripts/loadtest.sh` the load sanity test (50 rooms x 4 clients x 30 packets/s).
+With Go installed, the same `ctest` run also builds the relay, runs its Go tests (`relay_go_tests`) and the integration tests that start it (option `VNET_BUILD_RELAY`, default on when `go` is found). `scripts/test-browser.sh` runs the browser tests, and `scripts/loadtest.sh` the load sanity test (50 rooms x 4 clients x 30 packets/s).
 
 The test suite needs GoogleTest (`apt install libgtest-dev`, or it is fetched with `FetchContent` from git). The IPv6 UDP test needs a `::1` interface; it skips without one unless `VNET_REQUIRE_IPV6=1` is set in the environment (CI sets it), in which case a missing `::1` fails the test. Options: `VNET_BUILD_TESTS`, `VNET_BUILD_SMOKE` (only the plain-C smoke test, for cross builds), `VNET_INSTALL`, `VNET_WARNINGS_AS_ERRORS`.
 

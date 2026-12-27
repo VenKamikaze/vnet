@@ -383,7 +383,10 @@ static int tp_send(void *p, const uint8_t *frame, size_t len) {
         if (rc == 0) return VNET_OK;
         return rc > 0 ? VNET_EAGAIN : VNET_ENOTCONN;
     }
-    if (len > RELAY_WT_CTL_MAX) return VNET_EINVAL;
+    size_t max = frame[0] == RELAY_T_ROOM_INFO ? RELAY_WT_INFO_CTL_MAX
+                 : frame[0] == RELAY_T_ROOM_LINK ? RELAY_ROOM_LINK_MAX
+                                                 : RELAY_WT_CTL_MAX;
+    if (len > max) return VNET_EINVAL;
     return vnet_wt_send_control(t->id, frame, (int)len, JS_MAX_CONTROL_IN_FLIGHT) == 0 ? VNET_OK : VNET_ENOTCONN;
 }
 

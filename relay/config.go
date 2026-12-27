@@ -30,6 +30,14 @@ type Config struct {
 	// carries nothing but the signalling for them, is dropped. Default: allowed.
 	BlockDirect bool
 
+	// The room list (doco/17-room-list.md).
+	Rooms         bool     // serve /rooms and /rooms.json, and store what rooms say about themselves; default off
+	HideRoomInfo  bool     // keep the free text off the page (the game and the players stay)
+	RoomLinkSites []string // "scheme://host[:port]" sites that join links may lead to; default none, so no links
+	RoomsPerSec   float64  // requests for the page per source address; default 5
+	RoomsBurst    float64  // default 20
+	linkSites     map[string]bool
+
 	// Liveness.
 	KeepaliveInterval     time.Duration // advertised to clients in ROOM; default 5 s
 	SessionTimeout        time.Duration // no frame (or WebSocket pong) for this long drops a member; default 15 s
@@ -127,6 +135,8 @@ func (c Config) withDefaults() (Config, error) {
 	defF(&c.ClientBPSBurst, 2*c.ClientBPS)
 	defF(&c.HandshakePerSec, 20)
 	defF(&c.HandshakeBurst, 50)
+	defF(&c.RoomsPerSec, 5)
+	defF(&c.RoomsBurst, 20)
 	defF(&c.ReplyPerSec, 40)
 	defF(&c.ReplyBurst, 100)
 	defF(&c.GlobalReplyPerSec, 5000)
@@ -140,6 +150,14 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.Logf == nil {
 		c.Logf = func(string, ...any) {}
+	}
+	c.linkSites = make(map[string]bool, len(c.RoomLinkSites))
+	for _, s := range c.RoomLinkSites {
+		origin, err := parseLinkSite(s)
+		if err != nil {
+			return c, err
+		}
+		c.linkSites[origin] = true
 	}
 	if c.MaxMembers < 2 || c.MaxMembers > 253 {
 		return c, fmt.Errorf("MaxMembers must be 2..253 (10.0.0.254 and 10.0.0.255 are reserved), got %d", c.MaxMembers)
