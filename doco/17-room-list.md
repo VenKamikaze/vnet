@@ -216,8 +216,8 @@ Settled by the user on 27 Dec 2026. Don't reopen them inside the brief; if one t
 - 412 ctest cases pass with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
 - `go vet`, `gofmt` and `go test -race` are clean; the three fuzz targets ran 30 s each.
 - `scripts/test-browser.sh` passes with Chromium and Firefox, including Join clicked on the page, the longest text and link from a browser over WebSocket (both) and WebTransport (Chromium), and vnet 0.5.0's relay and client against the new ones.
-- MinGW-w64 cross build: compiles with warnings as errors; not run under Wine here.
-- Not tried: macOS, a phone (the narrow layout was looked at in Chromium's phone emulation), a relay behind Caddy or nginx.
+- CI on `767a5f4` plus the docs (`696b28d`): all seven jobs pass, macOS and the MinGW smoke test and relay peer under Wine among them.
+- Not tried: a phone (the narrow layout was looked at in Chromium's phone emulation), a relay behind Caddy or nginx.
 
 **Choices the design left open**
 
