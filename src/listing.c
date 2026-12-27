@@ -138,9 +138,32 @@ static int changed(const vnet_listing_state *ls) {
     return memcmp(&ls->want, &ls->sent, sizeof ls->want) != 0;
 }
 
-// A change can go out: the one before it has been answered in full, or at least
-// the relay is known to answer.
-static int may_change(const vnet_listing_state *ls) { return changed(ls) && (ls->part == 0 || ls->answered); }
+// The room is to come off the page, and the revision in hand does not say so.
+// This waits for nothing.
+static int taking_off(const vnet_listing_state *ls) {
+    return ls->have_sent && !ls->want.flags && ls->sent.flags;
+}
+
+// Any other change waits until every part of the one before has been answered:
+// a text that changes all the time must not keep the link from being sent.
+static int change_waiting(const vnet_listing_state *ls) { return !ls->part && changed(ls); }
+
+static void new_rev(vnet_listing_state *ls, uint64_t now) {
+    // Taking off gets its five quick tries afresh; a listing that nobody
+    // answers goes on being asked slowly, whatever it says.
+    if (taking_off(ls)) ls->quiet = 0;
+    if (!ls->quiet) ls->sends = 0;
+    memcpy(&ls->sent, &ls->want, sizeof ls->sent);
+    ls->have_sent = 1;
+    ls->rev++;
+    ls->part = RELAY_T_LISTING;
+    ls->rejected = 0;
+    ls->next_send = now;
+    ls->next_change = now + LISTING_CHANGE_MS;
+    // What is no longer announced can no longer be refused.
+    if (!(ls->sent.flags & RELAY_LIST_INFO)) ls->refused &= ~VNET_LISTING_NO_INFO;
+    if (!(ls->sent.flags & RELAY_LIST_LINK)) ls->refused &= ~VNET_LISTING_NO_LINK;
+}
 
 static void put16(uint8_t *p, uint16_t x) {
     p[0] = (uint8_t)(x >> 8);
@@ -148,28 +171,21 @@ static void put16(uint8_t *p, uint16_t x) {
 }
 
 size_t vnet__listing_poll(vnet_listing_state *ls, uint64_t now, uint8_t *out) {
-    if (ls->unsupported) return 0;
-    if (may_change(ls) && now >= ls->next_change) {
-        memcpy(&ls->sent, &ls->want, sizeof ls->sent);
-        ls->have_sent = 1;
-        ls->rev++;
-        ls->part = RELAY_T_LISTING;
-        ls->sends = 0;
-        ls->next_send = now;
-        ls->next_change = now + LISTING_CHANGE_MS;
-        // What is no longer announced can no longer be refused.
-        if (!(ls->sent.flags & RELAY_LIST_INFO)) ls->refused &= ~VNET_LISTING_NO_INFO;
-        if (!(ls->sent.flags & RELAY_LIST_LINK)) ls->refused &= ~VNET_LISTING_NO_LINK;
-    }
+    if (ls->final) return 0;
+    if (taking_off(ls) || (change_waiting(ls) && now >= ls->next_change)) new_rev(ls, now);
     if (!ls->part || now < ls->next_send) return 0;
-    if (!ls->answered && ls->sends >= LISTING_SENDS) {
-        ls->unsupported = 1;  // an older relay: it says nothing to what it does not know
-        ls->part = 0;
+    if (!ls->answered && !ls->quiet && ls->sends >= LISTING_SENDS) {
+        ls->quiet = 1;
+        ls->next_send = now + LISTING_QUIET_RETRY_MS;
         return 0;
     }
+    // Asking slowly, newer content goes out in place of the old.
+    if (ls->quiet && changed(ls)) new_rev(ls, now);
     // Counted per send, so that a suspended page does not use them up.
     if (ls->sends < LISTING_SENDS) ls->sends++;
-    ls->next_send = now + (ls->answered ? LISTING_RETRY_MS : LISTING_FIRST_RETRY_MS);
+    ls->next_send = now + (ls->answered ? LISTING_RETRY_MS
+                           : ls->quiet  ? LISTING_QUIET_RETRY_MS
+                                        : LISTING_FIRST_RETRY_MS);
 
     const listing_content *c = &ls->sent;
     size_t n = 0;
@@ -194,18 +210,26 @@ size_t vnet__listing_poll(vnet_listing_state *ls, uint64_t now, uint8_t *out) {
 }
 
 void vnet__listing_ack(vnet_listing_state *ls, uint16_t rev, uint8_t which, uint8_t result, uint64_t now) {
-    if (ls->unsupported || !ls->part || which != ls->part || rev != ls->rev) return;  // not the one we wait for
+    // Only the one we wait for, however late it comes.
+    if (ls->final || !ls->part || which != ls->part || rev != ls->rev) return;
     uint8_t next = 0;
     if (which == RELAY_T_LISTING) {
-        if (result != RELAY_LIST_DONE) {  // the page is off (or a result we do not know)
-            ls->unsupported = 1;
+        if (result == RELAY_LIST_OFF) {  // the page is off: nothing is stored
+            ls->final = 1;
             ls->part = 0;
-            ls->refused = 0;
+            ls->quiet = ls->refused = 0;
             return;
         }
         ls->answered = 1;
-        if (ls->sent.flags & RELAY_LIST_INFO) next = RELAY_T_ROOM_INFO;
-        else if (ls->sent.flags & RELAY_LIST_LINK) next = RELAY_T_ROOM_LINK;
+        ls->quiet = 0;
+        if (result != RELAY_LIST_DONE) {  // refused (so is a result we do not know): nothing changed there
+            ls->rejected = 1;
+            ls->refused = 0;
+        } else if (ls->sent.flags & RELAY_LIST_INFO) {
+            next = RELAY_T_ROOM_INFO;
+        } else if (ls->sent.flags & RELAY_LIST_LINK) {
+            next = RELAY_T_ROOM_LINK;
+        }
     } else {
         int bit = which == RELAY_T_ROOM_INFO ? VNET_LISTING_NO_INFO : VNET_LISTING_NO_LINK;
         if (result == RELAY_LIST_DONE) ls->refused &= ~bit;
@@ -218,22 +242,29 @@ void vnet__listing_ack(vnet_listing_state *ls, uint16_t rev, uint8_t which, uint
 }
 
 int vnet__listing_next_due(const vnet_listing_state *ls, uint64_t *due) {
-    if (ls->unsupported) return 0;
-    int have = 0;
+    if (ls->final) return 0;
+    if (taking_off(ls)) {
+        *due = 0;  // at once
+        return 1;
+    }
     if (ls->part) {
         *due = ls->next_send;
-        have = 1;
+        return 1;
     }
-    if (may_change(ls) && (!have || ls->next_change < *due)) {
+    if (change_waiting(ls)) {
         *due = ls->next_change;
-        have = 1;
+        return 1;
     }
-    return have;
+    return 0;
 }
 
 int vnet__listing_status(const vnet_listing_state *ls) {
     int listed = ls->want.flags != 0;
-    if (ls->unsupported) return listed ? VNET_LISTING_UNSUPPORTED : VNET_LISTING_NONE;
+    if (ls->final) return listed ? VNET_LISTING_UNSUPPORTED : VNET_LISTING_NONE;
+    if (taking_off(ls)) return VNET_LISTING_PENDING;
+    // NONE only once the relay has confirmed it, or if nothing was ever sent.
+    if (ls->quiet) return VNET_LISTING_UNSUPPORTED;
     if (ls->part || changed(ls)) return VNET_LISTING_PENDING;
+    if (ls->rejected) return VNET_LISTING_UNSUPPORTED;
     return listed ? VNET_LISTING_LISTED : VNET_LISTING_NONE;
 }

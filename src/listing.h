@@ -8,8 +8,13 @@
 
 #include "relay_proto.h"
 
-#define LISTING_SENDS 5              // of the first LISTING of a session, then UNSUPPORTED
-#define LISTING_FIRST_RETRY_MS 1000u // between them
+// Until the relay has answered once: LISTING_SENDS tries a second apart, then
+// UNSUPPORTED and one every 30 s. No answer does not prove that the relay is
+// old (its answers may have been lost, with the room on its page), so it is
+// never given up for good. Only result 2 is final.
+#define LISTING_SENDS 5
+#define LISTING_FIRST_RETRY_MS 1000u
+#define LISTING_QUIET_RETRY_MS 30000u
 #define LISTING_RETRY_MS 2000u       // once the relay has answered: between repeats, without end
 #define LISTING_CHANGE_MS 2000u      // between two changes (the relay allows that many)
 
@@ -39,7 +44,9 @@ typedef struct vnet_listing_state {
     int sends;             // of that frame
     uint64_t next_send, next_change;
     int answered;          // this relay has answered: it knows the frames
-    int unsupported;       // it does not, or has the page off
+    int quiet;             // no answer to LISTING_SENDS tries: asking slowly
+    int rejected;          // it answered the LISTING of `rev` with a refusal
+    int final;             // result 2: the page is off; nothing more is sent
     int refused;           // VNET_LISTING_NO_*
 } vnet_listing_state;
 

@@ -862,4 +862,130 @@ TEST_F(RelayIntegration, ARelayWithThePageOffIsUnsupportedAtOnce) {
     vnet_destroy(host);
 }
 
+// A forwarder that can be told to lose everything the relay sends.
+class DeafProxy {
+public:
+    explicit DeafProxy(uint16_t relay_port) {
+        server_.sin_family = AF_INET;
+        server_.sin_port = htons(relay_port);
+        inet_pton(AF_INET, "127.0.0.1", &server_.sin_addr);
+        front_ = Bound();
+        back_ = Bound();
+        sockaddr_in a{};
+        socklen_t len = sizeof a;
+        getsockname(front_, (sockaddr *)&a, &len);
+        addr_ = "127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+        thread_ = std::thread([this] { Run(); });
+    }
+    ~DeafProxy() {
+        stop_ = true;
+        thread_.join();
+        close(front_);
+        close(back_);
+    }
+    const std::string &addr() const { return addr_; }
+    std::atomic<bool> deaf{false};
+
+private:
+    static int Bound() {
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        EXPECT_EQ(bind(fd, (sockaddr *)&a, sizeof a), 0);
+        return fd;
+    }
+    void Run() {
+        sockaddr_in client{};
+        socklen_t client_len = 0;
+        uint8_t buf[2048];
+        while (!stop_) {
+            pollfd p[2] = {{front_, POLLIN, 0}, {back_, POLLIN, 0}};
+            if (poll(p, 2, 5) <= 0) continue;
+            if (p[0].revents & POLLIN) {
+                client_len = sizeof client;
+                ssize_t n = recvfrom(front_, buf, sizeof buf, 0, (sockaddr *)&client, &client_len);
+                if (n > 0) sendto(back_, buf, (size_t)n, 0, (sockaddr *)&server_, sizeof server_);
+            }
+            if (p[1].revents & POLLIN) {
+                ssize_t n = recv(back_, buf, sizeof buf, 0);
+                if (n > 0 && !deaf && client_len) sendto(front_, buf, (size_t)n, 0, (sockaddr *)&client, client_len);
+            }
+        }
+    }
+    sockaddr_in server_{};
+    int front_ = -1, back_ = -1;
+    std::string addr_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+// Listed while the relay's answers are lost for 5.2 s, on a clock that runs
+// fifty times as fast: the relay has the room, the client has given up counting.
+struct AnswersLost {
+    RelayProc relay{{"-rooms"}};
+    DeafProxy proxy{relay.udp_port()};
+    TestClockState clk;
+    vnet *v = nullptr;
+
+    ~AnswersLost() { vnet_destroy(v); }
+    int Listing() {
+        vnet_status_info st;
+        vnet_status(v, &st);
+        return st.listing;
+    }
+    // Let `ms` of the client's time pass.
+    void Run(int ms) {
+        for (int t = 0; t < ms; t += 100) {
+            clk.now += 100;
+            vnet_poll(v);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    // Let time pass until the state is `want`, at most `ms`.
+    int Until(int want, int ms) {
+        for (int t = 0; t < ms && Listing() != want; t += 100) Run(100);
+        return Listing();
+    }
+    bool OnThePage() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));  // the page is kept for 2 s
+        return relay.Rooms().find("\"game\":\"g\"") != std::string::npos;
+    }
+    void Start() {
+        v = RelayClientFor(proxy.addr(), nullptr, nullptr, TestClockFn, &clk);
+        ASSERT_NE(v, nullptr);
+        ASSERT_EQ(Settle(v), VNET_STATUS_READY);
+        proxy.deaf = true;
+        vnet_listing l{};
+        l.listed = 1;
+        l.game = "g";
+        l.info = "x";
+        ASSERT_EQ(vnet_set_listing(v, &l), VNET_OK);
+        Run(5200);
+        ASSERT_EQ(Listing(), VNET_LISTING_UNSUPPORTED);
+        proxy.deaf = false;
+        ASSERT_TRUE(OnThePage()) << "the relay had the LISTING all along";
+        ASSERT_EQ(vnet_status(v, nullptr), VNET_STATUS_READY);
+    }
+};
+
+TEST_F(RelayIntegration, ARoomListedWhileTheAnswersWereLostCanStillBeTakenOff) {
+    AnswersLost t;
+    t.Start();
+    if (HasFatalFailure()) return;
+    ASSERT_EQ(vnet_set_listing(t.v, nullptr), VNET_OK);
+    EXPECT_EQ(t.Listing(), VNET_LISTING_PENDING);
+    EXPECT_EQ(t.Until(VNET_LISTING_NONE, 3000), VNET_LISTING_NONE);
+    EXPECT_FALSE(t.OnThePage());
+}
+
+TEST_F(RelayIntegration, ARoomListedWhileTheAnswersWereLostIsSeenToBeListedInTheEnd) {
+    AnswersLost t;
+    t.Start();
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(t.Until(VNET_LISTING_LISTED, 40000), VNET_LISTING_LISTED);
+    EXPECT_TRUE(t.OnThePage());
+    EXPECT_NE(t.relay.Rooms().find("\"info\":\"x\""), std::string::npos);
+}
+
 }  // namespace

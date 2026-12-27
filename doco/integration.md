@@ -186,16 +186,20 @@ vnet_set_listing(v, &l);               /* ... or at any time; NULL takes the roo
 
 **A listed room is public.** Anyone who sees the page can join, so it is a setting the player understands, such as *"Show this game on the relay's public page"*, and it is off unless they turn it on.
 
-Call `vnet_set_listing()` again whenever something changes (the map in the text, the mods in the link), as often as is convenient: the same content does nothing, and changes go out at most one every 2 s. The relay counts the players itself. The text limits are refused, not cut (`VNET_EINVAL`), so cut your own strings first, at a character boundary.
+Call `vnet_set_listing()` again whenever something changes (the map in the text, the mods in the link), as often as is convenient: the same content does nothing, and changes go out at most one every 2 s, each after the relay has answered the one before. The relay counts the players itself. The text limits are refused, not cut (`VNET_EINVAL`), so cut your own strings first, at a character boundary.
 
 `vnet_status()` tells what happened, for the host's screen:
 
 | `listing` | meaning |
 |---|---|
-| `VNET_LISTING_NONE` | not listed |
-| `VNET_LISTING_PENDING` | asked, not yet answered in full |
+| `VNET_LISTING_NONE` | not listed: the relay has confirmed it, or nothing was ever sent |
+| `VNET_LISTING_PENDING` | asked, not yet answered in full. The room may already be on the page, with a change (or its removal) on its way |
 | `VNET_LISTING_LISTED` | on the page, as last asked; see `listing_refused` for parts that are not |
-| `VNET_LISTING_UNSUPPORTED` | this relay is too old or has the page off. The game goes on as before |
+| `VNET_LISTING_UNSUPPORTED` | this relay has the page off, or has not answered: it is too old, or its answers are being lost. The game goes on as before |
+
+"No answer" does not prove the relay is old, and the room may be on its page, so vnet goes on asking every 30 s and the state recovers when an answer arrives. Do not tell the player "your game is not public" on `UNSUPPORTED` alone; offer the setting to turn it off, which works in every state.
+
+Taking the room off (`vnet_set_listing(v, NULL)`) goes at the next `vnet_poll()`, whatever else is going on, and is repeated until the relay confirms it. Keep polling until the state is `NONE` if it matters (leaving the room, `vnet_destroy()`, takes it off too).
 
 `listing_refused` has `VNET_LISTING_NO_INFO` (the operator shows no text) and `VNET_LISTING_NO_LINK` (the operator allows no link to that site).
 

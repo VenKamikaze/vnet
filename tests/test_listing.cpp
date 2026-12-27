@@ -360,7 +360,7 @@ TEST_F(Listing_, ALostFrameAndALostAnswerAreMadeGoodByRepeating) {
     EXPECT_EQ(State(), VNET_LISTING_LISTED);
 }
 
-TEST_F(Listing_, AnOldRelayIsUnsupportedAfterFiveTriesAndTheSessionGoesOn) {
+TEST_F(Listing_, AnOldRelayIsUnsupportedAfterFiveTriesAndIsAskedSlowlyFromThen) {
     Start();
     ASSERT_EQ(Set(Listing("g", "x", kUrl)), VNET_OK);
     int sent = 0;
@@ -370,14 +370,121 @@ TEST_F(Listing_, AnOldRelayIsUnsupportedAfterFiveTriesAndTheSessionGoesOn) {
     EXPECT_EQ(Poll(200), V{});
     EXPECT_EQ(State(), VNET_LISTING_UNSUPPORTED);
     EXPECT_EQ(Status().state, VNET_STATUS_READY);
-    // Nothing more in this session, whatever is asked.
+    // Every 30 s from then on, with what is wanted by then, under a new rev.
+    EXPECT_EQ(Poll(28000), V{});
+    EXPECT_EQ(Poll(2000), V{ListingFrame(1, 0x0d, 0, "g")});
     EXPECT_EQ(Set(Listing("h")), VNET_OK);
-    EXPECT_EQ(Poll(10000), V{});
-    EXPECT_EQ(vnet_set_listing(v, nullptr), VNET_OK);
-    EXPECT_EQ(Poll(10000), V{});
-    EXPECT_EQ(State(), VNET_LISTING_NONE);
-    EXPECT_EQ(Set(Listing("g")), VNET_OK);
     EXPECT_EQ(State(), VNET_LISTING_UNSUPPORTED);
+    EXPECT_EQ(Poll(29000), V{});  // not before its time
+    EXPECT_EQ(Poll(1000), V{ListingFrame(2, 0x01, 0, "h")});
+    EXPECT_EQ(State(), VNET_LISTING_UNSUPPORTED);
+    EXPECT_EQ(Poll(30000), V{ListingFrame(2, 0x01, 0, "h")});
+}
+
+// The relay has the room on its page, and only its answers were lost or late.
+TEST_F(Listing_, ALateAnswerCountsAndTheOtherPartsFollow) {
+    Start();
+    ASSERT_EQ(Set(Listing("g", "x", kUrl)), VNET_OK);
+    Poll(6000);
+    ASSERT_EQ(State(), VNET_LISTING_UNSUPPORTED);
+    EXPECT_EQ(Answer(Ack(1, RELAY_T_LISTING)), V{PartFrame(RELAY_T_ROOM_INFO, 1, "x")});
+    EXPECT_EQ(State(), VNET_LISTING_PENDING);
+    EXPECT_EQ(Answer(Ack(1, RELAY_T_ROOM_INFO)), V{PartFrame(RELAY_T_ROOM_LINK, 1, kUrl)});
+    Answer(Ack(1, RELAY_T_ROOM_LINK));
+    EXPECT_EQ(State(), VNET_LISTING_LISTED);
+}
+
+TEST_F(Listing_, TakingOffGoesAtOnceWhateverIsGoingOn) {
+    Bytes gone = ListingFrame(2, 0, 0, "");
+    // Before the first answer.
+    Start();
+    ASSERT_EQ(Set(Listing("g", "x")), VNET_OK);
+    ASSERT_EQ(Poll().size(), 1u);
+    ASSERT_EQ(vnet_set_listing(v, nullptr), VNET_OK);
+    EXPECT_EQ(State(), VNET_LISTING_PENDING);
+    EXPECT_EQ(Poll(), V{gone});  // not after the 2 s between changes
+    // Five times a second apart, then every 30 s, and never NONE unconfirmed.
+    for (int i = 0; i < 4; i++) {
+        EXPECT_EQ(Poll(999), V{});
+        EXPECT_EQ(Poll(1), V{gone});
+    }
+    EXPECT_EQ(State(), VNET_LISTING_PENDING);
+    EXPECT_EQ(Poll(1000), V{});
+    EXPECT_EQ(State(), VNET_LISTING_UNSUPPORTED);
+    EXPECT_EQ(Poll(30000), V{gone});
+    EXPECT_EQ(Answer(Ack(1, RELAY_T_LISTING)), V{});  // of the old rev
+    EXPECT_EQ(State(), VNET_LISTING_UNSUPPORTED);
+    EXPECT_EQ(Answer(Ack(2, RELAY_T_LISTING)), V{});
+    EXPECT_EQ(State(), VNET_LISTING_NONE);
+    EXPECT_EQ(Poll(60000), V{});
+}
+
+TEST_F(Listing_, TakingOffAfterGivingUpCountingAndListingAgain) {
+    Start();
+    ASSERT_EQ(Set(Listing("g")), VNET_OK);
+    Poll(6000);
+    ASSERT_EQ(State(), VNET_LISTING_UNSUPPORTED);
+    ASSERT_EQ(vnet_set_listing(v, nullptr), VNET_OK);
+    EXPECT_EQ(State(), VNET_LISTING_PENDING);
+    EXPECT_EQ(Poll(), V{ListingFrame(2, 0, 0, "")});
+    // Listed again before that is answered: it waits its turn.
+    ASSERT_EQ(Set(Listing("g")), VNET_OK);
+    EXPECT_EQ(Poll(1000), V{ListingFrame(2, 0, 0, "")});
+    EXPECT_EQ(Answer(Ack(2, RELAY_T_LISTING)), V{});
+    EXPECT_EQ(Poll(2000), V{ListingFrame(3, 0x01, 0, "g")});
+}
+
+TEST_F(Listing_, TakingOffMidRevisionOnAKnownRelay) {
+    Start();
+    ASSERT_EQ(Set(Listing("g", "x", kUrl)), VNET_OK);
+    Poll();
+    Answer(Ack(1, RELAY_T_LISTING));  // the text is on its way
+    ASSERT_EQ(vnet_set_listing(v, nullptr), VNET_OK);
+    Bytes gone = ListingFrame(2, 0, 0, "");
+    EXPECT_EQ(Poll(), V{gone});
+    EXPECT_EQ(Answer(Ack(1, RELAY_T_ROOM_INFO)), V{});
+    for (int i = 0; i < 10; i++) EXPECT_EQ(Poll(2000), V{gone}) << i;  // every 2 s, without end
+    EXPECT_EQ(State(), VNET_LISTING_PENDING);
+    Answer(Ack(2, RELAY_T_LISTING));
+    EXPECT_EQ(State(), VNET_LISTING_NONE);
+}
+
+TEST_F(Listing_, ARefusedChangeCanStillBeTakenOff) {
+    Start();
+    ASSERT_EQ(Set(Listing("g")), VNET_OK);
+    Poll();
+    Answer(Ack(1, RELAY_T_LISTING));
+    ASSERT_EQ(Set(Listing("h")), VNET_OK);
+    Poll(2000);
+    Answer(Ack(2, RELAY_T_LISTING, 1));
+    EXPECT_EQ(State(), VNET_LISTING_UNSUPPORTED);
+    ASSERT_EQ(vnet_set_listing(v, nullptr), VNET_OK);
+    EXPECT_EQ(Poll(), V{ListingFrame(3, 0, 0, "")});
+}
+
+// A hidden tab: one poll a second, and a text that is new at every one. The
+// link, which goes last, still gets there, and so do later texts.
+TEST_F(Listing_, ATextThatAlwaysChangesDoesNotKeepTheLinkFromBeingSent) {
+    Start();
+    int links = 0, newest_text = 0;
+    size_t seen = tp.out.size();
+    for (int i = 0; i < 30; i++) {
+        std::string info = std::to_string(i);
+        ASSERT_EQ(Set(Listing("g", info.c_str(), kUrl)), VNET_OK);
+        clk.now += 1000;
+        vnet_poll(v);
+        for (; seen < tp.out.size(); seen++) {
+            const Bytes &f = tp.out[seen];
+            if (!IsListingFrame(f)) continue;
+            uint16_t rev = (uint16_t)((f[1] << 8) | f[2]);
+            if (f[0] == RELAY_T_ROOM_LINK) links++;
+            if (f[0] == RELAY_T_ROOM_INFO) newest_text = std::stoi(std::string(f.begin() + 5, f.end()));
+            tp.in.push_back(Ack(rev, f[0]));  // the relay's answer, for the next poll
+        }
+        tp.in.push_back(B({RELAY_T_KEEPALIVE}));
+    }
+    EXPECT_GE(links, 5);
+    EXPECT_GE(newest_text, 25);
 }
 
 TEST_F(Listing_, AttemptsAreCountedPerSendNotByTime) {
@@ -488,10 +595,10 @@ TEST_F(Listing_, AChangeWhileOneIsOnItsWay) {
     EXPECT_EQ(Poll(1000), V{ListingFrame(1, 0x01, 0, "a")});
     EXPECT_EQ(Poll(1000), V{ListingFrame(1, 0x01, 0, "a")});
     EXPECT_EQ(Answer(Ack(1, RELAY_T_LISTING)), V{ListingFrame(2, 0x01, 0, "b")});
-    // Known now: a newer one takes its place after 2 s, and the old answer is ignored.
+    // Known now, and still a newer one waits for the answer to this one.
     ASSERT_EQ(Set(Listing("c")), VNET_OK);
-    EXPECT_EQ(Poll(2000), V{ListingFrame(3, 0x01, 0, "c")});
-    EXPECT_EQ(Answer(Ack(2, RELAY_T_LISTING)), V{});
+    EXPECT_EQ(Poll(2000), V{ListingFrame(2, 0x01, 0, "b")});
+    EXPECT_EQ(Answer(Ack(2, RELAY_T_LISTING)), V{ListingFrame(3, 0x01, 0, "c")});
     EXPECT_EQ(State(), VNET_LISTING_PENDING);
     Answer(Ack(3, RELAY_T_LISTING));
     EXPECT_EQ(State(), VNET_LISTING_LISTED);
@@ -523,7 +630,7 @@ TEST_F(Listing_, TakingTheRoomOff) {
     ASSERT_EQ(Set(off), VNET_OK);
     EXPECT_EQ(State(), VNET_LISTING_PENDING);
     Bytes gone = ListingFrame(2, 0, 0, "");
-    EXPECT_EQ(Poll(2000), V{gone});
+    EXPECT_EQ(Poll(), V{gone});
     EXPECT_EQ(Poll(2000), V{gone});  // until it is answered
     EXPECT_EQ(Answer(Ack(2, RELAY_T_LISTING)), V{});
     EXPECT_EQ(State(), VNET_LISTING_NONE);
@@ -616,6 +723,12 @@ TEST_F(Listing_, WaitWakesForTheNextFrame) {
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     EXPECT_GE(took, 900);
     EXPECT_LT(took, 3500) << "slept until the keepalive, or the full time";
+    // Taking the room off waits for nothing: neither does vnet_wait().
+    ASSERT_EQ(vnet_set_listing(v, nullptr), VNET_OK);
+    t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(vnet_wait(v, 4000), 0);
+    took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(took, 500);
 }
 
 // A relay that does not know the frames, over UDP: it says nothing to them.

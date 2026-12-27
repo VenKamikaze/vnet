@@ -414,11 +414,18 @@ typedef struct vnet_listing {
 } vnet_listing;
 
 /* vnet_status_info.listing */
-#define VNET_LISTING_NONE        0 /* not listed */
-#define VNET_LISTING_PENDING     1 /* the relay has not yet answered everything */
+#define VNET_LISTING_NONE        0 /* not listed: the relay has confirmed it, or
+                                      nothing was ever sent */
+#define VNET_LISTING_PENDING     1 /* the relay has not yet answered everything. The
+                                      room may well be listed already, with a
+                                      change (or its removal) on its way */
 #define VNET_LISTING_LISTED      2 /* the relay has it as last asked */
-#define VNET_LISTING_UNSUPPORTED 3 /* this relay is too old, or has the page off.
-                                      Not an error: the session goes on */
+#define VNET_LISTING_UNSUPPORTED 3 /* this relay has the page off, or has not
+                                      answered: it is too old, or its answers are
+                                      being lost, and then the room may be on the
+                                      page. vnet goes on asking every 30 s and a
+                                      later answer counts. Not an error: the
+                                      session goes on */
 /* vnet_status_info.listing_refused: parts the relay does not show. */
 #define VNET_LISTING_NO_INFO 1     /* its operator turned the text off */
 #define VNET_LISTING_NO_LINK 2     /* its operator allows no links to this site */
@@ -813,11 +820,15 @@ int vnet_set_direct(vnet *v, int direct);
  * take it off (see vnet_listing above: a listed room is public). The room's
  * creator only. Call it at any time, also before the room is entered, and as
  * often as you like, e.g. every frame: the same content again does nothing, and
- * changes go out at most one every 2 s, the newest winning. Strings are copied.
- * It is sent and, if lost, repeated from vnet_poll(); vnet_status() says how far
- * it has got (`listing`, `listing_refused`). After UNSUPPORTED nothing more is
- * sent in this session.
- *   listing NULL, or `listed` 0: take the room off the page.
+ * changes go out at most one every 2 s, the newest winning, each once the relay
+ * has answered the one before. Strings are copied. It is sent and, if lost,
+ * repeated from vnet_poll(); vnet_status() says how far it has got (`listing`,
+ * `listing_refused`). Nothing more is sent in this session once the relay has
+ * said that its page is off.
+ *   listing NULL, or `listed` 0: take the room off the page. This waits for
+ * nothing: it goes at the next vnet_poll() and is repeated until the relay
+ * confirms it (PENDING, or UNSUPPORTED after 5 s without an answer, until
+ * then NONE).
  * Returns 0; VNET_EINVAL (NULL context, or a field that breaks its rules:
  * nothing changes) or VNET_ENOTSUP (a joiner, or a backend that is not a relay).
  */
