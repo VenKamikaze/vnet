@@ -41,7 +41,7 @@ Whoever has a code can join, so **listing a room makes it public**.
 ```c
 #define VNET_MAX_GAME_NAME 32    /* bytes, printable ASCII */
 #define VNET_MAX_ROOM_INFO 100   /* characters (Unicode code points), UTF-8 */
-#define VNET_MAX_JOIN_URL 256    /* bytes, {code} included as written */
+#define VNET_MAX_JOIN_URL 1024   /* bytes, {code} included as written */
 
 typedef struct vnet_listing {
     int listed;           /* 0 (the default): not on the relay's page */
@@ -52,7 +52,9 @@ typedef struct vnet_listing {
                              not counted as a player */
     const char *join_url; /* NULL, or where a browser joins this room, with
                              {code} where the room code goes:
-                             "https://play.example.org/doom/?join={code}" */
+                             "https://play.example.org/doom/?join={code}".
+                             It carries whatever else the page needs to start
+                             the same game, such as a list of mod files */
 } vnet_listing;
 
 /* The room's creator only. Can be called again at any time, e.g. at a map
@@ -73,7 +75,7 @@ int vnet_set_listing(vnet *v, const vnet_listing *listing);
 |---|---|---|---|
 | `0x08` | `LISTING` | creator | `08 rev[2] flags max_players game_len game[≤32]` |
 | `0x09` | `ROOM_INFO` | creator | `09 rev[2] len[2] text[1..400]` |
-| `0x0A` | `ROOM_LINK` | creator | `0A rev[2] len[2] url[1..256]` |
+| `0x0A` | `ROOM_LINK` | creator | `0A rev[2] len[2] url[1..1024]` |
 | `0x83` | `LISTING_ACK` | relay | `83 rev[2] which result` |
 
 - **`flags`:** bit 0 listed, bit 1 the host does not play, bit 2 a `ROOM_INFO` follows, bit 3 a `ROOM_LINK` follows. The relay ignores other bits. With bit 0 clear, the other bits are 0 and `max_players` and `game_len` are 0.
@@ -81,7 +83,7 @@ int vnet_set_listing(vnet *v, const vnet_listing *listing);
 - **`result`:** 0 done; 1 refused, the content breaks a rule; 2 turned off by the operator (the page, the text, or links to this site). A client treats any other value as 1.
 
 1. The client sends `LISTING`, at most 38 bytes (54 over UDP), which is safe with every old relay. It repeats this until the `LISTING_ACK`, five times at most, one second apart. No answer to the first `LISTING` of a session means `UNSUPPORTED`; so does result 2.
-2. **Only after that answer** does it send `ROOM_INFO` and then `ROOM_LINK`, the long ones, if there are any, each repeated the same way. A relay that knows these frames accepts control frames of up to 512 bytes for these two types, and 64 for all others as before.
+2. **Only after that answer** does it send `ROOM_INFO` and then `ROOM_LINK`, the long ones, if there are any, each repeated the same way. A relay that knows these frames accepts control frames of up to 512 bytes for `ROOM_INFO`, 1029 for `ROOM_LINK`, and 64 for all others as before. (The longest, a `ROOM_LINK` over UDP, is 1045 bytes, less than a full `DATA` frame.)
 3. `rev` goes up with each change (starting at 1; compared as a serial number, so it may wrap), and a late copy of an old one is ignored. A repeat of the current one is answered again and changes nothing. A `ROOM_INFO` or `ROOM_LINK` counts only with the `rev` of the `LISTING` that announced it.
 4. When a new `LISTING` announces a text or a link, the old one stays on the page until the new one is there, so the page does not flicker. When it announces none, the old one goes at once.
 5. Once a relay has answered, it is known to know the frames. Later changes are then repeated every 2 s for as long as the session lives, and are never `UNSUPPORTED` for want of an answer.
@@ -130,13 +132,20 @@ The game says where it can be joined, and the operator says which sites may be l
 - **The game** sends a template, `join_url`, with `{code}` exactly once. The relay puts the code in. So a link always names the room it stands next to, and the game need not know the code before it can fill in the field.
 - **The operator** names the sites: `-rooms-link-sites "https://play.example.org,https://doom.example.org:8443"`. The default is none, and then no room has a link. An entry is `scheme://host[:port]` and nothing more: `http` or `https`, no path, no wildcard. A bad entry stops the relay at start-up with a message that names it.
 - **The check** is on the text, so that there is no gap between what the relay reads and what a browser does with it:
-  - only printable ASCII, without the space and without `"`, `'`, `<`, `>`, `\`, `^`, backtick, `|`, and `{` `}` other than the `{code}`;
+  - only printable ASCII, without the space and without `"`, `<`, `>`, `\`, `^`, backtick, `|`, and `{` `}` other than the `{code}`;
   - `http://` or `https://` (upper and lower case are the same), then the host and port: everything up to the first `/`, `?` or `#`;
   - that part must be one of the operator's sites, letter for letter once lower-cased and with the scheme's default port taken off. `@` in it is refused;
   - `{code}` has to come after it.
+- **The game's own parameters** go through as they are: the relay does not decode, sort or judge them. Some games need them in the link:
+  - Quake 2's page takes `?data=URL`, up to 16 times, for paks and zips on its own site, beside `?join=CODE`;
+  - a Doom page may name PWADs, in order.
+
+  So a template can be `https://play.example.org/quake2/?data=%2Ffiles%2Fmymod.zip&data=%2Ffiles%2Fmaps.pak&join={code}`. 1024 bytes are enough for 16 files with paths of about 50 characters. A game whose list does not fit leaves `join_url` out, or names one catalogue entry for the whole set. When the files change during the session, it calls `vnet_set_listing()` again.
+- **The placeholder is plain text.** `URLSearchParams` and `encodeURIComponent` turn `{code}` into `%7Bcode%7D`, which is `VNET_EINVAL`. Build the other parameters first, then append `&join={code}`.
+- **A listed link is public.** A link to files that only the host's household may fetch (Quake 2's `data=` for registered paks) must not be listed.
 - **Refused** links are answered with result 2 if only the operator's list stands in the way, and 1 for anything else. The room is listed without a link.
 - **A full room has no link** but says "Full": when the relay has no address left in it, or the players have reached the game's `max_players`. `full` in the JSON says the same.
-- **What the check does not cover:** the rest of the address. A stranger can write any path and parameters on an allowed site. So an allowed page must not do anything harmful because of its address (such as connecting to a relay named there), which holds for every link on the web. `integration.md` has to say so to game authors, `relay/README.md` to operators.
+- **What the check does not cover:** the rest of the address. A stranger can write any path and parameters on an allowed site. So an allowed page must not do anything harmful because of its address, which holds for every link on the web: it does not connect to a relay named there, and it loads game files only from its own site or its own catalogue, never from any address in the link. `integration.md` has to say so to game authors, `relay/README.md` to operators.
 - The link has `rel="noopener noreferrer nofollow ugc"`.
 
 ## In scope
@@ -159,15 +168,15 @@ Each must fail without the change.
 
 - **Relay:** unlisted by default; not from a joiner; not with another member's token; a late `rev`; too long, broken UTF-8, control and direction characters; the player count over join, leave, timeout and `host_not_playing`; gone when the creator leaves; the rate limit; 404 with the page off.
 - **Page:** `<script>`, quotes and `&` in both fields come out as text; nothing of an unlisted room in either format; the JSON parses.
-- **Join link:** the code is in it; none without `-rooms-link-sites`; none for another site, another port, another scheme, `site.evil.example`, `site@evil.example`, `\`, control characters, `javascript:`, no or two `{code}`, `{code}` in the host; none when the room is full; a bad entry in the flag stops the relay.
+- **Join link:** the code is in it; none without `-rooms-link-sites`; none for another site, another port, another scheme, `site.evil.example`, `site@evil.example`, `\`, control characters, `javascript:`, no or two `{code}`, `{code}` in the host; none when the room is full; a bad entry in the flag stops the relay. 1024 bytes pass on every transport and 1025 on none. Repeated parameters, `%20`, `&`, commas and an apostrophe reach the browser unchanged and in order, in the page and in the JSON.
 - **Client:** each limit; a lost frame and a lost answer; a change while one is on its way; a new session lists the room again.
 - **Old and new together:** the new client on the relay of `v0.5.0` over UDP, WebSocket and **WebTransport** stays in its room and reports `UNSUPPORTED`; an old client on the new relay works and is not listed.
-- **Browser:** a page hosts a listed room, and `/rooms` shows it in Chromium and Firefox. A second page **clicks Join there**, lands in the same room and exchanges datagrams with the host.
+- **Browser:** a page hosts a listed room, and `/rooms` shows it in Chromium and Firefox. A second page **clicks Join there**, lands in the same room and exchanges datagrams with the host. The link carries two file names of the game's own, which arrive unchanged.
 
 ## Acceptance criteria
 
 - With `-rooms`, a listed room is on the page within 3 s with its game, text and players, and the count is right within 3 s of a join or leave.
-- A visitor who clicks Join on the page is in the game's room, without typing the code.
+- A visitor who clicks Join on the page is in the game's room, without typing the code, and the page has every parameter the host's game put in the link.
 - Without `-rooms`, or without the game asking, nothing about a room can be seen anywhere.
 - All existing tests pass unchanged, and protocol version 1 keeps every existing frame.
 
@@ -182,9 +191,11 @@ Settled by the user on 27 Dec 2026. Don't reopen them inside the brief; if one t
 5. **The page is off by default at the relay.**
 6. **100 characters, not bytes**, so that every language gets the same room.
 7. **The join link comes from the game, and only to sites the operator allows** (design 7). Rejected: the operator sets one address per game (`-rooms-link "UT2004=https://…"`), which needs relay set-up for every game; and any address the game sends, which would let a stranger's room lead visitors anywhere.
+8. **Links carry the game's own parameters**, such as PWADs or paks (asked for by the user on 27 Dec 2026), so they can be 1024 bytes long.
 
 ## Follow-ups
 
 1. **UT2004:** a "Show this game on the relay's page" checkbox, off by default, and a text field for the info on the host page. It is step 5 of that repository's `doco/01-vnet-rooms.md`.
 2. **A list in a game's own menu**, from `/rooms.json`.
-3. **Doom Legacy in the browser** already joins with `?join=CODE`, so its `join_url` is its own address with `?join={code}`.
+3. **Doom Legacy in the browser** joins with `?join=CODE`. Its page has no parameter for PWADs yet (5 Dec 2026): a joiner gets them from the host during the join. If it gets one, its `join_url` names them.
+4. **Quake 2 in the browser** joins with `?join=CODE` and takes `?data=URL`. Its `join_url` has to name the public files the room needs, and leave out registered ones.
