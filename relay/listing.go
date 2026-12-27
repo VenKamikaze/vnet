@@ -10,6 +10,7 @@ package relay
 import (
 	"encoding/binary"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -142,10 +143,21 @@ func splitLink(s string) (scheme, authority, rest string, ok bool) {
 	return "", "", "", false
 }
 
+// ipv6 parses the text between the brackets of a URL's host.
+func ipv6(s string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(s)
+	return ip, err == nil && ip.Is6() && ip.Zone() == ""
+}
+
 // canonicalOrigin is "scheme://authority" lower-cased, without the scheme's
-// default port. authority is ASCII.
+// default port, an IPv6 address in its short form. authority is ASCII.
 func canonicalOrigin(scheme, authority string) string {
 	a := strings.ToLower(authority)
+	if end := strings.IndexByte(a, ']'); strings.HasPrefix(a, "[") && end > 0 {
+		if ip, ok := ipv6(a[1:end]); ok {
+			a = "[" + ip.String() + "]" + a[end+1:]
+		}
+	}
 	if scheme == "http" {
 		a = strings.TrimSuffix(a, ":80")
 	} else {
@@ -227,7 +239,7 @@ func parseLinkSite(s string) (string, error) {
 			}
 			port, hasPort = port[1:], true
 		}
-		if host == "" || strings.Trim(host, "0123456789abcdefABCDEF:.") != "" {
+		if _, ok := ipv6(host); !ok {
 			return bad("not an IPv6 address")
 		}
 	} else {
@@ -239,6 +251,12 @@ func parseLinkSite(s string) (string, error) {
 		}
 		if strings.Trim(host, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_") != "" {
 			return bad("not a host name (no wildcards; an international name goes in its xn-- form)")
+		}
+		// Every label has something in it; a full stop may end the name.
+		for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+			if label == "" {
+				return bad("an empty part in the host name")
+			}
 		}
 	}
 	if hasPort {

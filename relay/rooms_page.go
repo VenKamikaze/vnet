@@ -3,8 +3,9 @@
 package relay
 
 // The room page: /rooms (HTML, no scripts) and /rooms.json. Both are made from
-// one snapshot that is at most roomsSnapshotAge old, so that many visitors cost
-// no more than one. Everything a room says about itself comes from strangers:
+// one snapshot that is at most roomsSnapshotAge old, and the finished answers
+// are kept with it: all rooms, and each game asked for that has a room. So many
+// visitors cost no more than one. Everything a room says about itself comes from strangers:
 // it is only ever text here, escaped by html/template.
 
 import (
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +27,9 @@ const (
 	roomsSnapshotAge = 2 * time.Second
 	roomsPageMax     = 500 // rooms in one answer
 	roomsRefreshS    = 10
+	// The longest one answer may take to be written: a reader that does not
+	// read must not hold on to it.
+	roomsWriteTimeout = 10 * time.Second
 )
 
 // listedRoom is one room of the page. It is what /rooms.json says.
@@ -41,22 +46,58 @@ type listedRoom struct {
 	created time.Time
 }
 
-// listCache holds the snapshot. rooms is replaced, never changed.
+// listCache holds the current snapshot.
 type listCache struct {
-	mu    sync.Mutex
-	built time.Time
-	rooms []listedRoom // every listed room, in the page's order
+	mu      sync.Mutex
+	snap    *roomsSnapshot
+	renders atomic.Uint64 // answers made (for the tests)
 }
 
-// listedRooms returns the snapshot, making a new one if it is too old.
-func (h *Hub) listedRooms(now time.Time) []listedRoom {
+// roomsSnapshot is the rooms as they were at one moment, with the answers made
+// from them. Replacing it frees both.
+type roomsSnapshot struct {
+	built time.Time
+	rooms []listedRoom // every listed room, in the page's order; never changed
+
+	mu    sync.Mutex
+	pages map[roomsKey]*roomsPage
+}
+
+// roomsKey names a kept answer: the form, and the game in lower case ("" all).
+type roomsKey struct {
+	json bool
+	game string
+}
+
+type roomsPage struct {
+	once sync.Once
+	body []byte
+	err  error
+}
+
+// roomsNow returns the snapshot, making a new one if it is too old.
+func (h *Hub) roomsNow(now time.Time) *roomsSnapshot {
 	h.list.mu.Lock()
 	defer h.list.mu.Unlock()
-	if h.list.built.IsZero() || now.Sub(h.list.built) >= roomsSnapshotAge || now.Before(h.list.built) {
-		h.list.rooms = h.collectRooms(now)
-		h.list.built = now
+	if s := h.list.snap; s != nil && now.Sub(s.built) < roomsSnapshotAge && !now.Before(s.built) {
+		return s
 	}
-	return h.list.rooms
+	h.list.snap = &roomsSnapshot{built: now, rooms: h.collectRooms(now), pages: map[roomsKey]*roomsPage{}}
+	return h.list.snap
+}
+
+// answer returns the kept answer for key, having it made if this is the first
+// to ask. Others who ask meanwhile wait for it. No lock of the hub's is held.
+func (s *roomsSnapshot) answer(key roomsKey, render func() ([]byte, error)) ([]byte, error) {
+	s.mu.Lock()
+	p := s.pages[key]
+	if p == nil {
+		p = &roomsPage{}
+		s.pages[key] = p
+	}
+	s.mu.Unlock()
+	p.once.Do(func() { p.body, p.err = render() })
+	return p.body, p.err
 }
 
 func (h *Hub) collectRooms(now time.Time) []listedRoom {
@@ -95,24 +136,43 @@ func (h *Hub) collectRooms(now time.Time) []listedRoom {
 	return rooms
 }
 
-// selectRooms keeps one game's rooms (any case; "" keeps all), at most
-// roomsPageMax of them.
+// ofGame reports whether a room is one of those asked for: game "" asks for
+// all, and any other that is no game's name for none. (EqualFold alone would
+// match the Kelvin sign with "k".)
+func ofGame(r *listedRoom, game string) bool {
+	return game == "" || validGameName([]byte(game)) && strings.EqualFold(r.Game, game)
+}
+
+// selectRooms keeps one game's rooms, in any case, at most roomsPageMax of them.
 func selectRooms(all []listedRoom, game string) []listedRoom {
 	out := []listedRoom{}
-	for _, r := range all {
+	for i := range all {
 		if len(out) == roomsPageMax {
 			break
 		}
-		if game == "" || strings.EqualFold(r.Game, game) {
-			out = append(out, r)
+		if ofGame(&all[i], game) {
+			out = append(out, all[i])
 		}
 	}
 	return out
 }
 
-// roomsRequest does what both forms of the page share: the method, the
-// address's rate limit and the headers. It returns the rooms to show.
-func (s *Server) roomsRequest(w http.ResponseWriter, r *http.Request) ([]listedRoom, string, bool) {
+// boundWrite gives a response roomsWriteTimeout to be written. The deadline is
+// the connection's; net/http takes it off again once it has flushed the response,
+// so the next request, or a WebSocket, does not inherit it (there is a test).
+func (s *Server) boundWrite(serve http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// A writer without deadlines (a test's recorder) is just served.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.roomsWriteTimeout))
+		serve(w, r)
+	}
+}
+
+// serveRoomsAs does what both forms of the page share: the method, the address's
+// rate limit, the headers, and keeping the answer. render makes it from the
+// rooms asked for.
+func (s *Server) serveRoomsAs(w http.ResponseWriter, r *http.Request, isJSON bool, contentType string,
+	render func(rooms []listedRoom, game string) ([]byte, error)) {
 	h := s.hub
 	hdr := w.Header()
 	hdr.Set("X-Content-Type-Options", "nosniff")
@@ -123,7 +183,7 @@ func (s *Server) roomsRequest(w http.ResponseWriter, r *http.Request) ([]listedR
 		hdr.Set("Allow", "GET, HEAD")
 		hdr.Set("Cache-Control", "no-store")
 		http.Error(w, "GET or HEAD only", http.StatusMethodNotAllowed)
-		return nil, "", false
+		return
 	}
 	now := h.now()
 	if !h.ips.allowPage(s.clientIP(r), now) {
@@ -132,22 +192,50 @@ func (s *Server) roomsRequest(w http.ResponseWriter, r *http.Request) ([]listedR
 		wait := int(1/s.cfg.RoomsPerSec) + 1
 		hdr.Set("Retry-After", strconv.Itoa(wait))
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
-		return nil, "", false
+		return
 	}
 	game := r.URL.Query().Get("game")
-	return selectRooms(h.listedRooms(now), game), game, true
+	snap := h.roomsNow(now)
+	makeIt := func() ([]byte, error) {
+		h.list.renders.Add(1)
+		return render(selectRooms(snap.rooms, game), game)
+	}
+	// Kept: all rooms, and a game that has one. A name that matches nothing
+	// costs little to answer, and there is no end of them.
+	var body []byte
+	var err error
+	keep := game == ""
+	for i := 0; !keep && i < len(snap.rooms); i++ {
+		keep = ofGame(&snap.rooms[i], game)
+	}
+	if keep {
+		body, err = snap.answer(roomsKey{isJSON, strings.ToLower(game)}, makeIt)
+	} else {
+		body, err = makeIt()
+	}
+	if err != nil {
+		s.cfg.Logf("rooms page: %v", err)
+		hdr.Set("Cache-Control", "no-store")
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	hdr.Set("Content-Type", contentType)
+	hdr.Set("Content-Length", strconv.Itoa(len(body)))
+	if !isJSON {
+		hdr.Set("Content-Security-Policy", roomsCSP)
+	}
+	_, _ = w.Write(body) // nothing is written for HEAD
 }
 
 func (s *Server) serveRoomsJSON(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	rooms, _, ok := s.roomsRequest(w, r)
-	if !ok {
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(struct {
-		Rooms []listedRoom `json:"rooms"`
-	}{rooms})
+	s.serveRoomsAs(w, r, true, "application/json; charset=utf-8", func(rooms []listedRoom, _ string) ([]byte, error) {
+		var b bytes.Buffer
+		err := json.NewEncoder(&b).Encode(struct {
+			Rooms []listedRoom `json:"rooms"`
+		}{rooms})
+		return b.Bytes(), err
+	})
 }
 
 // No comments in here: html/template drops them, and the policy's hash is of
@@ -166,6 +254,9 @@ th,td{padding:.6rem .75rem;text-align:left;vertical-align:top;border-bottom:1px 
 th{font-size:.8rem;font-weight:600;color:var(--dim)}
 .game{overflow-wrap:break-word}
 .info{overflow-wrap:anywhere}
+.game bdi,.info bdi{display:block;overflow:hidden}
+@media not all and (max-width:40rem){.game{overflow-wrap:anywhere}td.info{min-width:12rem}}
+table+p{margin-top:1rem}
 .n,.join{white-space:nowrap}
 .n{font-variant-numeric:tabular-nums}
 .code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.08em;white-space:nowrap}
@@ -242,10 +333,10 @@ func hrefAttr(link string) template.HTMLAttr {
 }
 
 func (s *Server) serveRooms(w http.ResponseWriter, r *http.Request) {
-	rooms, game, ok := s.roomsRequest(w, r)
-	if !ok {
-		return
-	}
+	s.serveRoomsAs(w, r, false, "text/html; charset=utf-8", renderRooms)
+}
+
+func renderRooms(rooms []listedRoom, game string) ([]byte, error) {
 	data := struct {
 		Refresh  int
 		Filtered bool
@@ -262,12 +353,6 @@ func (s *Server) serveRooms(w http.ResponseWriter, r *http.Request) {
 		data.Rooms = append(data.Rooms, roomsRow{room, hrefAttr(room.JoinURL)})
 	}
 	var b bytes.Buffer
-	if err := roomsTemplate.Execute(&b, data); err != nil {
-		s.cfg.Logf("rooms page: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", roomsCSP)
-	_, _ = w.Write(b.Bytes())
+	err := roomsTemplate.Execute(&b, data)
+	return b.Bytes(), err
 }

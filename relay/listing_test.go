@@ -3,18 +3,22 @@
 package relay
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -588,14 +592,16 @@ func TestLinkSiteEntries(t *testing.T) {
 		"https://user@a.example", "https://a.example:0", "https://a.example:65536", "https://a.example:x",
 		"https://a.example:", "https://a.example:0443", "https://a b.example", "https://ü.example",
 		"https://a.example,https://b.example", "https://[::1", "https://[]", "https://[::1]x", "https://{code}",
-		"https://:443"} {
+		"https://:443", "http://[:]", "http://[1]", "http://[...]", "http://[1.2.3.4]", "http://[fe80::1%25eth0]",
+		"https://.", "https://..", "https://.a.example", "https://a..b", "https://a.example..", "http://[::1]:"} {
 		_, err := New(Config{Rooms: true, RoomLinkSites: []string{"https://fine.example", bad}})
 		if err == nil || !strings.Contains(err.Error(), `"`+bad+`"`) && bad != "https://ü.example" {
 			t.Errorf("%q: error %v, want one that names it", bad, err)
 		}
 	}
 	for _, good := range []string{"https://a.example", "http://localhost:8080", "http://127.0.0.1", "https://[::1]:8443",
-		"HTTP://A.EXAMPLE:65535", "https://xn--bcher-kva.example"} {
+		"HTTP://A.EXAMPLE:65535", "https://xn--bcher-kva.example", "https://a.example.", "http://[::]",
+		"http://[2001:DB8:0:0:0:0:0:1]:80"} {
 		if _, err := New(Config{RoomLinkSites: []string{good}}); err != nil {
 			t.Errorf("%q: %v", good, err)
 		}
@@ -1052,5 +1058,227 @@ func TestJoinLinkKeepsTheGamesParameters(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An IPv6 address is one site however it is written, by the operator or in the
+// link; the page has its short form.
+func TestJoinLinkIPv6SiteInAnyForm(t *testing.T) {
+	th := newTestHub(t, withRooms("http://[2001:DB8:0:0:0:0:0:1]:80"))
+	host := th.mustCreate(ap("192.0.2.1", 1), 1)
+	host.mustSay(TypeListing, listingBody(1, listListed|listHasLink, 0, "G"), listDone)
+	host.mustSay(TypeRoomLink, partBody(1, "http://[2001:db8::0001]/?j={code}"), listDone)
+	if got, want := th.one().JoinURL, "http://[2001:db8::1]/?j="+host.room.code; got != want {
+		t.Fatalf("%q, want %q", got, want)
+	}
+}
+
+func TestPartsNoLongerAnnouncedGoAtOnce(t *testing.T) {
+	th := newTestHub(t, withRooms("https://a.example"))
+	host := th.mustCreate(ap("192.0.2.1", 1), 1)
+	host.mustSay(TypeListing, listingBody(1, listListed|listHasInfo|listHasLink, 0, "G"), listDone)
+	host.mustSay(TypeRoomInfo, partBody(1, "text"), listDone)
+	host.mustSay(TypeRoomLink, partBody(1, "https://a.example/?j={code}"), listDone)
+	if r := th.one(); r.Info == "" || r.JoinURL == "" {
+		t.Fatalf("%+v", r)
+	}
+	host.mustSay(TypeListing, listingBody(2, listListed, 0, "G"), listDone)
+	if r := th.one(); r.Info != "" || r.JoinURL != "" {
+		t.Fatalf("still there: %+v", r)
+	}
+}
+
+func TestGameFilterMatchesOnlyGameNames(t *testing.T) {
+	th := newTestHub(t, withRooms())
+	th.mustCreate(ap("192.0.2.1", 1), 1).mustSay(TypeListing, listingBody(1, listListed, 0, "kilo"), listDone)
+	if r := th.listed("?game=KILO"); len(r) != 1 {
+		t.Fatalf("%+v", r)
+	}
+	// The Kelvin sign folds to "k" in Unicode.
+	if r := th.listed("?game=%E2%84%AAilo"); len(r) != 0 {
+		t.Fatalf("matched: %+v", r)
+	}
+	if _, body := th.page("/rooms?game=%E2%84%AAilo"); strings.Contains(body, "<table>") {
+		t.Fatal("the page matched it")
+	}
+}
+
+func TestRoomsAnswersAreKeptAndMadeOnce(t *testing.T) {
+	th := newTestHub(t, func(c *Config) { withRooms()(c); c.RoomsPerSec, c.RoomsBurst = 1e9, 1e9 })
+	host := th.mustCreate(ap("192.0.2.1", 1), 1)
+	host.mustSay(TypeListing, listingBody(1, listListed, 0, "Doom"), listDone)
+	th.clock.Advance(roomsSnapshotAge)
+	get := func(path string) string {
+		_, body := th.pageNow(path, "198.51.100.1:1", "GET")
+		return body
+	}
+	made := func() uint64 { return th.h.list.renders.Load() }
+
+	var wg sync.WaitGroup
+	bodies := make([]string, 50)
+	for i := range bodies {
+		wg.Add(1)
+		go func() { defer wg.Done(); bodies[i] = get("/rooms") }()
+	}
+	wg.Wait()
+	if n := made(); n != 1 {
+		t.Fatalf("50 askers at once, %d answers made", n)
+	}
+	for _, b := range bodies {
+		if b != bodies[0] || !strings.Contains(b, "<bdi>Doom</bdi>") {
+			t.Fatalf("answers differ, or the room is missing:\n%s", b)
+		}
+	}
+	get("/rooms.json")
+	get("/rooms.json")
+	if n := made(); n != 2 {
+		t.Fatalf("%d, want the JSON once", n)
+	}
+	// A game with a room: one answer for every way of writing it, with the
+	// game's own spelling.
+	a, b := get("/rooms?game=dOOM"), get("/rooms?game=DOOM")
+	if made() != 3 || a != b || !strings.Contains(a, "Only <bdi>Doom</bdi>") {
+		t.Fatalf("%d answers for two spellings:\n%s", made(), a)
+	}
+	// A HEAD uses the same bytes and says how long they are.
+	w, _ := th.pageNow("/rooms?game=doom", "198.51.100.1:1", "HEAD")
+	if made() != 3 || w.Header().Get("Content-Length") != strconv.Itoa(len(a)) {
+		t.Fatalf("HEAD: %d made, Content-Length %q for %d", made(), w.Header().Get("Content-Length"), len(a))
+	}
+	// Names that match nothing are answered and not kept.
+	kept := len(th.h.list.snap.pages)
+	for i := range 20 {
+		if body := get("/rooms?game=nothing" + strconv.Itoa(i)); !strings.Contains(body, "nothing"+strconv.Itoa(i)) {
+			t.Fatal(body)
+		}
+	}
+	get("/rooms.json?game=%E2%84%AA")
+	if len(th.h.list.snap.pages) != kept {
+		t.Fatalf("%d answers kept, had %d", len(th.h.list.snap.pages), kept)
+	}
+	// The same bytes until the snapshot is old, then new ones, and the old are let go.
+	host.mustSay(TypeListing, listingBody(2, listListed, 7, "Doom"), listDone)
+	th.clock.Advance(roomsSnapshotAge - time.Millisecond)
+	if get("/rooms") != bodies[0] {
+		t.Fatal("changed within 2 s")
+	}
+	old := th.h.list.snap
+	th.clock.Advance(time.Millisecond)
+	if get("/rooms") == bodies[0] || th.h.list.snap == old || len(th.h.list.snap.pages) != 1 {
+		t.Fatal("not made afresh")
+	}
+}
+
+// roomsServer is a relay with 500 listed rooms on a real HTTP server.
+func roomsServer(t *testing.T, timeout time.Duration, ln net.Listener, state func(net.Conn, http.ConnState)) (*httptest.Server, *Server) {
+	t.Helper()
+	srv, err := New(Config{Rooms: true, RoomsPerSec: 1e9, RoomsBurst: 1e9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.roomsWriteTimeout = timeout
+	ts := httptest.NewUnstartedServer(srv.Handler())
+	if ln != nil {
+		ts.Listener.Close()
+		ts.Listener = ln
+	}
+	ts.Config.ConnState = state
+	ts.Start()
+	t.Cleanup(func() { ts.Close(); srv.Close() })
+	return ts, srv
+}
+
+type pipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+// A visitor that asks for the page and does not read it is let go.
+func TestRoomsWriteIsBounded(t *testing.T) {
+	for _, path := range []string{"/rooms", "/rooms.json"} {
+		// net.Pipe holds nothing: the write blocks until it is read.
+		ln := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+		closed := make(chan struct{}, 1)
+		roomsServer(t, 200*time.Millisecond, ln, func(_ net.Conn, s http.ConnState) {
+			if s == http.StateClosed {
+				closed <- struct{}{}
+			}
+		})
+		client, server := net.Pipe()
+		defer client.Close()
+		ln.conns <- server
+		if _, err := io.WriteString(client, "GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: still writing to a reader that does not read", path)
+		}
+	}
+}
+
+// The deadline is the connection's: it must be gone when the next request, or a
+// WebSocket, uses it.
+func TestRoomsWriteDeadlineDoesNotOutliveTheRequest(t *testing.T) {
+	for _, path := range []string{"/rooms", "/rooms.json"} {
+		for _, next := range []string{"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+			"GET /vnet HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+				"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"} {
+			ts, _ := roomsServer(t, 100*time.Millisecond, nil, nil)
+			c, err := net.Dial("tcp", ts.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			r := bufio.NewReader(c)
+			ask := func(req string, want int) *http.Response {
+				t.Helper()
+				if _, err := io.WriteString(c, req); err != nil {
+					t.Fatal(err)
+				}
+				res, err := http.ReadResponse(r, nil)
+				if err != nil {
+					t.Fatalf("after %s, %.20q: %v", path, req, err)
+				}
+				if res.StatusCode != want {
+					t.Fatalf("%.20q: %d", req, res.StatusCode)
+				}
+				return res
+			}
+			res := ask("GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n", 200)
+			_, _ = io.Copy(io.Discard, res.Body)
+			time.Sleep(250 * time.Millisecond)
+			if strings.Contains(next, "websocket") {
+				ask(next, 101)
+				// A CREATE_ROOM, masked with zeros, is answered with a ROOM.
+				frame := append([]byte{0x82, 0x80 | 10, 0, 0, 0, 0}, TypeCreate, ProtocolVersion, 1, 2, 3, 4, 5, 6, 7, 8)
+				if _, err := c.Write(frame); err != nil {
+					t.Fatal(err)
+				}
+				var head [3]byte
+				if _, err := io.ReadFull(r, head[:]); err != nil || head[2] != TypeRoom {
+					t.Fatalf("after %s: no ROOM over the WebSocket: % x, %v", path, head, err)
+				}
+			} else {
+				res = ask(next, 200)
+				if b, err := io.ReadAll(res.Body); err != nil || string(b) != "ok\n" {
+					t.Fatalf("%q %v", b, err)
+				}
+			}
+		}
 	}
 }

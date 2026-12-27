@@ -30,6 +30,8 @@ type Server struct {
 	wg   sync.WaitGroup
 	stop chan struct{}
 	once sync.Once
+
+	roomsWriteTimeout time.Duration // for one answer of the room list
 }
 
 // New validates cfg and returns a server that is not yet listening.
@@ -38,7 +40,8 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, hub: newHub(cfg), stop: make(chan struct{})}
+	s := &Server{cfg: cfg, hub: newHub(cfg), stop: make(chan struct{}),
+		roomsWriteTimeout: roomsWriteTimeout}
 	return s, nil
 }
 
@@ -104,8 +107,8 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	if s.cfg.Rooms {
-		mux.HandleFunc("/rooms", s.serveRooms)
-		mux.HandleFunc("/rooms.json", s.serveRoomsJSON)
+		mux.HandleFunc("/rooms", s.boundWrite(s.serveRooms))
+		mux.HandleFunc("/rooms.json", s.boundWrite(s.serveRoomsJSON))
 	}
 	return mux
 }
