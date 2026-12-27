@@ -225,7 +225,7 @@ If the mods or the map change during the session, call `vnet_set_listing()` agai
 - treat names, maps and numbers as input: check them, and never put them into the page as HTML;
 - do not take the relay from the address. A stranger's room could then send your players to a relay of theirs. (`examples/shell.html` does, because it is a test page.)
 
-The relay checks only the form of the link and its site; the parameters are passed on byte for byte.
+The relay checks only the form of the link and its site; the parameters are passed on byte for byte. A browser may still write one differently in its address bar (an apostrophe in the query becomes `%27`), so read them decoded, with `URLSearchParams`: decoded, they are unchanged.
 
 ## Setup details
 

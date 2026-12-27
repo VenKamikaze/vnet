@@ -3,19 +3,25 @@
 // Browser test for the room list (doco/17-room-list.md): a page running the
 // Emscripten relay_peer creates a listed room, the relay's /rooms page shows it,
 // and a second page clicks Join there and exchanges datagrams with the first.
-// Also: the new client against the relay of vnet 0.5.0, which knows nothing of
-// listing, and the 0.5.0 client against the new relay.
+// Also, for each released version given: the new client against its relay, which
+// knows nothing of listing; its client against the new relay; and, if it was
+// built for the browser, its page on a direct path to a new one that lists its
+// room.
 //
 //   node rooms_browser.test.js --relay-bin PATH --peer-bin PATH --web-dir DIR
-//        [--old-relay-bin PATH --old-peer-bin PATH] [--browser chromium|firefox]
+//        [--old NAME=DIR[,NAME=DIR]] [--browser chromium|firefox]
+//
+// Each DIR holds that version's vnet-relay and relay_peer, and maybe wasm/.
 'use strict';
 const http = require('http');
 const { arg, COUNT, RELAY_BIN, PEER_BIN, check, failureCount, withTimeout, launchBrowser, startRelay, getJSON,
   startPeer, serveWeb, openPeerPage, pageResult, pageRoom } = require('./harness');
 
 const BROWSER = arg('browser', 'chromium');
-const OLD_RELAY_BIN = arg('old-relay-bin');
-const OLD_PEER_BIN = arg('old-peer-bin');
+const OLD = arg('old', '').split(',').filter(Boolean).map((s) => {
+  const [name, dir] = s.split('=');
+  return { name, relayBin: `${dir}/vnet-relay`, peerBin: `${dir}/relay_peer`, webDir: `${dir}/wasm` };
+});
 
 // Text a stranger could put on the page. It must arrive as text.
 const HOSTILE = '<img src=x onerror="window.__xss=1"> \'&amp;\' <script>__xss=2</script>';
@@ -23,7 +29,7 @@ const FILES = ['doom2.wad', "Bob's maps.wad"];
 
 const children = [];
 process.on('exit', () => children.forEach((c) => c.kill('SIGTERM')));
-setTimeout(() => { console.error('ERROR: watchdog: still running after 4 minutes'); process.exit(1); }, 4 * 60000).unref();
+setTimeout(() => { console.error('ERROR: watchdog: still running after 8 minutes'); process.exit(1); }, 8 * 60000).unref();
 
 async function relayWith(args) {
   const r = await startRelay(args);
@@ -179,9 +185,9 @@ async function layout(browser, relay, webOrigin) {
 }
 
 // The new client on the old relay: it stays in its room and says UNSUPPORTED.
-async function oldRelay(browser, webOrigin) {
-  console.log(`${BROWSER}: the relay of vnet 0.5.0`);
-  const relay = await startRelayOld(['-wt', '127.0.0.1:0', '-dev-cert']);
+async function oldRelay(browser, webOrigin, old) {
+  console.log(`${BROWSER}: the relay of vnet ${old.name}`);
+  const relay = await startRelayOld(old, ['-wt', '127.0.0.1:0', '-dev-cert']);
   const listArgs = ['--list', 'Doom', '--info', 'x', '--join-url', 'https://a.example/?j={code}'];
 
   const native = startPeer(relay.udp, null, listArgs);
@@ -217,10 +223,10 @@ async function oldRelay(browser, webOrigin) {
 }
 
 // startRelay() of the harness, with the old program.
-async function startRelayOld(args) {
+async function startRelayOld(old, args) {
   const { spawn } = require('child_process');
   const readline = require('readline');
-  const child = spawn(OLD_RELAY_BIN, ['-udp', '127.0.0.1:0', '-http', '127.0.0.1:0', '-stats', '127.0.0.1:0', ...args],
+  const child = spawn(old.relayBin, ['-udp', '127.0.0.1:0', '-http', '127.0.0.1:0', '-stats', '127.0.0.1:0', ...args],
     { stdio: ['ignore', 'pipe', 'inherit'], env: { PATH: process.env.PATH } });
   children.push(child);
   return withTimeout(new Promise((resolve, reject) => {
@@ -236,12 +242,12 @@ const statusOf = (hostport, p) => new Promise((resolve, reject) => {
   http.get(`http://${hostport}${p}`, (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject);
 });
 
-// The 0.5.0 client on the new relay works as before and is not listed.
-async function oldClient(relay) {
-  console.log('the client of vnet 0.5.0 on the new relay');
+// The old client on the new relay works as before and is not listed.
+async function oldClient(relay, old) {
+  console.log(`the client of vnet ${old.name} on the new relay`);
   const run = (room) => {
     const { spawn } = require('child_process');
-    const p = spawn(OLD_PEER_BIN, ['--relay', relay.udp, '--count', String(COUNT), ...(room ? ['--room', room] : [])],
+    const p = spawn(old.peerBin, ['--relay', relay.udp, '--count', String(COUNT), ...(room ? ['--room', room] : [])],
       { stdio: ['ignore', 'pipe', 'inherit'] });
     children.push(p);
     let out = '';
@@ -261,6 +267,29 @@ async function oldClient(relay) {
   check(before.rooms.every((r) => r.code !== code), 'which is not listed');
 }
 
+// A page of the old version and a new one that lists its room, both with direct
+// paths on, still find each other.
+async function oldDirect(browser, relay, webOrigin, old) {
+  console.log(`${BROWSER}: a direct path between vnet ${old.name} and a listed room`);
+  const oldWeb = await serveWeb(old.webDir);
+  const url = `ws://${relay.http}/vnet`;
+  // No STUN server: two pages on this machine need none.
+  const extra = { backend: 'ws', direct: '1', stun: 'none', timeout: '60000' };
+  const host = await openPeerPage(browser, webOrigin, url, null, { ...extra, list: 'Direct' });
+  const { code } = await pageRoom(host);
+  check(await logLine(host, /^LISTING listed/) === 'LISTING listed refused=0', 'the new host is listed');
+  const guest = await openPeerPage(browser, `http://127.0.0.1:${oldWeb.address().port}`, url, code, extra);
+  const [rh, rg] = await Promise.all([pageResult(host), pageResult(guest)]);
+  check(rh.ok && rg.ok && rh.received === COUNT && rg.received === COUNT,
+    `${COUNT} datagrams each way ` + JSON.stringify([rh, rg]));
+  check(rh.direct_sent >= COUNT && rg.direct_sent >= COUNT && rh.direct_received > 0 && rg.direct_received > 0,
+    'all the numbered ones went directly');
+  check(host.errors.length === 0 && guest.errors.length === 0, 'no page errors ' + host.errors.concat(guest.errors));
+  await host.ctx.close();
+  await guest.ctx.close();
+  oldWeb.close();
+}
+
 async function main() {
   const web = await serveWeb();
   const webOrigin = `http://127.0.0.1:${web.address().port}`;
@@ -270,9 +299,12 @@ async function main() {
     await joinFromTheList(browser, relay, webOrigin);
     await longest(browser, relay, webOrigin);
     await layout(browser, relay, webOrigin);
-    if (OLD_PEER_BIN) await oldClient(relay);
+    for (const old of OLD) {
+      await oldClient(relay, old);
+      if (require('fs').existsSync(`${old.webDir}/relay_peer.html`)) await oldDirect(browser, relay, webOrigin, old);
+    }
     check(await statusOf((await relayWith([])).http, '/rooms') === 404, 'without -rooms there is no page');
-    if (OLD_RELAY_BIN) await oldRelay(browser, webOrigin);
+    for (const old of OLD) await oldRelay(browser, webOrigin, old);
   } finally {
     await browser.close();
     web.close();

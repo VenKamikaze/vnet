@@ -88,12 +88,12 @@ function startPeer(relayUdp, room, extraArgs = []) {
 
 // ---- static files for the Emscripten output
 
-function serveWeb() {
+function serveWeb(dir = WEB_DIR) {
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };
   const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
-    const f = path.join(WEB_DIR, path.normalize(u.pathname).replace(/^(\.\.[/\\])+/, ''));
-    if (!f.startsWith(path.resolve(WEB_DIR)) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) {
+    const f = path.join(dir, path.normalize(u.pathname).replace(/^(\.\.[/\\])+/, ''));
+    if (!f.startsWith(path.resolve(dir)) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) {
       res.writeHead(404); res.end('not found'); return;
     }
     res.writeHead(200, { 'Content-Type': types[path.extname(f)] || 'application/octet-stream' });

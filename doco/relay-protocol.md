@@ -146,9 +146,9 @@ A room's creator can have it shown on the relay's public web page ([brief 17](17
 
 - printable ASCII `0x21` to `0x7E` without `"` `<` `>` `\` `^` `` ` `` `|`, and no braces other than one `{code}`;
 - `http://` or `https://`, then a host and port without `@`, ending at the first `/`, `?` or `#`; `{code}` comes after them;
-- scheme, host and port must be one of the operator's `-rooms-link-sites` (the host in any case, a default port may be left out). None configured means no links.
+- scheme, host and port must be one of the operator's `-rooms-link-sites` (the host in any case, a default port may be left out, an IPv6 address written any way; the page has its short form). None configured means no links.
 
-**The page.** `GET /rooms` is an HTML page without scripts that reloads itself every 10 s; `GET /rooms.json` is the same as data, for any origin (`Access-Control-Allow-Origin: *`). `?game=NAME` keeps one game (any case). Rooms with the most players come first, then the newest; at most 500 are shown. The relay reuses what it collected for 2 s.
+**The page.** `GET /rooms` is an HTML page without scripts that reloads itself every 10 s; `GET /rooms.json` is the same as data, for any origin (`Access-Control-Allow-Origin: *`). `?game=NAME` keeps one game (any case; a value that no game name could be keeps none). Rooms with the most players come first, then the newest; at most 500 are shown. The finished answers are kept for 2 s (all rooms, and each game that has one), and writing one is given up after 10 s.
 
 ```json
 {"rooms":[{"code":"K7M2QX","game":"Doom","players":2,"max_players":4,"full":false,

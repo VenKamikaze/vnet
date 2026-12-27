@@ -236,3 +236,19 @@ Settled by the user on 27 Dec 2026. Don't reopen them inside the brief; if one t
 
 - Those listed above.
 - The page's request limit as a flag, if a busy front page needs it.
+
+## Fixes after the first review
+
+*27 Dec 2026.* Design 3 (items 1 and 5) and design 5 were corrected first; this is what the code does now.
+
+- **A listing is never given up for good.** After five unanswered tries the client says `UNSUPPORTED` and asks every 30 s; a late answer counts. Only result 2 is final. Before, a room whose answers were lost for 5 s stayed public and could not be taken off.
+- **Taking a room off goes at once**, mid-revision and before the first answer too.
+- **One revision at a time:** a text that changed at every poll of a hidden tab kept the link from ever being sent.
+- The page's answers are made once per 2 s and kept, and writing one is bounded to 10 s. (`net/http` takes the deadline off again after the response, with Go 1.24.7 and 1.27.5; a test holds it to that.)
+- The page: the longest name without spaces no longer crushes the text column, stacked accents are clipped to their own box, a little space above the footer. The browser test checks widths of 390, 641, 768 and 1280 px.
+- `?game=` no longer folds other letters onto ASCII; useless `-rooms-link-sites` entries stop the relay; an IPv6 address is one site however written.
+- A `LISTING` refused with result 1 (a correct client cannot cause one) is `UNSUPPORTED` until the next change, and the room can still be taken off.
+- `scripts/test-browser.sh` runs the relay and client of v0.6.0 as well as v0.5.0, and a v0.6.0 page on a direct path to a 0.7.0 one that lists its room.
+
+That no rendering happens under the hub's lock is from the code, not from a test.
+
