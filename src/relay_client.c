@@ -114,12 +114,17 @@ static int normalise_code(const char *in, char out[RELAY_CODE_LEN + 1]) {
     return 0;
 }
 
+// The session is over. The transport is closed with it: a WebSocket left open
+// would go on answering the relay's pings, and so keep the room on its page.
+// Afterwards st->tp is NULL.
 static void fail(vnet *v, rc_state *st, int err) {
     if (st->phase == RC_FAILED) return;
     st->phase = RC_FAILED;
     st->error = err;
     vnet__direct_leave(st->direct);
     vnet__logf(v, VNET_LOG_WARN, "relay session failed: %s", vnet_strerror(err));
+    if (st->tp) st->ops->destroy(st->tp);
+    st->tp = NULL;
 }
 
 static int error_from_reason(int reason) {
@@ -188,6 +193,13 @@ static void send_simple(vnet *v, rc_state *st, uint8_t type) {
 
 // A KEEPALIVE, timed: the relay answers it with a one-byte KEEPALIVE, and the
 // time between the two is the round trip to the relay.
+// The client's own decision to end a session: the relay does not know yet, so
+// it is told, as well as it can be. (Not for what the relay itself ended.)
+static void give_up(vnet *v, rc_state *st, int err) {
+    if ((st->phase == RC_READY || st->phase == RC_PROBE) && st->tp) send_simple(v, st, RELAY_T_LEAVE);
+    fail(v, st, err);
+}
+
 static void send_keepalive(vnet *v, rc_state *st, uint64_t now) {
     send_simple(v, st, RELAY_T_KEEPALIVE);
     st->ka_sent_at = now;
@@ -269,6 +281,7 @@ static int send_port0(void *user, uint8_t octet, const uint8_t *p, size_t len) {
     const uint8_t addr[4] = {10, 0, 0, octet};
     size_t n = data_header(st, frame, addr, 0, 0);
     if (len) memcpy(frame + n, p, len);
+    if (!st->tp) return VNET_ENOTCONN;  // the session has failed
     return st->ops->send(st->tp, frame, n + len);
 }
 
@@ -700,14 +713,14 @@ static void rc_poll(vnet *v) {
             vnet__logf(v, VNET_LOG_WARN, "a %d byte datagram does not fit over %s", (int)VNET_MAX_DATAGRAM,
                        st->ops->name);
             if (st->fb) switch_transport(v, st, "datagrams of full size do not fit", now);
-            else fail(v, st, VNET_EMSGSIZE);
+            else give_up(v, st, VNET_EMSGSIZE);
         } else if (now >= st->probe_next) {
             send_probe(v, st);
             st->probe_next = now + RELAY_PROBE_RETRY_MS;
         }
     } else {  // READY
         if (now - st->last_rx > 3u * st->keepalive_ms) {
-            fail(v, st, VNET_ETIMEDOUT);
+            give_up(v, st, VNET_ETIMEDOUT);
         } else if (now >= st->ka_next) {
             send_keepalive(v, st, now);
             st->ka_next = now + st->keepalive_ms;
@@ -750,6 +763,10 @@ static int rc_wait(vnet *v, int timeout_ms) {
     if (next) {
         uint64_t left = next > now ? next - now : 0;
         if (left < (uint64_t)timeout_ms) timeout_ms = (int)left;
+    }
+    if (!st->tp) {  // failed: nothing can arrive
+        vnet__sleep(timeout_ms);
+        return 0;
     }
     return st->ops->wait(st->tp, timeout_ms);
 }

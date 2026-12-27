@@ -969,6 +969,35 @@ struct AnswersLost {
     }
 };
 
+TEST_F(RelayIntegration, ARoomListedIsGoneSoonAfterTheClientTimesOut) {
+    RelayProc relay{{"-rooms"}};
+    DeafProxy proxy{relay.udp_port()};
+    TestClockState clk;
+    vnet *v = RelayClientFor(proxy.addr(), nullptr, nullptr, TestClockFn, &clk);
+    ASSERT_NE(v, nullptr);
+    ASSERT_EQ(Settle(v), VNET_STATUS_READY);
+    vnet_listing l{};
+    l.listed = 1;
+    l.game = "g";
+    ASSERT_EQ(vnet_set_listing(v, &l), VNET_OK);
+    vnet_status_info st{};
+    auto run = [&] {
+        clk.now += 100;
+        vnet_poll(v);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        vnet_status(v, &st);
+    };
+    for (int i = 0; i < 50 && st.listing != VNET_LISTING_LISTED; i++) run();
+    ASSERT_EQ(st.listing, VNET_LISTING_LISTED);
+    proxy.deaf = true;
+    for (int i = 0; i < 400 && st.state == VNET_STATUS_READY; i++) run();
+    ASSERT_EQ(st.state, VNET_STATUS_FAILED);
+    // Well inside the relay's own 15 s (real time: about 1 s so far).
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));  // the page is kept for 2 s
+    EXPECT_EQ(relay.Rooms().find("\"game\":\"g\""), std::string::npos) << relay.Rooms();
+    vnet_destroy(v);
+}
+
 TEST_F(RelayIntegration, ARoomListedWhileTheAnswersWereLostCanStillBeTakenOff) {
     AnswersLost t;
     t.Start();

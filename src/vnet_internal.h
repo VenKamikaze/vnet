@@ -7,6 +7,9 @@
 
 #include <stdarg.h>
 
+// Sleep for ms milliseconds (native builds: vnet_wait() with nothing to wait on).
+void vnet__sleep(int ms);
+
 typedef struct vnet_backend {
     const char *name;
     int (*open)(vnet *v, uint16_t port);

@@ -14,6 +14,7 @@
 // Each DIR holds that version's vnet-relay and relay_peer, and maybe wasm/.
 'use strict';
 const http = require('http');
+const net = require('net');
 const { arg, COUNT, RELAY_BIN, PEER_BIN, check, failureCount, withTimeout, launchBrowser, startRelay, getJSON,
   startPeer, serveWeb, openPeerPage, pageResult, pageRoom } = require('./harness');
 
@@ -184,6 +185,44 @@ async function layout(browser, relay, webOrigin) {
   hosts.forEach((h) => h.child.kill('SIGTERM'));
 }
 
+// What the relay sends stops arriving, so the page's client gives up. Its
+// WebSocket would go on answering the relay's pings if it were left open, and
+// the room would stay listed.
+async function stalled(browser, relay, webOrigin) {
+  console.log(`${BROWSER}: a listed room whose client times out`);
+  const [host, port] = relay.http.split(':');
+  let deaf = false;
+  const sockets = [];
+  const proxy = net.createServer((page) => {
+    const up = net.connect(Number(port), host);
+    sockets.push(page, up);
+    page.on('data', (d) => up.write(d));
+    up.on('data', (d) => { if (!deaf) page.write(d); });
+    page.on('close', () => up.destroy());
+    up.on('close', () => page.destroy());
+    page.on('error', () => {});
+    up.on('error', () => {});
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  const p = await openHostPage(browser, webOrigin, [['relay', `ws://127.0.0.1:${proxy.address().port}/vnet`],
+    ['timeout', '60000'], ['list', 'Stalled']]);
+  const { code } = await pageRoom(p);
+  await logLine(p, /^LISTING listed/);
+  const listed = async () => (await getJSON(relay.http, '/rooms.json')).rooms.some((r) => r.code === code);
+  await new Promise((r) => setTimeout(r, 2100));  // the list is kept for 2 s
+  check(await listed(), 'the room is listed');
+  deaf = true;
+  const r = await pageResult(p);
+  check(r.ok === false, 'the client gives up ' + JSON.stringify(r));
+  const end = Date.now() + 5000;
+  while (await listed() && Date.now() < end) await new Promise((x) => setTimeout(x, 250));
+  check(!(await listed()), 'and its room is off the list');
+  check(p.errors.length === 0, 'no page errors ' + p.errors);
+  await p.ctx.close();
+  sockets.forEach((s) => s.destroy());
+  proxy.close();
+}
+
 // The new client on the old relay: it stays in its room and says UNSUPPORTED.
 async function oldRelay(browser, webOrigin, old) {
   console.log(`${BROWSER}: the relay of vnet ${old.name}`);
@@ -299,6 +338,7 @@ async function main() {
     await joinFromTheList(browser, relay, webOrigin);
     await longest(browser, relay, webOrigin);
     await layout(browser, relay, webOrigin);
+    await stalled(browser, relay, webOrigin);
     for (const old of OLD) {
       await oldClient(relay, old);
       if (require('fs').existsSync(`${old.webDir}/relay_peer.html`)) await oldDirect(browser, relay, webOrigin, old);

@@ -281,6 +281,15 @@ int vnet_set_impair(vnet *v, const vnet_impair *imp) {
     return rc;
 }
 
+void vnet__sleep(int ms) {
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&t, NULL);  // a signal ends it early: the caller looks around
+#endif
+}
+
 int vnet_wait(vnet *v, int timeout_ms) {
     if (!v || timeout_ms < 0) return VNET_EINVAL;
     if (!v->be->wait) return VNET_ENOTSUP;
