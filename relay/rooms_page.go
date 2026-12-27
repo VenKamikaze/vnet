@@ -164,9 +164,10 @@ a{color:var(--accent)}
 table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line)}
 th,td{padding:.6rem .75rem;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
 th{font-size:.8rem;font-weight:600;color:var(--dim)}
-td{overflow-wrap:anywhere}
-.n{white-space:nowrap;font-variant-numeric:tabular-nums}
-.info{width:100%}
+.game{overflow-wrap:break-word}
+.info{overflow-wrap:anywhere}
+.n,.join{white-space:nowrap}
+.n{font-variant-numeric:tabular-nums}
 .code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.08em;white-space:nowrap}
 .join a{display:inline-block;padding:.2rem .9rem;border-radius:.4rem;background:var(--accent);color:var(--on-accent);font-weight:600;text-decoration:none}
 .full{color:var(--dim);font-weight:600}
@@ -178,17 +179,20 @@ td{display:block;border:0;padding:.1rem 0;min-width:0}
 .game{grid-column:1;grid-row:1;font-weight:600}
 .n{grid-column:2;grid-row:1;text-align:right}
 .n::after{content:" players";color:var(--dim)}
+.n.one::after{content:" player"}
 .info{grid-column:1/-1;grid-row:2}
 .code{grid-column:1;grid-row:3;align-self:center;color:var(--dim)}
 .join{grid-column:2;grid-row:3;text-align:right}
 }
 `
 
-// roomsCSP allows the page's own style sheet, by its hash, and nothing else.
+// roomsCSP allows the page's own style sheet, by its hash, and the empty icon
+// it names (without one a browser asks for /favicon.ico, is refused, and says so
+// in its console). Nothing else.
 var roomsCSP = func() string {
 	sum := sha256.Sum256([]byte(roomsCSS))
 	return "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) +
-		"'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		"'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }()
 
 var roomsTemplate = template.Must(template.New("rooms").Parse(`<!doctype html>
@@ -198,6 +202,7 @@ var roomsTemplate = template.Must(template.New("rooms").Parse(`<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="{{.Refresh}}">
 <meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="data:,">
 <title>{{if .Game}}{{.Game}}: {{end}}Games on this relay</title>
 <style>` + roomsCSS + `</style>
 </head>
@@ -208,7 +213,7 @@ var roomsTemplate = template.Must(template.New("rooms").Parse(`<!doctype html>
 {{end}}{{if .Rooms}}<table>
 <thead><tr><th scope="col">Game</th><th scope="col">Players</th><th scope="col">Info</th><th scope="col">Code</th><th scope="col"></th></tr></thead>
 <tbody>
-{{range .Rooms}}<tr><td class="game"><bdi>{{.Game}}</bdi></td><td class="n">{{.Players}}{{if .MaxPlayers}} / {{.MaxPlayers}}{{end}}</td><td class="info"><bdi dir="auto">{{.Info}}</bdi></td><td class="code">{{.Code}}</td><td class="join">{{if .Full}}<span class="full">Full</span>{{else if .Href}}<a {{.Href}} rel="noopener noreferrer nofollow ugc">Join</a>{{end}}</td></tr>
+{{range .Rooms}}<tr><td class="game"><bdi>{{.Game}}</bdi></td><td class="n{{if and (eq .Players 1) (not .MaxPlayers)}} one{{end}}">{{.Players}}{{if .MaxPlayers}} / {{.MaxPlayers}}{{end}}</td><td class="info"><bdi dir="auto">{{.Info}}</bdi></td><td class="code">{{.Code}}</td><td class="join">{{if .Full}}<span class="full">Full</span>{{else if .Href}}<a {{.Href}} rel="noopener noreferrer nofollow ugc">Join</a>{{end}}</td></tr>
 {{end}}</tbody>
 </table>
 {{else}}<p>No games are listed{{if .Filtered}} under that name{{end}} right now.</p>

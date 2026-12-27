@@ -680,7 +680,10 @@ func TestRoomsPageShowsStrangersTextAsText(t *testing.T) {
 	csp := h.Get("Content-Security-Policy")
 	style := body[strings.Index(body, "<style>")+len("<style>") : strings.Index(body, "</style>")]
 	sum := sha256.Sum256([]byte(style))
-	for _, want := range []string{"default-src 'none'", "style-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'",
+	if !strings.Contains(body, `<link rel="icon" href="data:,">`) {
+		t.Error("no icon: the browser would ask for /favicon.ico against the policy")
+	}
+	for _, want := range []string{"img-src data:", "default-src 'none'", "style-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'",
 		"frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("policy %q lacks %q", csp, want)
