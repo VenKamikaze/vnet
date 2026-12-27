@@ -9,10 +9,12 @@
 # frozen) and tests/browser/wt_burst.test.js (datagrams sent in a burst, and
 # back-pressure) and tests/browser/direct_browser.test.js (direct peer paths over
 # WebRTC), which drive Chromium with Playwright against relays started on
-# loopback. The last one also has a member built from the tag v0.5.0, which knows
+# loopback, and tests/browser/rooms_browser.test.js (the room list and its Join
+# link), which also runs the relay and the client of v0.5.0 against the new ones.
+# The direct-path test also has a member built from the tag v0.5.0, which knows
 # nothing about direct paths; the tag is fetched if this clone does not have it.
 #
-# The direct-path test is then repeated with Firefox: in two Firefox pages, and
+# The room list and the direct-path tests are then repeated with Firefox: in two Firefox pages, and
 # between Firefox and Chromium with either of them first (the first page makes
 # the offer). That needs a Firefox: run scripts/setup-firefox.sh once, or set
 # VNET_FIREFOX to the program. Without one these runs are left out with a
@@ -56,6 +58,11 @@ cmake --build "$out/old/build" --target vnet -j 4
 "${CC:-cc}" -std=c11 -O2 -I "$out/old/src/include" "$root/examples/direct_probe.c" \
     "$out/old/build/libvnet.a" -o "$out/old/direct_probe"
 
+echo "== relay and native relay_peer of vnet 0.5.0"
+(cd "$out/old/src/relay" && CGO_ENABLED=0 go build -trimpath -o "$out/old/vnet-relay" ./cmd/vnet-relay)
+"${CC:-cc}" -std=c11 -O2 -I "$out/old/src/include" "$out/old/src/examples/relay_peer.c" \
+    "$out/old/build/libvnet.a" -o "$out/old/relay_peer"
+
 echo "== wasm relay_peer"
 emcmake cmake -S "$root" -B "$out/wasm" -DCMAKE_BUILD_TYPE=Release \
     -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF -DVNET_WARNINGS_AS_ERRORS=ON >/dev/null
@@ -77,12 +84,20 @@ echo "== Chromium: datagram bursts and back-pressure"
 node "$root/tests/browser/wt_burst.test.js" \
     --relay-bin "$out/vnet-relay" --probe-bin "$out/native/burst_probe" --web-dir "$out/wasm"
 
+firefox="${VNET_FIREFOX:-$root/.firefox/firefox/firefox}"
+rooms() {  # rooms BROWSER
+    node "$root/tests/browser/rooms_browser.test.js" --browser "$1" --firefox-bin "$firefox" \
+        --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --web-dir "$out/wasm" \
+        --old-relay-bin "$out/old/vnet-relay" --old-peer-bin "$out/old/relay_peer"
+}
+echo "== Chromium: the room list"
+rooms chromium
+
 echo "== Chromium: direct peer paths"
 node "$root/tests/browser/direct_browser.test.js" \
     --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --probe-bin "$out/native/direct_probe" \
     --old-probe-bin "$out/old/direct_probe" --web-dir "$out/wasm"
 
-firefox="${VNET_FIREFOX:-$root/.firefox/firefox/firefox}"
 if [ ! -x "$firefox" ]; then
     echo "== Firefox: NOT TESTED, there is no $firefox (run scripts/setup-firefox.sh)" >&2
     [ "${VNET_REQUIRE_FIREFOX:-0}" != 1 ]
@@ -97,6 +112,8 @@ direct() {  # direct FIRST,SECOND [more arguments]
 direct firefox,firefox --only idle >"$out/firefox-idle.log" 2>&1 &
 idle=$!
 trap 'kill "$idle" 2>/dev/null || true' EXIT
+echo "== Firefox: the room list"
+rooms firefox
 echo "== Firefox: direct peer paths"
 direct firefox,firefox --skip idle
 echo "== Firefox and Chromium: direct peer paths"
