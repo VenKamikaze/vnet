@@ -94,14 +94,19 @@ func (s *Server) handleUDP(p []byte, src netip.AddrPort, scratch *[]byte) {
 	s.hub.HandleUDP(p, src, scratch)
 }
 
-// Handler serves /vnet (WebSocket) and /healthz. It is meant for the public
-// listener, so it does not expose /stats: see StatsHandler.
+// Handler serves /vnet (WebSocket), /healthz and, with Config.Rooms, the room
+// page at /rooms and /rooms.json. It is meant for the public listener, so it
+// does not expose /stats: see StatsHandler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/vnet", s.serveWS)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	if s.cfg.Rooms {
+		mux.HandleFunc("/rooms", s.serveRooms)
+		mux.HandleFunc("/rooms.json", s.serveRoomsJSON)
+	}
 	return mux
 }
 

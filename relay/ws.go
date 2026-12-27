@@ -175,6 +175,8 @@ func (c *wsConn) handle(msg []byte, now time.Time, scratch *[]byte) bool {
 			return true
 		}
 		h.forwardLocked(s, &d, len(msg), now, scratch)
+	case TypeListing, TypeRoomInfo, TypeRoomLink:
+		h.listingFrame(s, msg[0], msg[1:], len(msg), now)
 	default:
 		h.stats.malformed.Add(1)
 	}

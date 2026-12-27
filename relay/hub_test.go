@@ -1470,14 +1470,27 @@ func FuzzHandleUDP(f *testing.F) {
 	f.Add(append([]byte{TypeData}, make([]byte, 40)...))
 	f.Add(append([]byte{TypeKeepalive}, make([]byte, 16)...))
 	f.Add(append([]byte{TypeLeave}, make([]byte, 16)...))
+	f.Add(append([]byte{TypeListing}, make([]byte, 40)...))
+	f.Add(append([]byte{TypeRoomInfo}, make([]byte, 40)...))
+	f.Add(append([]byte{TypeRoomLink}, make([]byte, 40)...))
 	f.Fuzz(func(t *testing.T, p []byte) {
 		th := newTestHub(t, func(c *Config) {
 			c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9
 			c.ReplyBurst, c.GlobalReplyBurst = 1e9, 1e9
+			c.Rooms, c.RoomLinkSites = true, []string{"https://a.example"}
 		})
 		host := th.mustCreate(ap("192.0.2.1", 1), 1)
 		guest := th.mustJoin(ap("192.0.2.2", 1), 2, host.room.code)
 		th.drain()
+		// The room list's frames are also tried with the host's token, after
+		// a LISTING that announces both parts.
+		if len(p) > 0 && isListingFrame(p[0]) {
+			th.feed(host.addr, host.udpFrame(TypeListing, listingBody(1, listListed|listHasInfo|listHasLink, 4, "g")))
+			th.feed(host.addr, host.udpFrame(p[0], p[1:]))
+			th.page("/rooms")
+			th.listed("")
+			th.drain()
+		}
 		stranger := ap("203.0.113.5", 5)
 		th.feed(stranger, p)
 		for _, s := range th.drain() {

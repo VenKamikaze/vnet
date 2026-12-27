@@ -85,6 +85,9 @@ func main() {
 		origins    = fs.String("origins", "*", "comma-separated Origin hosts allowed to open a WebSocket, or *")
 		trustXFF   = fs.Bool("trust-forwarded-for", false, "take client IPs from X-Forwarded-For (only behind a trusted proxy)")
 		verbose    = fs.Bool("v", false, "log room creation and closure")
+		rooms      = fs.Bool("rooms", false, "show the rooms that ask to be listed on the HTTP listener, at /rooms and /rooms.json")
+		roomsInfo  = fs.Bool("rooms-info", true, "with -rooms: show the free text of a listed room")
+		linkSites  = fs.String("rooms-link-sites", "", "with -rooms: comma-separated sites that a room's join link may lead to, each http://host[:port] or https://host[:port]; empty means no links")
 	)
 	direct := onOff(true)
 	fs.Var(&direct, "direct", "let members set up direct paths with each other, which shows them each other's IP address: on or off (off drops the signalling, DATA to port 0 of another member)")
@@ -124,6 +127,16 @@ func main() {
 		ReplyBurst:        *hsBurst * 2,
 		TrustForwardedFor: *trustXFF,
 		BlockDirect:       !bool(direct),
+		Rooms:             *rooms,
+		HideRoomInfo:      !*roomsInfo,
+	}
+	if *linkSites != "" {
+		for _, s := range strings.Split(*linkSites, ",") {
+			cfg.RoomLinkSites = append(cfg.RoomLinkSites, strings.TrimSpace(s))
+		}
+	}
+	if *rooms && *httpAddr == "" {
+		log.Fatal("-rooms needs -http: the page is served there")
 	}
 	if *origins != "" && *origins != "*" {
 		cfg.AllowedOrigins = strings.Split(*origins, ",")
