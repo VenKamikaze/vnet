@@ -82,11 +82,13 @@ int vnet_set_listing(vnet *v, const vnet_listing *listing);
 - **`which`:** the type of the frame that is answered (`0x08`, `0x09`, `0x0A`).
 - **`result`:** 0 done; 1 refused, the content breaks a rule; 2 turned off by the operator (the page, the text, or links to this site). A client treats any other value as 1.
 
-1. The client sends `LISTING`, at most 38 bytes (54 over UDP), which is safe with every old relay. It repeats this until the `LISTING_ACK`, five times at most, one second apart. No answer to the first `LISTING` of a session means `UNSUPPORTED`; so does result 2.
+1. The client sends `LISTING`, at most 38 bytes (54 over UDP), which is safe with every old relay. It repeats this until the `LISTING_ACK`, one second apart. After five without an answer the status is `UNSUPPORTED`, and the client asks again every 30 s (corrected after the review of 27 Dec 2026: it used to stop for good). No answer does not prove that the relay is old: it may have listed the room while only its answers were lost, and a client that had stopped could never take the room off the page again. Any later answer counts. Result 2 is final: `UNSUPPORTED`, nothing is stored, nothing more is sent.
 2. **Only after that answer** does it send `ROOM_INFO` and then `ROOM_LINK`, the long ones, if there are any, each repeated the same way. A relay that knows these frames accepts control frames of up to 512 bytes for `ROOM_INFO`, 1029 for `ROOM_LINK`, and 64 for all others as before. (The longest, a `ROOM_LINK` over UDP, is 1045 bytes, less than a full `DATA` frame.)
 3. `rev` goes up with each change (starting at 1; compared as a serial number, so it may wrap), and a late copy of an old one is ignored. A repeat of the current one is answered again and changes nothing. A `ROOM_INFO` or `ROOM_LINK` counts only with the `rev` of the `LISTING` that announced it.
 4. When a new `LISTING` announces a text or a link, the old one stays on the page until the new one is there, so the page does not flicker. When it announces none, the old one goes at once.
 5. Once a relay has answered, it is known to know the frames. Later changes are then repeated every 2 s for as long as the session lives, and are never `UNSUPPORTED` for want of an answer.
+   - A new change waits until every part of the one before has been answered. Otherwise a text that changes all the time would keep the link, which goes last, from ever being sent.
+   - **Taking the room off the page waits for nothing**, also when the relay has not answered yet. It goes out at once, is repeated every second for five times and then as above, until it is answered. The status is `NONE` only when that has been confirmed or nothing was ever sent; until then it is `PENDING`, and `UNSUPPORTED` after five tries without an answer from a relay that has never answered.
 6. 100 characters of UTF-8 are at most 400 bytes.
 
 `0x08` and `0x83` are the first numbers of the ranges that `relay-protocol.md` sets aside. It suggests them for `CREATE_ROOM_EXT`, which nobody has built; its proposal moves up.
@@ -113,7 +115,7 @@ On the public HTTP listener, with `-rooms`:
 
   `max_players`, `info` and `join_url` are left out when there is none. `?game=` works here too. Fields may be added later.
 
-- Both come from one snapshot that is at most 2 s old, so many visitors cost no more than one. Requests per address are limited.
+- Both are made at most once every 2 s for each game asked for and once for all games, and the finished answer is kept, so many visitors cost no more than one. Requests per address are limited.
 - `GET` and `HEAD` only.
 - At most 500 rooms, those with the most players first, then the newest.
 - **Never shown:** IP addresses, player names, unlisted rooms.
