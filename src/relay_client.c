@@ -191,8 +191,6 @@ static void send_simple(vnet *v, rc_state *st, uint8_t type) {
     if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", type, rc);
 }
 
-// A KEEPALIVE, timed: the relay answers it with a one-byte KEEPALIVE, and the
-// time between the two is the round trip to the relay.
 // The client's own decision to end a session: the relay does not know yet, so
 // it is told, as well as it can be. (Not for what the relay itself ended.)
 static void give_up(vnet *v, rc_state *st, int err) {
@@ -200,6 +198,8 @@ static void give_up(vnet *v, rc_state *st, int err) {
     fail(v, st, err);
 }
 
+// A KEEPALIVE, timed: the relay answers it with a one-byte KEEPALIVE, and the
+// time between the two is the round trip to the relay.
 static void send_keepalive(vnet *v, rc_state *st, uint64_t now) {
     send_simple(v, st, RELAY_T_KEEPALIVE);
     st->ka_sent_at = now;

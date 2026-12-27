@@ -3,7 +3,7 @@
 - **Repo:** `VenKamikaze/vnet`
 - **Branch:** `vnet/17-room-list`, from `claude`
 - **Depends on:** 16
-- **Status:** drafted 26 Dec 2026; the [decisions](#decisions) settled by the user on 27 Dec 2026, who also brought the join link into scope; in progress.
+- **Status:** drafted 26 Dec 2026; the [decisions](#decisions) settled by the user on 27 Dec 2026, who also brought the join link into scope; done, 0.7.0.
 
 ## Goal
 
