@@ -487,6 +487,31 @@ TEST_F(Listing_, ATextThatAlwaysChangesDoesNotKeepTheLinkFromBeingSent) {
     EXPECT_GE(newest_text, 25);
 }
 
+// A path that loses large packets: the link never arrives. Later changes still
+// go, after it has had its five tries.
+TEST_F(Listing_, APartThatNeverArrivesDoesNotHoldUpLaterChanges) {
+    Start();
+    ASSERT_EQ(Set(Listing("g", "one", kUrl)), VNET_OK);
+    ASSERT_EQ(Poll(), V{ListingFrame(1, 13, 0, "g")});
+    ASSERT_EQ(Answer(Ack(1, RELAY_T_LISTING)), V{PartFrame(RELAY_T_ROOM_INFO, 1, "one")});
+    ASSERT_EQ(Answer(Ack(1, RELAY_T_ROOM_INFO)), V{PartFrame(RELAY_T_ROOM_LINK, 1, kUrl)});
+    ASSERT_EQ(Set(Listing("g", "two", kUrl)), VNET_OK);
+    for (int i = 2; i <= LISTING_SENDS; i++)
+        ASSERT_EQ(Poll(LISTING_RETRY_MS), V{PartFrame(RELAY_T_ROOM_LINK, 1, kUrl)}) << i;
+    EXPECT_TRUE(Poll(LISTING_RETRY_MS - 100).empty()) << "the last try is given its time";
+    EXPECT_EQ(State(), VNET_LISTING_PENDING);
+    EXPECT_EQ(Poll(100), V{ListingFrame(2, 13, 0, "g")});
+    EXPECT_EQ(Answer(Ack(2, RELAY_T_LISTING)), V{PartFrame(RELAY_T_ROOM_INFO, 2, "two")});
+    EXPECT_EQ(Answer(Ack(2, RELAY_T_ROOM_INFO)), V{PartFrame(RELAY_T_ROOM_LINK, 2, kUrl)});
+    // With nothing newer to say, it goes on being tried.
+    for (int i = 0; i < 2 * LISTING_SENDS; i++)
+        ASSERT_EQ(Poll(LISTING_RETRY_MS), V{PartFrame(RELAY_T_ROOM_LINK, 2, kUrl)}) << i;
+    EXPECT_EQ(State(), VNET_LISTING_PENDING);
+    // And a change made then goes at the next repeat's time.
+    ASSERT_EQ(Set(Listing("g", "three", kUrl)), VNET_OK);
+    EXPECT_EQ(Poll(LISTING_RETRY_MS), V{ListingFrame(3, 13, 0, "g")});
+}
+
 TEST_F(Listing_, AttemptsAreCountedPerSendNotByTime) {
     Start();
     ASSERT_EQ(Set(Listing("g")), VNET_OK);

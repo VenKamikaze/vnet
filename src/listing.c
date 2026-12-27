@@ -145,8 +145,13 @@ static int taking_off(const vnet_listing_state *ls) {
 }
 
 // Any other change waits until every part of the one before has been answered:
-// a text that changes all the time must not keep the link from being sent.
-static int change_waiting(const vnet_listing_state *ls) { return !ls->part && changed(ls); }
+// a text that changes all the time must not keep the link from being sent. But
+// a part that a relay we know does not answer after LISTING_SENDS tries (a path
+// that loses large packets) holds up nothing.
+static int change_waiting(const vnet_listing_state *ls) {
+    int lost = ls->answered && ls->part != RELAY_T_LISTING && ls->sends >= LISTING_SENDS;
+    return (!ls->part || lost) && changed(ls);
+}
 
 static void new_rev(vnet_listing_state *ls, uint64_t now) {
     // Taking off gets its five quick tries afresh; a listing that nobody
@@ -172,7 +177,9 @@ static void put16(uint8_t *p, uint16_t x) {
 
 size_t vnet__listing_poll(vnet_listing_state *ls, uint64_t now, uint8_t *out) {
     if (ls->final) return 0;
-    if (taking_off(ls) || (change_waiting(ls) && now >= ls->next_change)) new_rev(ls, now);
+    // (A part still out, the last try included, is given its time first.)
+    if (taking_off(ls) || (change_waiting(ls) && now >= ls->next_change && (!ls->part || now >= ls->next_send)))
+        new_rev(ls, now);
     if (!ls->part || now < ls->next_send) return 0;
     if (!ls->answered && !ls->quiet && ls->sends >= LISTING_SENDS) {
         ls->quiet = 1;
