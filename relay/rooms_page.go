@@ -255,7 +255,7 @@ th{font-size:.8rem;font-weight:600;color:var(--dim)}
 .game{overflow-wrap:break-word}
 .info{overflow-wrap:anywhere}
 .game bdi,.info bdi{display:block;overflow:hidden}
-@media not all and (max-width:40rem){.game{overflow-wrap:anywhere}td.info{min-width:12rem}}
+@media not all and (max-width:40rem){.game{overflow-wrap:anywhere}td.game{min-width:9rem}td.info{min-width:12rem}}
 table+p{margin-top:1rem}
 .n,.join{white-space:nowrap}
 .n{font-variant-numeric:tabular-nums}
