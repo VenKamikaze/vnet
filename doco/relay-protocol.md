@@ -7,6 +7,7 @@ The relay puts clients into **rooms** and forwards datagrams between the members
 - [Handshake and idempotent retries](#handshake-and-idempotent-retries)
 - [WebTransport](#webtransport)
 - [Rooms and virtual addresses](#rooms-and-virtual-addresses)
+- [Room listing](#room-listing)
 - [Sessions, keepalive and timeouts](#sessions-keepalive-and-timeouts)
 - [Limits](#limits)
 - [Security properties](#security-properties)
@@ -30,7 +31,7 @@ The relay puts clients into **rooms** and forwards datagrams between the members
 
 ### Client to relay
 
-The WebTransport layouts are the WebSocket ones (no token); `CREATE_ROOM`, `JOIN_ROOM`, `LEAVE` and `KEEPALIVE` go on the control stream and `DATA` in a datagram.
+The WebTransport layouts are the WebSocket ones (no token); `CREATE_ROOM`, `JOIN_ROOM`, `LEAVE`, `KEEPALIVE` and the [room listing](#room-listing) frames go on the control stream and `DATA` in a datagram.
 
 | Type | Name | UDP layout | WebSocket / WebTransport layout |
 |---|---|---|---|
@@ -39,6 +40,9 @@ The WebTransport layouts are the WebSocket ones (no token); `CREATE_ROOM`, `JOIN
 | `0x03` | `LEAVE` | `03 token[16]` | `03` (the relay then closes the connection) |
 | `0x04` | `KEEPALIVE` | `04 token[16]` | `04` |
 | `0x06` | `PATH_RESPONSE` | `06 token[16] cookie[8]` | (not used) |
+| `0x08` | `LISTING` | `08 token[16] rev[2] flags max_players game_len game[game_len]` | the same without the token |
+| `0x09` | `ROOM_INFO` | `09 token[16] rev[2] len[2] text[len]` | the same without the token |
+| `0x0A` | `ROOM_LINK` | `0A token[16] rev[2] len[2] url[len]` | the same without the token |
 | `0x10` | `DATA` | `10 token[16] dst_vaddr[4] dst_port[2] src_port[2] payload` | `10 dst_vaddr[4] dst_port[2] src_port[2] payload` |
 
 - `payload` is 0 to **1100 bytes** (`VNET_MAX_DATAGRAM`). The largest frame in either direction is therefore 1125 bytes (UDP `DATA`). Longer payloads are dropped, never truncated.
@@ -55,6 +59,7 @@ The WebTransport layouts are the WebSocket ones (no token); `CREATE_ROOM`, `JOIN
 | `0x05` | `PATH_CHALLENGE` | `05 cookie[8]` (UDP only; see [Where the relay sends](#where-the-relay-sends-address-validation)) |
 | `0x07` | `RETRY` | `07 ver nonce[8] cookie[16]` (UDP only, 26 bytes; the stateless retry, see [Handshake](#handshake-and-idempotent-retries)) |
 | `0x10` | `DATA` | `10 src_vaddr[4] dst_port[2] src_port[2] payload` |
+| `0x83` | `LISTING_ACK` | `83 rev[2] which result` (see [Room listing](#room-listing)) |
 
 - `ROOM` answers `CREATE_ROOM` and `JOIN_ROOM`. `nonce` echoes the request; `vaddr` is the member's address; `token` is the session token (WebSocket clients may ignore it); `code` is the room code; `max_members` is the room's member cap; `keepalive_s` is the interval the relay suggests for `KEEPALIVE` frames.
 - `RETRY` answers a UDP `CREATE_ROOM`/`JOIN_ROOM` that carries no valid cookie. The relay keeps **no state** for it.
@@ -86,8 +91,8 @@ WebTransport gives a browser what WebSocket cannot: **unreliable datagrams** tha
 
 **Carriage of the frames**
 
-- **Control stream.** The client opens **one** bidirectional stream and sends `CREATE_ROOM` or `JOIN_ROOM` on it as its first bytes; the relay answers on the same stream. Every control frame (client to relay: `CREATE_ROOM`, `JOIN_ROOM`, `LEAVE`, `KEEPALIVE`; relay to client: `ROOM`, `ERROR`, `KEEPALIVE`) is written as
-  `length[2] frame[length]`, big endian. `length` is 1 to **64**; anything else (zero, or more than 64) is a framing error that cannot be recovered on a byte stream: the relay answers `ERROR(MALFORMED)` and closes the session. A stream that ends or is reset ends the session. The frames themselves are exactly the WebSocket ones (no token, no padding, no cookie; the QUIC handshake, with Retry, has already proved the address).
+- **Control stream.** The client opens **one** bidirectional stream and sends `CREATE_ROOM` or `JOIN_ROOM` on it as its first bytes; the relay answers on the same stream. Every control frame (client to relay: `CREATE_ROOM`, `JOIN_ROOM`, `LEAVE`, `KEEPALIVE`, `LISTING`, `ROOM_INFO`, `ROOM_LINK`; relay to client: `ROOM`, `ERROR`, `KEEPALIVE`, `LISTING_ACK`) is written as
+  `length[2] frame[length]`, big endian. `length` is 1 to **64**, with two exceptions from a client that has entered a room: `ROOM_INFO` may be up to **512** and `ROOM_LINK` up to **1029**. Everything the relay sends is at most 64. Anything else (zero, or too long for its type) is a framing error that cannot be recovered on a byte stream: the relay answers `ERROR(MALFORMED)` and closes the session. A stream that ends or is reset ends the session. The frames themselves are exactly the WebSocket ones (no token, no padding, no cookie; the QUIC handshake, with Retry, has already proved the address).
 - **Datagrams.** `DATA` is one frame per QUIC datagram, in the WebSocket layout (`10 dst_vaddr[4] dst_port[2] src_port[2] payload` to the relay; `10 src_vaddr[4] dst_port[2] src_port[2] payload` from it). A datagram is at most 9 + 1100 = **1109 bytes**. A datagram that is not `DATA` (a control frame, an empty one, an unknown type) is counted as malformed and ignored: **a handshake in a datagram does nothing**. `DATA` on the control stream is likewise ignored (in a room) or a protocol error (before one). Datagrams that arrive before the session has entered a room are dropped (`wt_early_datagrams`).
 - **Surplus streams.** The relay reads no stream other than the control stream. A second bidirectional stream and any unidirectional stream the client opens (other than HTTP/3's own) are reset at once; more than 16 of them close the session. QUIC stream limits are 4 bidirectional (the `CONNECT` stream, the control stream, margin) and 8 unidirectional.
 - **One session per QUIC connection.** A second `CONNECT` on the same connection gets HTTP 429.
@@ -115,6 +120,42 @@ WebTransport gives a browser what WebSocket cannot: **unreliable datagrams** tha
 - A member may send to its own address; the relay delivers it back. A destination that is not a current member of the sender's room (an address that is free, outside `10.0.0.0/24`, or a member of another room) is dropped and counted (`unroutable`).
 - Member cap: 8 by default, `2`-`253` configurable (`-max-members`). One cap for the whole relay.
 - **Reserved addresses: `10.0.0.254` and `10.0.0.255` are never a player.** They are set aside for a future relay-side pseudo-member (`.254`: for example the gateway to a native server, see [Future extensions](#future-extensions)) and for broadcast (`.255`). A client must not treat a datagram from either as a player's, and must not use either as a player address. The relay enforces it: `-max-members` is at most 253, so `.254` is never handed to a joiner (before vnet 0.4.0 it accepted 254).
+
+## Room listing
+
+A room's creator can have it shown on the relay's public web page ([brief 17](17-room-list.md)). **A listed room is public**: whoever sees the page can join. Nothing is listed unless the client asks, and the relay stores and shows nothing unless its operator turned the page on (`-rooms`).
+
+**Three frames, one revision.** `rev` numbers a description of the room, starting anywhere and counting up (compared as a 16-bit serial number, so it may wrap).
+
+- `LISTING` announces revision `rev`. `flags`: bit 0 listed, bit 1 the creator is not playing (a dedicated server, not counted), bit 2 a `ROOM_INFO` follows, bit 3 a `ROOM_LINK` follows; the other bits are ignored. `max_players` is the game's own limit, 0 for none shown. `game` is 1 to **32 bytes** of printable ASCII, not only spaces. To take the room off the page send `flags`, `max_players` and `game_len` all 0.
+- `ROOM_INFO` carries the line of text: 1 to 400 bytes of valid UTF-8, at most **100 code points**, without controls (C0, DEL, C1), line or paragraph separators or characters that change the direction of text (`U+061C`, `U+200E`, `U+200F`, `U+2028` to `U+202E`, `U+2066` to `U+2069`).
+- `ROOM_LINK` carries the join link's template, 1 to **1024 bytes** (below).
+
+`ROOM_INFO` and `ROOM_LINK` count only with the `rev` of the `LISTING` that announced them; any other is ignored without an answer. A frame is never split: the longest, `ROOM_LINK` over UDP, is 1045 bytes, below the 1125 of a full `DATA`.
+
+**Answers.** `LISTING_ACK` names the frame type it answers in `which` (`0x08`, `0x09`, `0x0A`). `result` is **0** done, **1** refused (the content breaks a rule; nothing changed, except that a refused link leaves the room without one), **2** off (the operator has turned the page, or the text, off, or allows no link to that site).
+
+- A repeat of the current `rev`, or of a part already applied, is answered again with the same result and changes nothing, so a lost answer is made good by sending again. An older `rev` is ignored.
+- Only the creator (`10.0.0.1`) is listened to. The same frames from another member are ignored, and over UDP they need that member's own token from its own address, as `DATA` does.
+- Without `-rooms` every one of them is answered with result 2. A relay older than these frames ignores them.
+- Changes (new revisions) are limited to one every 2 s with a burst of 5 per room. One too many is not answered, so the client's repeat carries it later. The frames also count against the member's packet and byte rates.
+- A part that a new revision announces again keeps its old value on the page until the new one arrives.
+- The listing goes when the creator leaves or times out, although the room itself may live on. The frames do not keep an idle room open.
+
+**The join link.** The template is where a browser joins the room, with `{code}` where the room code goes, and whatever else that page needs (a game's mod files, say). The relay writes the code in and otherwise passes it on byte for byte: it does not decode, reorder or interpret parameters. It is checked as text:
+
+- printable ASCII `0x21` to `0x7E` without `"` `<` `>` `\` `^` `` ` `` `|`, and no braces other than one `{code}`;
+- `http://` or `https://`, then a host and port without `@`, ending at the first `/`, `?` or `#`; `{code}` comes after them;
+- scheme, host and port must be one of the operator's `-rooms-link-sites` (the host in any case, a default port may be left out). None configured means no links.
+
+**The page.** `GET /rooms` is an HTML page without scripts that reloads itself every 10 s; `GET /rooms.json` is the same as data, for any origin (`Access-Control-Allow-Origin: *`). `?game=NAME` keeps one game (any case). Rooms with the most players come first, then the newest; at most 500 are shown. The relay reuses what it collected for 2 s.
+
+```json
+{"rooms":[{"code":"K7M2QX","game":"Doom","players":2,"max_players":4,"full":false,
+           "info":"MAP01 co-op","join_url":"https://play.example.org/doom/?file=a.wad&join=K7M2QX","age_s":73}]}
+```
+
+`players` is counted by the relay (without a creator that is not playing). `full` means no free address, or `players` has reached `max_players`; a full room has no `join_url`. `max_players`, `info` and `join_url` are left out when there are none; `age_s` is the room's age. Each address may ask 5 times a second (burst 20), then gets HTTP 429. Without `-rooms` both paths are 404. `/stats` has `rooms_listed`, `listing_changes`, `listing_refused`, `listing_rate_limited` and `rooms_page_refused`.
 
 ## Sessions, keepalive and timeouts
 
@@ -238,7 +279,10 @@ All configurable; the defaults are in `relay/config.go`, the flags in `relay/cmd
 | QUIC connections per source address (a session or not) / not yet in a room | 128 / 32 | the connection is refused (QUIC `CONNECTION_REFUSED`); the browser backend falls back to WebSocket |
 | WebTransport datagram queue | 512 datagrams and 64 KiB | datagrams to that client dropped (`wt_datagram_drops`) |
 | WebTransport receive queue (from a client, before the hub) | 512 datagrams or 512 KiB | datagrams from that client dropped (`wt_rx_queue_drops`) |
-| WebTransport control stream: frame length / queued answers / write | 64 bytes / 32 frames / 5 s | the session is closed |
+| WebTransport control stream: frame length / queued answers / write | 64 bytes (`ROOM_INFO` 512, `ROOM_LINK` 1029, in a room) / 32 frames / 5 s | the session is closed |
+| [room listing](#room-listing): changes per room | one per 2 s, burst 5 | not answered |
+| game name / info text / join link | 32 bytes / 100 code points / 1024 bytes | `LISTING_ACK` result 1 |
+| `/rooms` and `/rooms.json` requests per source address | 5/s, burst 20 | HTTP 429 |
 | WebTransport surplus streams | 16 | the session is closed |
 
 Connections of every kind (WebSocket and WebTransport) count together against `max-sessions`, and the per-address numbers above are per source address as seen by the relay (IPv6 by /64, with the /48 factor).
@@ -263,6 +307,7 @@ The relay is a router for the members of a room, not a proxy and not a gateway t
 - **The nonce.** A repeat of a request's nonce is answered with that session's `ROOM`, token included, but only to the session's own address, so a guessed nonce is not enough to learn a token. Clients should still draw the nonce from a cryptographically secure source (vnet uses `getentropy()`, or `rand_s` on Windows, and **fails to create the context** rather than fall back to something weaker): a predictable nonce lets someone else claim it first.
 - **Capacity per source.** One address (IPv6: one /64) can hold at most 128 members, 16 live rooms (counted until the room dies, not until its creator leaves), 128 open WebSockets and 32 WebSockets that have not entered a room yet; the handshake and reply rates are per the same key. An IPv6 /48 (a whole site; a /56 or /64 from the same provider block sits inside one) is limited to 4 times those numbers in total, so a subscriber with many /64s cannot take the relay's room budget (`-max-rooms`) by itself. Because sessions and rooms exist only for sources that echoed a cookie, forged handshakes use none of these budgets. Everyone behind one NAT shares them, including carrier-grade NAT: 128 members is the cap for all players behind one public address (flags below).
 - **Relay-to-client frames carry no token.** The client accepts them only from the relay's address. An attacker who can forge the relay's source address *and* guess the client's port could inject `DATA` or end a session; this is inherent to unauthenticated UDP.
+- **The room list is opt-in on both sides** and then public: the code is on it. Everything on it is written by strangers. The game name and the text reach the HTML only as escaped text, the page runs no script and loads nothing (`Content-Security-Policy`), and a link is shown only to a site the operator named. The page behind such a link gets parameters anyone could have written: it must treat them as untrusted (see [`integration.md`](integration.md#showing-your-room-on-the-relays-page)).
 - **Brute forcing codes.** 30-bit codes with at most 1000 live rooms, plus the per-IP handshake limit, makes guessing impractical but not impossible for a patient attacker with many addresses. Rooms are meant for casual games, not secrets.
 - **WebSocket and WebTransport.** `Origin` can be restricted (`-origins`, which applies to both); by default any origin may connect, because the relay has no ambient credentials to protect. Behind a reverse proxy, `-trust-forwarded-for` makes per-IP limits use the real client address, taken from the **rightmost** `X-Forwarded-For` entry (the one the proxy added; earlier entries are written by the client). Only enable it if the relay is reachable only through the proxy.
 
@@ -298,6 +343,7 @@ The vnet backends implement this; another client should:
 - send `KEEPALIVE` at the suggested interval and treat silence for three intervals as a lost session, counting only time you were running (see [Sessions, keepalive and timeouts](#sessions-keepalive-and-timeouts));
 - time the `KEEPALIVE` round trip if you want the distance to the relay (vnet: `relay_rtt_ms`); the room's `max_members` is in `ROOM` for a lobby that wants to say "full" early (vnet: `max_members`);
 - not count or answer `DATA` with both ports 0 from **its own** address; from others it is a [peer control message](#peer-control-messages), which a client may ignore (to refuse at once instead, answer a `HELLO` with a `NOPE` of the same session);
+- to [list a room](#room-listing), send `LISTING` first and the longer frames only after its answer, repeat until answered, and stop after a few unanswered tries: the relay is older (vnet: five, one a second, then `VNET_LISTING_UNSUPPORTED`);
 - drop `DATA` for ports it has not opened, and payloads over 1100 bytes;
 - on `WebSocket` backpressure (`bufferedAmount` large), drop new datagrams instead of queueing stale ones.
 
@@ -306,7 +352,8 @@ The vnet backends implement this; another client should:
 - The version byte is in `CREATE_ROOM`/`JOIN_ROOM` and echoed in `ROOM`/`ERROR`. This relay speaks **version 1** only; any other value gets `ERROR(BAD_VERSION)` carrying the relay's version.
 - **Protocol version 1 is frozen** as of vnet v0.2.0 (the release that contained it; `RETRY` and `PATH_CHALLENGE`/`PATH_RESPONSE` are part of it). Released clients (v0.2.0 on) and relays interoperate on exactly these frames. From here on version 1 may only be *extended*, in the ways below; anything that changes the meaning of an existing frame is version 2.
 - **What may still be added to version 1** (old clients keep working because they ignore what they do not know): new frame types, new `ERROR` reasons (old clients treat an unknown reason as a protocol error, `VNET_EPROTO`, so a new reason should only be sent in reply to a new frame type that an old client cannot have sent), and more trailing bytes in a `ROOM` that answers one of the new `*_EXT` handshakes below, which only a client that knows them can have sent. **Not allowed:** a longer `ROOM` in answer to a plain `CREATE_ROOM`/`JOIN_ROOM` (corrected Dec 2026: this document used to say old clients ignore the extra bytes, but every vnet client from v0.2.0 to v0.5.0 drops a `ROOM` that is not exactly 38 bytes, so it would never enter the room; send new information in a new frame type instead), a new meaning for the padding, a new field inside an existing frame, a different length for an existing frame's fixed part.
-- **How version 1 is extended (decided in vnet 0.4.0): by new frame types, never by giving meaning to the padding.** The padding bytes of `CREATE_ROOM`/`JOIN_ROOM` (and the 64-byte minimum) exist to bound amplification and stay **zero, and ignored**, forever. A feature that needs options at handshake time takes new frame types: `CREATE_ROOM_EXT` and `JOIN_ROOM_EXT` (type bytes allocated from `0x08` upward for client frames; `0x83` upward for relay frames), each carrying a length-prefixed list of tagged options, answered by `ROOM` with whatever trailing bytes the feature defines. A relay of this version that is sent a type it does not know drops it silently over UDP (counted as `malformed`) and, over WebSocket and WebTransport, answers `ERROR(MALFORMED)` and closes the connection, as for any malformed first frame; the client sees a handshake timeout or error and can retry with the plain frame. (The type numbers are proposals; the brief that first needs them confirms them.) One mechanism, so two features can never claim the same padding byte.
+- **How version 1 is extended (decided in vnet 0.4.0): by new frame types, never by giving meaning to the padding.** The padding bytes of `CREATE_ROOM`/`JOIN_ROOM` (and the 64-byte minimum) exist to bound amplification and stay **zero, and ignored**, forever. A feature that needs options at handshake time takes new frame types: `CREATE_ROOM_EXT` and `JOIN_ROOM_EXT` (type bytes allocated from `0x0B` upward for client frames; `0x84` upward for relay frames), each carrying a length-prefixed list of tagged options, answered by `ROOM` with whatever trailing bytes the feature defines. A relay of this version that is sent a type it does not know drops it silently over UDP (counted as `malformed`) and, over WebSocket and WebTransport, answers `ERROR(MALFORMED)` and closes the connection, as for any malformed first frame; the client sees a handshake timeout or error and can retry with the plain frame. (The type numbers are proposals; the brief that first needs them confirms them.) One mechanism, so two features can never claim the same padding byte.
+- [Room listing](#room-listing) (vnet 0.7.0) added the frame types `0x08` to `0x0A` and `0x83` in this way. An older relay ignores them; an older client never sends them, so it never gets the answer.
 - The WebTransport carriage (control stream with 2-byte lengths, `DATA` in datagrams) is part of version 1; it adds no frame types.
 - [Peer control messages](#peer-control-messages) (vnet 0.6.0) are a convention between clients inside version 1; they have a version byte of their own and change no frame.
 - Not in version 1, and left to later briefs: peer join/leave notifications, broadcast addresses, host migration, rejoin after a drop (Bit Riot brief 13), encryption of the UDP path, and the items under Future extensions.
