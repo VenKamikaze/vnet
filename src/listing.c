@@ -131,16 +131,6 @@ void vnet__listing_set(vnet_listing_state *ls, const vnet_listing *l) {
     }
 }
 
-void vnet__listing_reset(vnet_listing_state *ls) {
-    ls->have_sent = 0;
-    memset(&ls->sent, 0, sizeof ls->sent);
-    ls->rev = 0;
-    ls->part = 0;
-    ls->sends = 0;
-    ls->next_send = ls->next_change = 0;
-    ls->answered = ls->unsupported = ls->refused = 0;
-}
-
 // What is wanted is not what the relay was last told. (A room that was never
 // listed has nothing to take back.)
 static int changed(const vnet_listing_state *ls) {

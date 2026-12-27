@@ -29,6 +29,7 @@ typedef struct listing_content {
     uint8_t url[VNET_MAX_JOIN_URL];
 } listing_content;
 
+// One per session, which has one room: all zeros to begin with.
 typedef struct vnet_listing_state {
     listing_content want;  // the newest the application asked for
     listing_content sent;  // the content of `rev`
@@ -46,8 +47,6 @@ typedef struct vnet_listing_state {
 int vnet__listing_check(const vnet_listing *l);
 // Take `l`, which has passed the check, as what is wanted now.
 void vnet__listing_set(vnet_listing_state *ls, const vnet_listing *l);
-// A new session: a new room, which has nothing yet. What is wanted stays.
-void vnet__listing_reset(vnet_listing_state *ls);
 // The frame to send now, if there is one: its length (type byte first, no
 // token) or 0. `out` holds LISTING_FRAME_MAX bytes.
 size_t vnet__listing_poll(vnet_listing_state *ls, uint64_t now, uint8_t *out);

@@ -118,7 +118,6 @@ static void fail(vnet *v, rc_state *st, int err) {
     if (st->phase == RC_FAILED) return;
     st->phase = RC_FAILED;
     st->error = err;
-    vnet__listing_reset(&st->listing);
     vnet__direct_leave(st->direct);
     vnet__logf(v, VNET_LOG_WARN, "relay session failed: %s", vnet_strerror(err));
 }
@@ -284,7 +283,6 @@ static void enter_ready(rc_state *st, uint64_t now) {
     vnet__direct_enter(st->direct, st->octet, now);
     st->ka_next = now + st->keepalive_ms;
     st->ka_pending = 0;
-    vnet__listing_reset(&st->listing);  // a new room has no listing yet
 }
 
 // The room list's frame that is due, if any.
