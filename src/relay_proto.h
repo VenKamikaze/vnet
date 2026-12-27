@@ -24,8 +24,25 @@
 #define RELAY_T_PATH_RESPONSE 0x06   /* client to relay (UDP): type token cookie[8] */
 #define RELAY_T_RETRY 0x07           /* relay to client (UDP): repeat the handshake with this cookie */
 #define RELAY_T_DATA 0x10
+#define RELAY_T_LISTING 0x08      /* the room list, from the room's creator */
+#define RELAY_T_ROOM_INFO 0x09
+#define RELAY_T_ROOM_LINK 0x0A
 #define RELAY_T_ROOM 0x81
 #define RELAY_T_ERROR 0x82
+#define RELAY_T_LISTING_ACK 0x83  /* relay to client: rev[2] which result */
+
+// LISTING's flags, and the results of a LISTING_ACK (any but 0 is a refusal).
+#define RELAY_LIST_LISTED 0x01
+#define RELAY_LIST_HOST_AWAY 0x02
+#define RELAY_LIST_INFO 0x04
+#define RELAY_LIST_LINK 0x08
+#define RELAY_LIST_DONE 0
+#define RELAY_LIST_REFUSED 1
+#define RELAY_LIST_OFF 2
+#define RELAY_LISTING_ACK_LEN (1 + 2 + 1 + 1)
+// ROOM_INFO and ROOM_LINK at their longest: type rev[2] len[2] bytes.
+#define RELAY_ROOM_INFO_MAX (5 + VNET_MAX_ROOM_INFO * 4)
+#define RELAY_ROOM_LINK_MAX (5 + VNET_MAX_JOIN_URL)
 
 #define RELAY_E_BAD_VERSION 1
 #define RELAY_E_ROOM_NOT_FOUND 2
@@ -58,7 +75,10 @@
 // WebTransport: control frames travel on one stream, each preceded by a 2-byte
 // big-endian length of at most RELAY_WT_CTL_MAX; DATA is a datagram in the
 // WebSocket layout (no token). The datagram has to hold a whole DATA frame.
+// ROOM_INFO and ROOM_LINK, which a client only sends to a relay that has
+// answered a LISTING, may be longer: up to 512 and RELAY_ROOM_LINK_MAX.
 #define RELAY_WT_CTL_MAX 64
+#define RELAY_WT_INFO_CTL_MAX 512
 #define RELAY_WT_DATA_MAX (RELAY_DATA_HDR_WS + VNET_MAX_DATAGRAM)
 
 // After entering a room over a transport that cannot promise to carry

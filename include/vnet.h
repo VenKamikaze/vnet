@@ -82,7 +82,7 @@ extern "C" {
 #endif
 
 #define VNET_VERSION_MAJOR 0
-#define VNET_VERSION_MINOR 6
+#define VNET_VERSION_MINOR 7
 #define VNET_VERSION_PATCH 0
 
 /* The version of the library that is linked in, e.g. "0.4.0": for logs and bug
@@ -362,6 +362,67 @@ typedef struct vnet_ice_server {
     const char *credential;       /* NULL for STUN; not used yet */
 } vnet_ice_server;
 
+/*
+ * The room list (relay contexts; see "The room list" in doco/integration.md).
+ * A relay that has it on shows the rooms that ask to be shown on a public web
+ * page, with the number of players, the game's name, a line of text and a link
+ * that joins.
+ *
+ * LISTING A ROOM MAKES IT PUBLIC: whoever can see the page can join. That is why
+ * a room is not listed unless the game asks. Ask the player, with a setting that
+ * says so.
+ *
+ * Only the room's creator describes it. Nothing is ever cut off to fit: what is
+ * too long or breaks a rule below is VNET_EINVAL.
+ */
+#define VNET_MAX_GAME_NAME 32    /* bytes, printable ASCII */
+#define VNET_MAX_ROOM_INFO 100   /* characters (Unicode code points), UTF-8 */
+#define VNET_MAX_JOIN_URL 1024   /* bytes, {code} included as written */
+
+typedef struct vnet_listing {
+    int listed;           /* 0 (the default): not on the relay's page; the other
+                             fields are then ignored */
+    const char *game;     /* e.g. "UT2004"; required when listed: 1 to
+                             VNET_MAX_GAME_NAME bytes of printable ASCII, not
+                             only spaces */
+    const char *info;     /* NULL, "" or up to VNET_MAX_ROOM_INFO characters of
+                             UTF-8, without control characters, line breaks or
+                             characters that change the direction of text */
+    int max_players;      /* the game's own limit, 0 to 255; 0 = not shown. The
+                             relay counts the players itself */
+    int host_not_playing; /* 1: the creator is a dedicated server, so it is not
+                             counted as a player */
+    const char *join_url; /* NULL or "": no link. Else where a browser joins this
+                             room, with {code} where the room code goes:
+                             "https://play.example.org/doom/?join={code}".
+                             "http://" or "https://", then host and port (no "@",
+                             no {code}), and {code} exactly once after them. At
+                             most VNET_MAX_JOIN_URL bytes of printable ASCII
+                             without space, " < > \ ^ ` | and braces other than
+                             {code}. The relay only shows a link to a site its
+                             operator allows.
+
+                             It carries whatever else the page needs to start the
+                             same game, such as a list of mod files; the relay
+                             passes it on as it is. Build those parameters first
+                             and append "&join={code}" as plain text:
+                             URLSearchParams and encodeURIComponent() turn {code}
+                             into "%7Bcode%7D", which is not the placeholder and
+                             is VNET_EINVAL. The link is as public as the room,
+                             and whoever wrote it, the page it leads to must treat
+                             its parameters as untrusted */
+} vnet_listing;
+
+/* vnet_status_info.listing */
+#define VNET_LISTING_NONE        0 /* not listed */
+#define VNET_LISTING_PENDING     1 /* the relay has not yet answered everything */
+#define VNET_LISTING_LISTED      2 /* the relay has it as last asked */
+#define VNET_LISTING_UNSUPPORTED 3 /* this relay is too old, or has the page off.
+                                      Not an error: the session goes on */
+/* vnet_status_info.listing_refused: parts the relay does not show. */
+#define VNET_LISTING_NO_INFO 1     /* its operator turned the text off */
+#define VNET_LISTING_NO_LINK 2     /* its operator allows no links to this site */
+
 /* A set of loopback hosts that can reach one another. Opaque. */
 typedef struct vnet_loopback_network vnet_loopback_network;
 
@@ -486,6 +547,14 @@ typedef struct vnet_config {
     int ice_server_count;         /* with ice_servers != NULL; 0 = none, so only
                                      players on one network, or with public
                                      addresses, find each other */
+
+    /* Added in 0.7.0 (again at the end). */
+    const vnet_listing *listing;  /* NULL = not listed. Else the same as a call
+                                     of vnet_set_listing() right after
+                                     vnet_create(); with `listed` set, a `room`
+                                     to join or a backend that is not a relay is
+                                     VNET_EINVAL. It and its strings need to live
+                                     only during vnet_create() */
 } vnet_config;
 
 /* Set `cfg` to defaults (equivalent to zeroing it). */
@@ -663,6 +732,12 @@ typedef struct vnet_status_info {
                                 only: add the other peer's for a peer RTT */
     int max_members;         /* relay: the room's member limit (from ROOM),
                                 once READY; 0 otherwise */
+    /* Added in 0.7.0: */
+    int listing;             /* VNET_LISTING_*: what became of the room's listing.
+                                NONE for a joiner, for other backends and once
+                                the session has failed */
+    int listing_refused;     /* bits VNET_LISTING_NO_*; a room can be LISTED
+                                without its text or its link */
 } vnet_status_info;
 
 /*
@@ -728,6 +803,25 @@ int vnet_peer_path(vnet *v, const vnet_addr *peer);
  * backend that is not a relay backend.
  */
 int vnet_set_direct(vnet *v, int direct);
+
+/* ------------------------------------------------------------------ */
+/* The room list                                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Put this context's room on the relay's page, change what it says there, or
+ * take it off (see vnet_listing above: a listed room is public). The room's
+ * creator only. Call it at any time, also before the room is entered, and as
+ * often as you like, e.g. every frame: the same content again does nothing, and
+ * changes go out at most one every 2 s, the newest winning. Strings are copied.
+ * It is sent and, if lost, repeated from vnet_poll(); vnet_status() says how far
+ * it has got (`listing`, `listing_refused`). After UNSUPPORTED nothing more is
+ * sent in this session.
+ *   listing NULL, or `listed` 0: take the room off the page.
+ * Returns 0; VNET_EINVAL (NULL context, or a field that breaks its rules:
+ * nothing changes) or VNET_ENOTSUP (a joiner, or a backend that is not a relay).
+ */
+int vnet_set_listing(vnet *v, const vnet_listing *listing);
 
 /* ------------------------------------------------------------------ */
 /* Statistics                                                          */

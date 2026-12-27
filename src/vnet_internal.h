@@ -148,6 +148,8 @@ int vnet__relay_udp_init(vnet *v, const vnet_config *cfg);
 int vnet__relay_ws_init(vnet *v, const vnet_config *cfg);
 int vnet__relay_wt_init(vnet *v, const vnet_config *cfg);
 int vnet__relay_auto_init(vnet *v, const vnet_config *cfg);
+// vnet_set_listing() for a relay context; VNET_ENOTSUP for any other.
+int vnet__relay_set_listing(vnet *v, const vnet_listing *listing);
 // Transport constructors (the WebSocket and WebTransport ones also exist in
 // native builds, where they return VNET_ENOTSUP).
 int vnet__relay_wt_check_args(const char *url, const char *cert_sha256, uint8_t hash[32], int *hashlen);

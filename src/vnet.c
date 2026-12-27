@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "direct.h"
+#include "listing.h"
 #include "vnet_internal.h"
 
 #include <stdio.h>
@@ -146,6 +147,12 @@ static vnet *create(const vnet_config *cfg_in, int *err, const relay_transport_o
     if (rc != VNET_OK) {
         vnet__logf(v, VNET_LOG_ERROR, "bad `direct` or `ice_servers` (direct paths need a relay backend, and ICE "
                                       "servers are \"stun:host:port\")");
+        goto fail;
+    }
+    if (cfg.listing && cfg.listing->listed &&
+        (!is_relay || (cfg.room && cfg.room[0]) || vnet__listing_check(cfg.listing) != VNET_OK)) {
+        vnet__logf(v, VNET_LOG_ERROR, "bad `listing` (only the creator of a relay room can list it; see vnet_listing)");
+        rc = VNET_EINVAL;
         goto fail;
     }
     if (ops) {  // test seam: a relay backend over the caller's transport
@@ -320,6 +327,11 @@ int vnet_set_direct(vnet *v, int direct) {
     if (direct != VNET_DIRECT_OFF && direct != VNET_DIRECT_AUTO) return VNET_EINVAL;
     vnet__direct_set(d, direct, vnet__now(v));
     return VNET_OK;
+}
+
+int vnet_set_listing(vnet *v, const vnet_listing *listing) {
+    if (!v) return VNET_EINVAL;
+    return vnet__relay_set_listing(v, listing);
 }
 
 void vnet_get_stats(const vnet *v, vnet_stats *out) {

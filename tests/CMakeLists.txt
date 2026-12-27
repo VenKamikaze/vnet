@@ -41,6 +41,7 @@ add_executable(vnet_tests
     test_api_polish.cpp
     test_inbox.cpp
     test_direct.cpp
+    test_listing.cpp
     test_util.h
     relay_test_util.h
     direct_test_util.h)
