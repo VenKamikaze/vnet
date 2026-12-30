@@ -9,8 +9,17 @@ Virtual UDP for games: a small, dependency-free C11 library with a non-blocking 
 | relay over UDP (`VNET_BACKEND_RELAY_UDP`) | native clients in shared rooms with virtual addresses `10.0.0.N` |
 | relay over WebSocket (`VNET_BACKEND_RELAY_WS`) | browser (Emscripten) clients, in the same rooms as native ones |
 | relay over WebTransport (`VNET_BACKEND_RELAY_WT`) | browser clients with real unreliable datagrams (no head-of-line blocking) |
-| auto (`VNET_BACKEND_RELAY_AUTO`) | one constant for every build: WebTransport then WebSocket in a browser, the relay over UDP natively; same game code |
-| impairment layer | latency, jitter, loss, duplication, reordering on top of any backend |
+| auto (`VNET_BACKEND_RELAY_AUTO`) | one constant for every build: WebTransport, then WebSocket, in a browser; the relay over UDP natively; same game code |
+
+On top of a backend:
+
+| Feature | Use |
+|---|---|
+| direct paths over **WebRTC** (`vnet_config.direct`) | two browsers in a room send straight to each other, and through the relay when they cannot; off by default, because it shows players each other's IP address |
+| room list (`vnet_set_listing()`) | show a room, with a link to join it, on the relay's public page; off by default |
+| impairment (`vnet_config.impair`) | latency, jitter, loss, duplication, reordering on any backend, for tests |
+
+What is tried first and what it falls back to is in [Transports and fallbacks](#transports-and-fallbacks).
 
 The relay itself is a small Go server in [`relay/`](relay/README.md); its wire protocol is in [`doco/relay-protocol.md`](doco/relay-protocol.md). Work briefs and decisions are in [`doco/`](doco/README.md).
 
@@ -113,25 +122,46 @@ scripts/setup-firefox.sh               # once, optional: a pinned Firefox releas
 scripts/test-browser.sh                # builds relay, native peer and wasm page; runs Chromium, and Firefox if installed, via Playwright
 ```
 
-## Transports compared
+## Transports and fallbacks
 
-How a client reaches the relay (and, for completeness, a peer directly). Pick `VNET_BACKEND_RELAY_AUTO` in browser builds unless you know better; a game written for it needs no changes to run over either browser transport.
+A player reaches the relay over one of three transports. Two browsers in the same room can also send to each other directly, over WebRTC. The game's code is the same for all of them.
 
-| | Native UDP (`RELAY_UDP`) | WebSocket (`RELAY_WS`) | WebTransport (`RELAY_WT`) |
+### What is tried, and what it falls back to
+
+With `VNET_BACKEND_RELAY_AUTO`, the one to pick unless you know better:
+
+| Build | 1. Enter the room | If that does not work | 2. Once in the room, with `direct` on |
 |---|---|---|---|
-| Runs in | native programs | browsers (Emscripten) | browsers (Emscripten) |
-| Semantics | unreliable datagrams | **reliable, ordered** byte stream carrying datagram-sized messages; one lost TCP segment delays everything behind it (head-of-line blocking) | unreliable datagrams (QUIC); a lost datagram is lost and delays nothing |
-| What the game sees | datagrams may be lost, duplicated, reordered | the same API, but nothing is ever lost or reordered unless the relay drops it (do not rely on that) | datagrams may be lost, reordered (rarely duplicated) |
-| Browser support | n/a | all | Chrome/Edge 97+, Firefox 114+, Safari 26.4+ (macOS, iOS): [Baseline](https://web-platform-dx.github.io/web-features/) "newly available" since 2026-03-24, not yet "widely available"; `serverCertificateHashes` (used for local development) is Chrome/Edge 100+, Firefox 125+, Safari 26.4+ |
-| Relay port | UDP 7777 | TCP 8080, or 443 behind a TLS proxy | UDP (443 or any), HTTP/3 |
-| TLS | none (the UDP path is not encrypted) | `wss://` via a reverse proxy (Caddy, nginx) | built in (QUIC); needs a certificate the browser trusts |
-| Hosting needs | open a UDP port | any HTTP proxy | a public CA certificate, a UDP port the network lets through (some corporate networks and mobile carriers block outgoing UDP/443), the relay itself terminating QUIC (no proxy in front) |
-| Local development | `-udp 127.0.0.1:7777` | `ws://127.0.0.1:8080/vnet` | `-wt 127.0.0.1:4433 -dev-cert`, hash passed as `relay_cert_sha256` |
-| Max datagram | `VNET_MAX_DATAGRAM` (1100) | 1100 | 1100 (a browser's `maxDatagramSize` may report less; vnet checks what really fits) |
-| Connection setup | 1 round trip (+1 for the stateless retry) | TCP + TLS + HTTP upgrade | QUIC + TLS 1.3 + one Retry round trip + HTTP/3 `CONNECT` |
-| Falls back to | n/a | n/a | `RELAY_AUTO` falls back to WebSocket on error, timeout (`wt_timeout_ms`, 3 s) or a failed datagram-size check |
+| browser | **WebTransport** | **WebSocket** | **WebRTC** to each other browser that has it on too; every other pair stays on the relay |
+| native | **UDP** to the relay | nothing: the context becomes `FAILED` | nothing: stays on the relay |
 
-Using it from a browser build:
+The two steps are separate, and so are their fallbacks:
+
+- **WebTransport to WebSocket, once, before the room is entered.** It happens when WebTransport cannot be opened (an older browser, blocked UDP, a relay without `-wt`), when the room is not entered within `wt_timeout_ms` (default 3 s), or when a full-size datagram does not fit. From `READY` on the transport never changes: if it is lost, the context is `FAILED` and the game makes a new one. A refusal by the relay (no such room, room full) is final and is not tried again over WebSocket.
+- **WebRTC to relay, per pair of players, at any time.** Datagrams go through the relay until the direct path works, and again when it stops working: at once if the browser reports the loss, otherwise after about a second of silence. vnet tries again by itself later. The game stays `READY` throughout.
+- **WebRTC never replaces the relay connection.** The players set up their direct paths through the relay and fall back to it, so a player who loses the relay loses the session, direct paths included.
+- **There is no TURN server and no fallback to one.** The relay already does that job.
+
+`vnet_status()` names the transport to the relay (`st.transport`: `"relay-wt"`, `"relay-ws"` or `"relay-udp"`). `vnet_peer_path(v, &peer)` tells whether one player is reached directly or through the relay.
+
+### Compared
+
+| | UDP (`RELAY_UDP`) | WebSocket (`RELAY_WS`) | WebTransport (`RELAY_WT`) | WebRTC (`vnet_config.direct`) |
+|---|---|---|---|---|
+| Runs in | native programs | browsers (Emscripten) | browsers (Emscripten) | browsers (Emscripten) |
+| Connects | player to relay | player to relay | player to relay | player to player, beside the relay connection |
+| Semantics | unreliable datagrams | **reliable, ordered** byte stream carrying datagram-sized messages; one lost TCP segment delays everything behind it (head-of-line blocking) | unreliable datagrams (QUIC); a lost datagram is lost and delays nothing | unreliable datagrams (an unordered data channel without retransmission) |
+| What the game sees | datagrams may be lost, duplicated, reordered | the same API, but nothing is ever lost or reordered unless the relay drops it (do not rely on that) | datagrams may be lost, reordered (rarely duplicated) | datagrams may be lost, reordered, and around a change of path also duplicated; the round-trip time changes with the path |
+| Browser support | n/a | all | Chrome/Edge 97+, Firefox 114+, Safari 26.4+ (macOS, iOS): [Baseline](https://web-platform-dx.github.io/web-features/) "newly available" since 2026-03-24, not yet "widely available"; `serverCertificateHashes` (used for local development) is Chrome/Edge 100+, Firefox 125+, Safari 26.4+ | tested in Chromium and Firefox, also with each other; not tested in Safari |
+| Relay port | UDP 7777 | TCP 8080, or 443 behind a TLS proxy | UDP (443 or any), HTTP/3 | none of its own |
+| Encryption | none | `wss://` via a reverse proxy (Caddy, nginx), as far as the relay | built in (QUIC), as far as the relay; needs a certificate the browser trusts | end to end (DTLS) |
+| **Who learns a player's IP address** | the relay | the relay | the relay | the relay, **every player in the room who has it on**, and a STUN server (by default Cloudflare's) |
+| Hosting needs | open a UDP port | any HTTP proxy | a public CA certificate, a UDP port the network lets through (some corporate networks and mobile carriers block outgoing UDP/443), the relay itself terminating QUIC (no proxy in front) | nothing; an operator can forbid it with `-direct=off` |
+| Local development | `-udp 127.0.0.1:7777` | `ws://127.0.0.1:8080/vnet` | `-wt 127.0.0.1:4433 -dev-cert`, hash passed as `relay_cert_sha256` | as the transport to the relay |
+| Max datagram | `VNET_MAX_DATAGRAM` (1100) | 1100 | 1100 (a browser's `maxDatagramSize` may report less; vnet checks what really fits) | 1100 |
+| Connection setup | 1 round trip (+1 for the stateless retry) | TCP + TLS + HTTP upgrade | QUIC + TLS 1.3 + one Retry round trip + HTTP/3 `CONNECT` | through the relay, in the background; an attempt gets 15 s |
+
+### In a browser build
 
 ```c
 vnet_config cfg = {.backend = VNET_BACKEND_RELAY_AUTO,   /* was VNET_BACKEND_RELAY_WS: nothing else changes */
@@ -144,19 +174,15 @@ printf("connected over %s\n", st.transport);              /* "relay-wt" or "rela
 
 `relay_wt` names the WebTransport URL when it differs from the one derived from `relay` (another port, or a `ws://` development relay); `relay_cert_sha256` pins a development certificate (leave it NULL in production); `wt_timeout_ms` is how long WebTransport gets before the WebSocket is tried (default 3 s). The fallback happens only before the room is entered: after `READY` the transport never changes (a lost session is `VNET_ECLOSED`, as before). Native builds return `VNET_ENOTSUP` for `RELAY_WT`, and `RELAY_AUTO` there means `RELAY_UDP`: give the relay's UDP address in `relay_udp` (or in `relay`, if it has no `scheme://`), so one `vnet_config` with both `relay` (the URL) and `relay_udp` (`host:port`) serves every build. `vnet_config.wake` is called from the browser event that queued a frame, so a hidden tab can poll from events (see [`doco/integration.md`](doco/integration.md#hidden-browser-tabs)). Operating the WebTransport endpoint (certificates, firewall, Docker) is in [`relay/README.md`](relay/README.md#webtransport-http3-datagrams).
 
-### Direct paths between browsers
+### Direct paths between browsers (WebRTC)
 
-With `vnet_config.direct = VNET_DIRECT_AUTO`, two browser players of a room who both have it on exchange their datagrams over a WebRTC data channel, without the relay, whenever their networks allow it. It is faster and takes load off the relay, needs no relay upgrade and no change to the game, and falls back to the relay by itself. All other pairs (native members, older versions, networks that block UDP) stay on the relay in the same room.
+```c
+cfg.direct = settings.allow_direct ? VNET_DIRECT_AUTO : VNET_DIRECT_OFF;   /* off is the default */
+```
 
-| | Through the relay | Direct (`vnet_config.direct`) |
-|---|---|---|
-| Between | all members | two browsers that both turned it on |
-| Path | up to the relay and down again | straight to the other player |
-| Semantics | those of the transport, above | unreliable datagrams of the same size |
-| Encryption | as the transport, up to the relay | end to end (DTLS) |
-| **Who learns a player's IP address** | the relay | **every player in the room who has it on**, and a STUN server (by default Cloudflare's) |
+Two browser players of a room who both have it on exchange their datagrams over a WebRTC data channel whenever their networks allow it. That is faster, takes load off the relay, and needs no relay upgrade and no other change to the game. All other pairs stay on the relay in the same room: native members, versions before 0.6.0, players who have it off, and networks that do not let the two reach each other.
 
-**It is off by default because of the last row.** Offer it as a setting the player understands; see [`doco/integration.md`](doco/integration.md#direct-paths-between-players). An operator can forbid it with the relay's `-direct=off`.
+**It is off by default because it shows players each other's IP address.** Offer it as a setting the player understands; see [`doco/integration.md`](doco/integration.md#direct-paths-between-players-webrtc), also for [why two players may not get a direct path](doco/integration.md#when-there-is-no-direct-path).
 
 ### A page of the games on a relay
 
@@ -195,6 +221,15 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on
 With Go installed, the same `ctest` run also builds the relay, runs its Go tests (`relay_go_tests`) and the integration tests that start it (option `VNET_BUILD_RELAY`, default on when `go` is found). `scripts/test-browser.sh` runs the browser tests, and `scripts/loadtest.sh` the load sanity test (50 rooms x 4 clients x 30 packets/s).
 
 The test suite needs GoogleTest (`apt install libgtest-dev`, or it is fetched with `FetchContent` from git). The IPv6 UDP test needs a `::1` interface; it skips without one unless `VNET_REQUIRE_IPV6=1` is set in the environment (CI sets it), in which case a missing `::1` fails the test. Options: `VNET_BUILD_TESTS`, `VNET_BUILD_SMOKE` (only the plain-C smoke test, for cross builds), `VNET_INSTALL`, `VNET_WARNINGS_AS_ERRORS`.
+
+Linux on ARM (aarch64), cross-compiled. The relay is pure Go and needs no C compiler:
+
+```sh
+(cd relay && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o ../build-aarch64/vnet-relay ./cmd/vnet-relay)
+cmake -S . -B build-aarch64 -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+  -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF
+cmake --build build-aarch64
+```
 
 Windows via MinGW-w64 cross-compile:
 
