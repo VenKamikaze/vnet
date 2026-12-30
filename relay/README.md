@@ -4,7 +4,10 @@ One static Go binary that lets browser and native players share a room and excha
 
 - native clients: UDP (default port 7777) with the `VNET_BACKEND_RELAY_UDP` backend;
 - browsers: a WebSocket at `/vnet` (default HTTP port 8080) with `VNET_BACKEND_RELAY_WS` (Emscripten builds);
-- browsers, optionally: WebTransport datagrams at `/vnet` over HTTP/3 (UDP, off unless `-wt` is given) with `VNET_BACKEND_RELAY_WT`, or `VNET_BACKEND_RELAY_AUTO`, which tries WebTransport and falls back to the WebSocket. See [WebTransport](#webtransport-http3-datagrams).
+- browsers, optionally: WebTransport datagrams at `/vnet` over HTTP/3 (UDP, off unless `-wt` is given) with `VNET_BACKEND_RELAY_WT`, or `VNET_BACKEND_RELAY_AUTO`, which tries WebTransport and falls back to the WebSocket. See [WebTransport](#webtransport-http3-datagrams);
+- between two browsers, if the game and both players turn it on: **WebRTC**, straight from one to the other. The relay passes on the messages that set it up and carries the datagrams whenever it does not work. It needs no port and no setting here. See [direct paths](#direct-paths-webrtc).
+
+The order in which a client tries these, and what it falls back to, is in the [top-level README](../README.md#transports-and-fallbacks).
 
 ## Run it
 
@@ -27,7 +30,7 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | Flag | Default | Meaning |
 |---|---|---|
 | `-udp` | `:7777` | UDP listen address; empty disables native clients |
-| `-http` | `:8080` | HTTP listen address; empty disables WebSocket. Serves `/vnet`, `/healthz`, `/stats` |
+| `-http` | `:8080` | HTTP listen address; empty disables WebSocket. Serves `/vnet` and `/healthz`, and `/rooms` and `/rooms.json` with `-rooms` |
 | `-max-members` | 8 | members per room, creator included (2..253; `10.0.0.254` and `.255` are reserved) |
 | `-max-rooms` | 1000 | rooms at once |
 | `-max-sessions` | 20000 | members at once (also caps open WebSockets and WebTransport connections, together) |
@@ -39,7 +42,7 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-ipv6-prefix-factor` | 4 | an IPv6 /48 may hold this many times the per-address caps in total, so many /64s of one subscriber cannot take the whole relay |
 | `-ws-queue-bytes` | 65536 | bytes queued per WebSocket client before its datagrams are dropped (worst-case memory is roughly this times the number of stuck clients) |
 | `-room-idle` | 30m | close a room that has carried no data for this long |
-| `-direct` | `on` | `off` keeps members from setting up [direct paths](#direct-paths) with each other |
+| `-direct` | `on` | `off` keeps members from setting up [direct paths](#direct-paths-webrtc) with each other |
 | `-session-timeout` | 15s | drop a member silent for this long |
 | `-keepalive` | 5s | keepalive interval suggested to clients |
 | `-client-pps`, `-client-bps` | 600, 600000 | per-client sustained packet and byte rates (bursts are twice that) |
@@ -61,9 +64,9 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 
 The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
 
-### Direct paths
+### Direct paths (WebRTC)
 
-Two browser players who both have direct paths on (`vnet_config.direct`, vnet 0.6.0 or later) can exchange datagrams without the relay. That is faster and takes their traffic off the relay, and it **shows the two players each other's IP address**, which the relay otherwise hides. It is off unless the game turns it on, and the relay cannot turn it on for them.
+Two browser players who both have direct paths on (`vnet_config.direct`, vnet 0.6.0 or later) can exchange datagrams over WebRTC, without the relay. That is faster and takes their traffic off the relay, and it **shows the two players each other's IP address**, which the relay otherwise hides. It is off unless the game turns it on, and the relay cannot turn it on for them.
 
 The members set such a path up with messages to each other that the relay forwards like any other `DATA` (destination port 0; [`doco/relay-protocol.md`](../doco/relay-protocol.md#peer-control-messages)). With `-direct=off` (or `VNET_RELAY_DIRECT=off`) the relay drops those and counts them as `direct_blocked` in `/stats`; everyone then stays on the relay, and no game datagram is affected, because nothing can send one to port 0. A member's own port-0 frames, to its own address, still pass.
 
@@ -117,7 +120,7 @@ The page changes within a few seconds of a room changing (the relay keeps what i
 
 ## WebTransport (HTTP/3 datagrams)
 
-WebTransport lets a browser send **unreliable datagrams** to the relay, so one lost packet does not hold up the ones behind it (as a lost TCP segment does for a WebSocket). It is the better transport for client/server games and for lockstep play on lossy links, but it needs more from the host than a WebSocket does; see the comparison table in the [top-level README](../README.md#transports-compared). The browser backend `VNET_BACKEND_RELAY_AUTO` uses it where it works and falls back to the WebSocket where it does not, so **keep the WebSocket endpoint running**.
+WebTransport lets a browser send **unreliable datagrams** to the relay, so one lost packet does not hold up the ones behind it (as a lost TCP segment does for a WebSocket). It is the better transport for client/server games and for lockstep play on lossy links, but it needs more from the host than a WebSocket does; see the comparison table in the [top-level README](../README.md#transports-and-fallbacks). The browser backend `VNET_BACKEND_RELAY_AUTO` uses it where it works and falls back to the WebSocket where it does not, so **keep the WebSocket endpoint running**.
 
 ### Development: a certificate pinned by hash
 

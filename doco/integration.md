@@ -62,7 +62,7 @@ A relay restart ends every room, so a match cannot be resumed through it.
 
 ### Showing the connection
 
-While `CONNECTING` show "connecting"; give up yourself after a time that suits the UI (`relay_timeout_ms`, default 10 s, bounds the handshake). With `VNET_BACKEND_RELAY_AUTO` in a browser the WebTransport attempt can add up to `wt_timeout_ms` (3 s) before the WebSocket one starts: show `st.transport` once `READY`.
+While `CONNECTING` show "connecting"; give up yourself after a time that suits the UI (`relay_timeout_ms`, default 10 s, bounds the handshake). With `VNET_BACKEND_RELAY_AUTO` in a browser the WebTransport attempt can add up to `wt_timeout_ms` (3 s) before the WebSocket one starts: show `st.transport` once `READY`. It names the way to the relay only; which players are reached directly is per player, see [direct paths](#direct-paths-between-players-webrtc).
 
 Lobby numbers from the status: `st.max_members` (the room's limit, so the lobby can refuse a seventh player with the right message), `st.relay_rtt_ms` (the latest `KEEPALIVE` round trip to the relay; -1 until the first answer, which comes one keepalive interval after `READY`, so start it early with a smaller `keepalive_ms` if the lobby shows it; 0 on UDP and loopback). The relay RTT is one leg: a peer-to-peer RTT through the relay is about the sum of the two peers' legs, and your game's own ping/pong measures it exactly. Use the relay figure only as a floor before any peer has answered.
 
@@ -132,7 +132,7 @@ In a WebSocket page, control frames overtake queued datagrams (they have a queue
 
 Keeping a lockstep game stepping in a hidden tab (what to simulate when) is Bit Riot brief 12's business; this is the hook it needs.
 
-## Direct paths between players
+## Direct paths between players (WebRTC)
 
 In browser builds, two players of a room can exchange datagrams directly (a WebRTC data channel) instead of through the relay ([brief 16](16-direct-peer-paths.md)). Turn it on in the config:
 
@@ -158,6 +158,17 @@ cfg.ice_servers = &mine; cfg.ice_server_count = 0;    /* none: works on one LAN 
 
 If your privacy notice lists who receives players' addresses, add the server.
 
+### When there is no direct path
+
+The game goes on through the relay, and `vnet_peer_path()` says `VNET_PATH_RELAY` (or `VNET_PATH_PROBING` during an attempt). That is normal and no error. The usual reasons:
+
+- **One of the two has it off**, is a native build, or uses a vnet before 0.6.0; or the relay runs with `-direct=off`.
+- **A firewall blocks UDP** between them.
+- **Their NATs do not let them through.** Some routers and mobile carriers give every connection its own outside port, so the address the STUN server reported is of no use to the other player. A TURN server is the usual answer; vnet has none, because the relay does the same.
+- **They are on one site but in different subnets.** Browsers normally do not tell a page the machine's LAN address. They give a random name ending in `.local`, which the other browser looks up by multicast DNS, and that does not cross a router. What is left is the way through the public address, which many routers do not turn around inside. So two PCs in one subnet can get a direct path and two in different subnets not, without any firewall. A multicast DNS reflector between the subnets (Avahi's `enable-reflector=yes`) can pass the names on; UDP between the subnets must be allowed as well. (This is how browsers work in general; vnet's tests run on one machine and do not cover it.)
+
+While the two players still exchange datagrams, vnet tries again by itself: 2 s after the loss of a path that had lasted at least 30 s, otherwise after 30 s and then twice as long each time. After five failures in a row it stops, until the other player's side starts an attempt or the network changes.
+
 **Round-trip times change when the path does.** Going direct usually shortens them; dropping back to the relay lengthens them again, at any moment. A game that measures once (a lockstep input delay chosen in the lobby, say) must allow for a drop back, or it runs slow until it measures again. `vnet_peer_path(v, &peer)` returns `VNET_PATH_RELAY`, `VNET_PATH_PROBING` (through the relay, while a direct path is being tried, or while one that has gone silent is watched) or `VNET_PATH_DIRECT` and is cheap enough to call every frame: remember the last value and measure again when it changes. Around a change, datagrams can overtake each other or get lost, as ever.
 
 **Keep polling.** A player whose game does not call `vnet_poll()` for over a second (a level loads, a debugger) looks dead to the others: they send through the relay meanwhile and return to the direct path about half a second after the game goes on; after 15 s they give the path up, and it is set up again later. A page in the background gets no animation frames, so with a main loop driven by those alone the same happens. With the wake callback ([above](#hidden-browser-tabs)) every ping wakes the page and the path stays in use. vnet does not take its own standstill for silence of the others. The price: a page that polls only about once a second needs several seconds, not one, to notice that a path has gone silent, and what it sends until then is lost.
@@ -166,7 +177,7 @@ If your privacy notice lists who receives players' addresses, add the server.
 
 For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up`, `direct_failed` and `direct_down`. `VNET_IMPAIR` applies to direct datagrams too. Native builds accept `VNET_DIRECT_AUTO` and stay on the relay, so one config serves every build; a backend without a relay refuses it (`VNET_EINVAL`).
 
-The relay's operator can forbid direct paths ([`-direct=off`](../relay/README.md#direct-paths)); the game then simply stays on the relay.
+The relay's operator can forbid direct paths ([`-direct=off`](../relay/README.md#direct-paths-webrtc)); the game then simply stays on the relay.
 
 ## Showing your room on the relay's page
 
@@ -233,7 +244,7 @@ The relay checks only the form of the link and its site; the parameters are pass
 - **One backend constant for every build.** Use `VNET_BACKEND_RELAY_AUTO` and fill both `relay` (the `wss://host/vnet` URL, used by browser builds) and `relay_udp` (`host:port`, used by native builds); no `#ifdef __EMSCRIPTEN__` is needed.
 - **DNS.** `vnet_create()` with a relay *host name* resolves it with `getaddrinfo()` inside the call, which can freeze a frame for the resolver's timeout. Recommended: resolve once, at settings-load time or on a worker thread, with `vnet_resolve_host("relay.example.org:7777", VNET_FAMILY_ANY, &addr)`, turn the result into a numeric string with `vnet_addr_to_string()` and pass *that* as `relay_udp`. A numeric address never blocks. (`vnet_resolve()` itself is numeric-only and never blocks; the other blocking call is `vnet_wait()`.) A game connecting directly (`--join host:port`) can use `vnet_resolve_host()` the same way instead of its own lookup.
 - **The clock.** `vnet_time(v)` is the context's clock in ms: the system monotonic clock, `vnet_config.clock` if you supplied one, or the loopback network's virtual clock. Do RTT and timeout arithmetic with it so the same code runs on virtual time in tests.
-- **Direct UDP across the internet** (`VNET_BACKEND_UDP`) has no hole punching or STUN: one side needs a forwarded port. The relay is the answer when neither has one. (The [direct paths](#direct-paths-between-players) of relay rooms are for browsers.)
+- **Direct UDP across the internet** (`VNET_BACKEND_UDP`) has no hole punching or STUN: one side needs a forwarded port. The relay is the answer when neither has one. (The [direct paths](#direct-paths-between-players-webrtc) of relay rooms are for browsers.)
 
 ## Testing
 

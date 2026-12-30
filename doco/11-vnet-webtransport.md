@@ -65,7 +65,7 @@ The claims in the original brief were re-checked in October 2026 (sources and wh
 
 ## Outcome
 
-Landed on `vnet/11-webtransport`: relay (`8d2851a`), client and browser tests (`5484da6`), then the review-ready test, tool, CI and documentation commits that follow it. Everything in scope is implemented and tested; nothing was cut. WebTransport is part of protocol **version 1** (no new frame types); the carriage is in [`relay-protocol.md`](relay-protocol.md#webtransport), operation and **production deployment** in [`../relay/README.md`](../relay/README.md#webtransport-http3-datagrams), and the transport comparison table in the [top-level README](../README.md#transports-compared).
+Landed on `vnet/11-webtransport`: relay (`8d2851a`), client and browser tests (`5484da6`), then the review-ready test, tool, CI and documentation commits that follow it. Everything in scope is implemented and tested; nothing was cut. WebTransport is part of protocol **version 1** (no new frame types); the carriage is in [`relay-protocol.md`](relay-protocol.md#webtransport), operation and **production deployment** in [`../relay/README.md`](../relay/README.md#webtransport-http3-datagrams), and the transport comparison table in the [top-level README](../README.md#transports-and-fallbacks).
 
 **What is there**
 
