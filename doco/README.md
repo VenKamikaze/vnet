@@ -5,7 +5,7 @@ vnet is a small C library that gives games a non-blocking "virtual UDP" datagram
 - **native UDP**
 - **in-process loopback**, for tests
 - **relay over UDP**, for native clients
-- **WebSocket and WebTransport**, for browser (Emscripten) builds
+- **WebSocket and WebTransport**, for browser (Emscripten) builds; two browsers can also send to each other directly, over WebRTC (brief 16)
 
 It was planned alongside online play for [Bit Riot](https://github.com/VenKamikaze/BitRiot). Its first consumer is Bit Riot's lockstep netplay. Later consumers could be other games' existing net drivers (jfSW's `mmulti.c`, Odamex).
 
@@ -21,7 +21,7 @@ Each brief (`NN-*.md`) is one implement → review → merge cycle. Brief number
 | 16 | [Direct peer paths: WebRTC data channels between browsers](16-direct-peer-paths.md) | 15 | done |
 | 17 | [Room list: a page of the games on a relay](17-room-list.md) | 16 | done |
 
-**State (27 Dec 2026): brief 17 is done, reviewed twice and merged into `claude` (CMake version 0.7.0, branch `vnet/17-room-list`); not tagged yet.** **State (24 Dec 2026): brief 16 is done and merged into `claude` (CMake version 0.6.0, branch `vnet/16-direct-peer-paths`); `v0.6.0` tags the merge (27 Dec 2026, after a test of doomlegacy-browser with direct paths).** **State (14 Nov 2026): brief 15 is done and merged into `claude` (CMake version 0.5.0, branch `vnet/15-wt-datagram-bursts`); `v0.5.0` tags the merge.** **State (29 Oct 2026):** 06, 10, 11 and 14 are done and merged into `claude` (14: merge eb1feeb, CMake version 0.4.0). Releases are tagged: `v0.1.0` (06), `v0.2.0` (10), `v0.3.0` (11), `v0.4.0` (14). Consumers pin a tag. CI (GitHub Actions) runs on pushes to `main`, `claude`, `vnet/**` and `fix/**`, and is green on all seven jobs; it never ran before 29 Oct because the workflow file was invalid YAML.
+**State (27 Dec 2026): brief 17 is done, reviewed twice and merged into `claude` (CMake version 0.7.0, branch `vnet/17-room-list`) and, with 0.6.0, into `main` (30 Dec 2026); not tagged yet.** **State (24 Dec 2026): brief 16 is done and merged into `claude` (CMake version 0.6.0, branch `vnet/16-direct-peer-paths`); `v0.6.0` tags the merge (27 Dec 2026, after a test of doomlegacy-browser with direct paths).** **State (14 Nov 2026): brief 15 is done and merged into `claude` (CMake version 0.5.0, branch `vnet/15-wt-datagram-bursts`); `v0.5.0` tags the merge.** **State (29 Oct 2026):** 06, 10, 11 and 14 are done and merged into `claude` (14: merge eb1feeb, CMake version 0.4.0). Releases are tagged: `v0.1.0` (06), `v0.2.0` (10), `v0.3.0` (11), `v0.4.0` (14). Consumers pin a tag. CI (GitHub Actions) runs on pushes to `main`, `claude`, `vnet/**` and `fix/**`, and is green on all seven jobs; it never ran before 29 Oct because the workflow file was invalid YAML.
 
 **Bit Riot briefs that consume vnet:** 07 (native lockstep, needs 06) and 12 (browser netplay, needs 10). Both start after 14, which added what they need (impairment changes on a live context and integration docs for 07; the hidden-tab fix, wake callback and portable relay backend for 12). A session doing those needs both repos attached.
 

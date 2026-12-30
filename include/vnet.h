@@ -363,10 +363,10 @@ typedef struct vnet_ice_server {
 } vnet_ice_server;
 
 /*
- * The room list (relay contexts; see "The room list" in doco/integration.md).
- * A relay that has it on shows the rooms that ask to be shown on a public web
- * page, with the number of players, the game's name, a line of text and a link
- * that joins.
+ * The room list (relay contexts; see "Showing your room on the relay's page" in
+ * doco/integration.md). A relay that has it on shows the rooms that ask to be
+ * shown on a public web page, with the number of players, the game's name, a
+ * line of text and a link that joins.
  *
  * LISTING A ROOM MAKES IT PUBLIC: whoever can see the page can join. That is why
  * a room is not listed unless the game asks. Ask the player, with a setting that
