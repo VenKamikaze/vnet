@@ -24,9 +24,10 @@ import (
 // doco/relay-protocol.md, "WebTransport"):
 //
 //   - the client opens ONE bidirectional stream and sends every control frame
-//     (CREATE_ROOM, JOIN_ROOM, LEAVE, KEEPALIVE) on it, each preceded by a
-//     2-byte big-endian length; the relay answers on the same stream
-//     (ROOM, ERROR, KEEPALIVE) in the same way;
+//     (CREATE_ROOM, JOIN_ROOM, LEAVE, KEEPALIVE, LISTING, ROOM_INFO,
+//     ROOM_LINK) on it, each preceded by a 2-byte big-endian length; the
+//     relay answers on the same stream (ROOM, ERROR, KEEPALIVE, LISTING_ACK)
+//     in the same way;
 //   - DATA travels in datagrams, one frame per datagram, in the WebSocket
 //     layout (no token: the QUIC connection is the identity).
 //
@@ -37,8 +38,12 @@ const (
 	wtPath = "/vnet"
 
 	// maxCtlFrame is the longest control frame accepted on the control stream
-	// (the longest real one is 16 bytes; the relay's own longest is 38).
-	maxCtlFrame = 64
+	// (the longest real one is 38 bytes, a LISTING; the relay's own longest
+	// is 38 too), except for the two that carry a room's text and join link:
+	// see maxCtlFrameFor.
+	maxCtlFrame     = 64
+	maxInfoCtlFrame = 512                    // ROOM_INFO
+	maxLongCtlFrame = 1 + 2 + 2 + maxJoinURL // ROOM_LINK, the longest of all
 
 	wtCtlQueue = 32 // control frames queued per session; a client that lets this overflow is closed
 
@@ -489,7 +494,7 @@ func (c *wtConn) refuseStreams(ws wtSession) {
 func (c *wtConn) controlReader(st wtStream) {
 	h := c.hub
 	var hdr [2]byte
-	buf := make([]byte, maxCtlFrame)
+	buf := make([]byte, maxLongCtlFrame)
 	// Until the client has entered a room it has HandshakeTimeout (in real
 	// time: this is a socket deadline, not the hub's clock) to say so. The
 	// sweeper enforces the same limit on the hub's clock.
@@ -508,12 +513,25 @@ func (c *wtConn) controlReader(st wtStream) {
 			return
 		}
 		n := int(binary.BigEndian.Uint16(hdr[:]))
-		if n == 0 || n > maxCtlFrame { // the stream cannot be resynchronised
+		got := 0
+		bad := n == 0 || n > maxLongCtlFrame
+		if !bad && n > maxCtlFrame {
+			// Long only for ROOM_INFO and ROOM_LINK, and only in a room: the
+			// type byte says which this is, and how long it may be.
+			if bad = c.sess.Load() == nil; !bad {
+				if _, err := io.ReadFull(st, buf[:1]); err != nil {
+					return
+				}
+				got = 1
+				bad = n > maxCtlFrameFor(buf[0])
+			}
+		}
+		if bad { // the stream cannot be resynchronised
 			h.stats.malformed.Add(1)
 			c.reject(ErrMalformed)
 			return
 		}
-		if _, err := io.ReadFull(st, buf[:n]); err != nil {
+		if _, err := io.ReadFull(st, buf[got:n]); err != nil {
 			return
 		}
 		now := h.now()
@@ -544,6 +562,10 @@ func (h *Hub) wtControl(c *wtConn, msg []byte, now time.Time) bool {
 	}
 	if msg[0] == TypeKeepalive {
 		h.keepalive(s, len(msg), now)
+		return true
+	}
+	if isListingFrame(msg[0]) {
+		h.listingFrame(s, msg[0], msg[1:], len(msg), now)
 		return true
 	}
 	h.stats.malformed.Add(1) // DATA belongs in a datagram; anything else is unknown

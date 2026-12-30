@@ -39,6 +39,7 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-ipv6-prefix-factor` | 4 | an IPv6 /48 may hold this many times the per-address caps in total, so many /64s of one subscriber cannot take the whole relay |
 | `-ws-queue-bytes` | 65536 | bytes queued per WebSocket client before its datagrams are dropped (worst-case memory is roughly this times the number of stuck clients) |
 | `-room-idle` | 30m | close a room that has carried no data for this long |
+| `-direct` | `on` | `off` keeps members from setting up [direct paths](#direct-paths) with each other |
 | `-session-timeout` | 15s | drop a member silent for this long |
 | `-keepalive` | 5s | keepalive interval suggested to clients |
 | `-client-pps`, `-client-bps` | 600, 600000 | per-client sustained packet and byte rates (bursts are twice that) |
@@ -51,11 +52,22 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-max-wt-per-ip` | 128 | QUIC connections per source address, with or without a session. Counted from the moment the Initial packet is accepted; shared by everyone behind one NAT |
 | `-max-pending-wt-per-ip` | 32 | of those, the ones that have not entered a room yet (including connections that never send an HTTP/3 request) |
 | `-wt-queue-bytes` | 65536 | bytes of datagrams queued per WebTransport client before its datagrams are dropped (and at most 512 datagrams) |
+| `-rooms` | off | serve the [room list](#room-list) on the `-http` listener (`/rooms`, `/rooms.json`); needs `-http` |
+| `-rooms-info` | on | `-rooms-info=false`: show no line of text written by players |
+| `-rooms-link-sites` | none | sites that a room's Join link may lead to, comma separated, e.g. `https://play.example.org,http://localhost:8000` |
 | `-trust-forwarded-for` | off | use the rightmost `X-Forwarded-For` entry as the client IP (only behind a proxy you control) |
 | `-stats` | off | serve `/stats` on this address, e.g. `127.0.0.1:8081` |
 | `-v` | off | log room creation and closure |
 
-The public HTTP listener serves only `/vnet` and `/healthz`; the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
+The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
+
+### Direct paths
+
+Two browser players who both have direct paths on (`vnet_config.direct`, vnet 0.6.0 or later) can exchange datagrams without the relay. That is faster and takes their traffic off the relay, and it **shows the two players each other's IP address**, which the relay otherwise hides. It is off unless the game turns it on, and the relay cannot turn it on for them.
+
+The members set such a path up with messages to each other that the relay forwards like any other `DATA` (destination port 0; [`doco/relay-protocol.md`](../doco/relay-protocol.md#peer-control-messages)). With `-direct=off` (or `VNET_RELAY_DIRECT=off`) the relay drops those and counts them as `direct_blocked` in `/stats`; everyone then stays on the relay, and no game datagram is affected, because nothing can send one to port 0. A member's own port-0 frames, to its own address, still pass.
+
+**The limit of `-direct=off`:** it stops vnet's own signalling. It cannot stop a modified client from sending its address to others inside ordinary game datagrams.
 
 If `/stats` shows `panics` > 0, restart the relay soon: a recovered panic is not guaranteed to have left its state consistent.
 
@@ -69,6 +81,39 @@ Datagram drops in the relay's own queues are counted: `wt_datagram_drops` (a Web
 - `datagram_queue.go`, `maxDatagramRcvQueueLen` (128 upstream): the datagrams received on one QUIC connection.
 
 Upstream drops a received datagram **silently** when its queue is full, and a game's step sends dozens in a burst: with the stock queues a 255-datagram burst from one client lost part of its tail in most runs of a tight loop and in 9 of 60 browser runs, even with a relay goroutine that does nothing but read (`wt.go`'s `datagramReader`; the forwarder is separate, behind a queue of the relay's own (512 datagrams or 512 KiB), so a busy hub cannot make quic-go drop). The newest quic-go (v0.65.0) still has 32 and 128. The two edits are marked `VNET PATCH`; `TestWebTransportBurstOfDatagramsFromOneClientIsNotLost` fails without them. To move to a newer quic-go, copy it over, strip the tests, and reapply the two constants (an upstream option to size these queues would make the copy unnecessary).
+
+## Room list
+
+With `-rooms` the relay serves a page of the rooms whose creators asked to be shown: `/rooms` (HTML, no scripts, reloads itself) and `/rooms.json`. Each has the game's name, the number of players, a line of text, the room code and, if allowed, a **Join** link. `?game=NAME` shows one game. A room is on it only if its game asks; the protocol is described in [`doco/relay-protocol.md`](../doco/relay-protocol.md#room-listing).
+
+```sh
+vnet-relay -rooms -rooms-link-sites https://play.example.org
+```
+
+- **What strangers write appears on your site.** Game names and texts come from players. They are shown as text only, but they can still say anything. `-rooms-info=false` drops the free text; `/rooms` is off entirely without `-rooms`.
+- **Join links** lead only to the sites in `-rooms-link-sites`: each entry is `http://` or `https://`, a host and an optional port, nothing after it. A bad entry stops the relay at start-up. Without the flag there are no links. Name only sites you trust to treat a link's parameters as untrusted input.
+- **Behind a proxy**, pass the two paths as well, and keep `-trust-forwarded-for` so that the page's request limit (5/s per address, burst 20) counts visitors and not the proxy.
+
+  Caddy:
+
+  ```
+  relay.example.org {
+      reverse_proxy /vnet 127.0.0.1:8080
+      reverse_proxy /rooms 127.0.0.1:8080
+      reverse_proxy /rooms.json 127.0.0.1:8080
+  }
+  ```
+
+  nginx (beside the `location /vnet` [below](#tls-wss-in-front-of-the-relay)):
+
+  ```
+  location ~ ^/rooms(\.json)?$ {
+      proxy_pass http://127.0.0.1:8080;
+      proxy_set_header X-Forwarded-For $remote_addr;
+  }
+  ```
+
+The page changes within a few seconds of a room changing (the relay keeps what it collected for 2 s, and tells caches to keep it 1 s).
 
 ## WebTransport (HTTP/3 datagrams)
 
@@ -142,7 +187,7 @@ The relay pings every connection (QUIC keep-alive) and QUIC's idle timeout is `s
 
 ## TLS (`wss://`) in front of the relay
 
-A page served over HTTPS may only open `wss://` connections, so production needs TLS. The relay speaks plain HTTP and expects a reverse proxy to terminate TLS and forward `/vnet` only.
+A page served over HTTPS may only open `wss://` connections, so production needs TLS. The relay speaks plain HTTP and expects a reverse proxy to terminate TLS and forward `/vnet` only (and `/rooms` and `/rooms.json` if you serve the [room list](#room-list)).
 
 **Caddy** (certificates are automatic):
 

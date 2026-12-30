@@ -1028,7 +1028,7 @@ func queuedFrames(srv *Server, w *wsC) int {
 // consistent.
 func FuzzHandleWS(f *testing.F) {
 	srv, err := New(Config{HandshakePerSec: 1e9, HandshakeBurst: 1e9, MaxPendingWSPerIP: 1e9, MaxWSPerIP: 1e9,
-		MaxSessionsPerIP: 1e9, MaxRoomsPerIP: 1e9, MaxSessions: 1e6, MaxRooms: 1e6})
+		MaxSessionsPerIP: 1e9, MaxRoomsPerIP: 1e9, MaxSessions: 1e6, MaxRooms: 1e6, Rooms: true})
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -1040,6 +1040,8 @@ func FuzzHandleWS(f *testing.F) {
 	f.Add(append([]byte{4}, handshakeFrame(1, "000000", 0)...))
 	f.Add([]byte{0x55})
 	f.Add([]byte{TypeData, 10, 0, 0, 1})
+	f.Add(append(append([]byte{10}, handshakeFrame(2, "", 0)...), 8, TypeListing, 0, 1, listListed, 0, 2, 'h', 'i'))
+	f.Add(append(append([]byte{10}, handshakeFrame(3, "", 0)...), 6, TypeRoomInfo, 0, 1, 0, 1, 'x'))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 		if err != nil {

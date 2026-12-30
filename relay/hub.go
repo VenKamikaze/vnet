@@ -63,6 +63,8 @@ type room struct {
 	n         int
 	max       int          // highest vaddr octet handed out
 	lastData  atomic.Int64 // unix nanos of the last DATA sent into the room
+	created   time.Time
+	listing   *roomListing // nil until the creator describes the room
 }
 
 // freeOctet returns the lowest free joiner address, or 0 if the room is full.
@@ -119,6 +121,7 @@ type Hub struct {
 
 	ips   *ipLimiter
 	stats stats
+	list  listCache // the room page's snapshot
 
 	sendUDP func(netip.AddrPort, []byte) // set by the Server once it listens
 }
@@ -275,7 +278,7 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 			h.stats.handshakeRejected.Add(1)
 			return encodeError(ErrLimit, r.nonce), nil
 		}
-		rm = &room{code: h.newCodeLocked(), max: h.cfg.MaxMembers, creatorIP: r.ip}
+		rm = &room{code: h.newCodeLocked(), max: h.cfg.MaxMembers, creatorIP: r.ip, created: now}
 		octet = 1
 	} else {
 		rm = h.rooms[r.code]
@@ -335,6 +338,9 @@ func (h *Hub) removeLocked(s *session, now time.Time) bool {
 	if rm.members[s.octet] == s {
 		rm.members[s.octet] = nil
 		rm.n--
+		if s.octet == 1 {
+			rm.listing = nil // nobody can host it any more, or describe it
+		}
 		if rm.n == 0 {
 			h.charge(rm.creatorIP, func(c *ipCount) { c.rooms-- })
 			delete(h.rooms, rm.code)
@@ -418,7 +424,7 @@ func (h *Hub) HandleUDP(p []byte, src netip.AddrPort, scratch *[]byte) {
 	switch p[0] {
 	case TypeCreate, TypeJoin:
 		h.udpHandshake(p, src, now)
-	case TypeKeepalive, TypeLeave, TypeData, TypePathResponse:
+	case TypeKeepalive, TypeLeave, TypeData, TypePathResponse, TypeListing, TypeRoomInfo, TypeRoomLink:
 		h.udpAuthenticated(p, src, now, scratch)
 	default:
 		h.stats.malformed.Add(1)
@@ -568,6 +574,8 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 			return
 		}
 		h.forwardLocked(s, &d, len(p), now, scratch)
+	case TypeListing, TypeRoomInfo, TypeRoomLink:
+		h.listingFrame(s, p[0], p[1+TokenLen:], len(p), now)
 	}
 }
 
@@ -656,6 +664,13 @@ func (h *Hub) forward(s *session, d *dataFrame, frameLen int, now time.Time, scr
 	}
 	if h.panicHook != nil {
 		h.panicHook("forward")
+	}
+	// No socket has port 0: between two members it carries only the signalling
+	// for direct paths. (To the sender's own address it is the datagram-size
+	// probe or the frame that keeps a room open.)
+	if h.cfg.BlockDirect && d.dstPort == 0 && vaddrOctet(d.addr[:]) != s.octet {
+		h.stats.directBlocked.Add(1)
+		return
 	}
 	rm.lastData.Store(now.UnixNano())
 	var dst *session

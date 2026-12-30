@@ -34,11 +34,16 @@ const (
 	TypeKeepalive    = 0x04 // both directions
 	TypePathResponse = 0x06 // client to relay: answers a PATH_CHALLENGE
 	TypeData         = 0x10 // both directions
+	// The room list, from the room's creator (listing.go).
+	TypeListing  = 0x08
+	TypeRoomInfo = 0x09
+	TypeRoomLink = 0x0a
 	// Frame types, relay to client.
 	TypePathChallenge = 0x05
 	TypeRetry         = 0x07 // UDP: "prove you receive at this address, then ask again"
 	TypeRoom          = 0x81
 	TypeError         = 0x82
+	TypeListingAck    = 0x83 // the answer to LISTING, ROOM_INFO and ROOM_LINK
 )
 
 // Error reasons carried in ERROR frames.

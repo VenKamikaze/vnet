@@ -35,10 +35,11 @@
  *    context; create/destroy can be repeated freely.
  *  - After setup, steady-state send/receive/poll performs no heap
  *    allocation (queues are sized and allocated in vnet_create() and
- *    vnet_open()). That is vnet's own code: in a browser build, Emscripten's
- *    WebSocket glue, vnet's WebTransport glue (a copy of every frame in each
- *    direction, in JavaScript) and the browser allocate for every message or
- *    datagram that arrives or is sent.
+ *    vnet_open(); setting up a direct path allocates a buffer that is freed
+ *    when the attempt ends). That is vnet's own code: in a browser build,
+ *    Emscripten's WebSocket glue, vnet's WebTransport and WebRTC glue (a copy
+ *    of every frame in each direction, in JavaScript) and the browser allocate
+ *    for every message or datagram that arrives or is sent.
  *  - Threading: a vnet context, and every loopback network and context
  *    attached to it, must be used from one thread at a time. Separate
  *    UDP contexts may be used from separate threads.
@@ -81,7 +82,7 @@ extern "C" {
 #endif
 
 #define VNET_VERSION_MAJOR 0
-#define VNET_VERSION_MINOR 5
+#define VNET_VERSION_MINOR 7
 #define VNET_VERSION_PATCH 0
 
 /* The version of the library that is linked in, e.g. "0.4.0": for logs and bug
@@ -316,7 +317,7 @@ typedef uint64_t (*vnet_clock_fn)(void *user);
 /*
  * Wake callback (browser relay transports only; see vnet_config.wake). It is
  * called from a browser event: when a frame has been queued for vnet_poll()
- * and when the transport opens, fails or closes. It must do nothing but
+ * and when the transport opens, fails or closes, and likewise for direct paths. It must do nothing but
  * arrange for vnet_poll() to run soon (set a flag, post a message, call
  * emscripten_async_call()): it must NOT call any vnet function, and it must
  * not block. It is called from browser events only (never from inside a vnet
@@ -328,6 +329,106 @@ typedef uint64_t (*vnet_clock_fn)(void *user);
  * wake to poll sooner.
  */
 typedef void (*vnet_wake_fn)(void *user);
+
+/*
+ * Direct paths between players (relay contexts in browser builds; see
+ * "Direct paths" in doco/integration.md). With vnet_config.direct set, datagrams
+ * to a member of the room go straight to that member (a WebRTC data channel)
+ * whenever both members have it on and their networks allow it, and through the
+ * relay otherwise. Nothing else changes: same addresses, same calls, same size
+ * limit, still unreliable.
+ *
+ * IT SHOWS PLAYERS EACH OTHER'S IP ADDRESS, which the relay otherwise hides:
+ * every player who joins the room with this on can learn it. That is why it is
+ * off by default. Ask the player, with a setting that says so. A member that
+ * has it off never reveals its address.
+ *
+ * It also contacts a STUN server (by default VNET_DEFAULT_STUN, a third party),
+ * which learns the player's IP address and nothing about the game, but only
+ * once a member that also has direct paths on has agreed to one.
+ */
+#define VNET_DIRECT_OFF  0
+#define VNET_DIRECT_AUTO 1        /* try a direct path to every member this
+                                     context exchanges datagrams with. Native
+                                     builds accept it, but have no direct path
+                                     yet: everything stays on the relay */
+
+#define VNET_DEFAULT_STUN "stun:stun.cloudflare.com:3478"
+
+typedef struct vnet_ice_server {
+    const char *url;              /* "stun:host:port" ("turn:" is for a later
+                                     version: VNET_EINVAL in this one) */
+    const char *username;         /* NULL for STUN; not used yet */
+    const char *credential;       /* NULL for STUN; not used yet */
+} vnet_ice_server;
+
+/*
+ * The room list (relay contexts; see "The room list" in doco/integration.md).
+ * A relay that has it on shows the rooms that ask to be shown on a public web
+ * page, with the number of players, the game's name, a line of text and a link
+ * that joins.
+ *
+ * LISTING A ROOM MAKES IT PUBLIC: whoever can see the page can join. That is why
+ * a room is not listed unless the game asks. Ask the player, with a setting that
+ * says so.
+ *
+ * Only the room's creator describes it. Nothing is ever cut off to fit: what is
+ * too long or breaks a rule below is VNET_EINVAL.
+ */
+#define VNET_MAX_GAME_NAME 32    /* bytes, printable ASCII */
+#define VNET_MAX_ROOM_INFO 100   /* characters (Unicode code points), UTF-8 */
+#define VNET_MAX_JOIN_URL 1024   /* bytes, {code} included as written */
+
+typedef struct vnet_listing {
+    int listed;           /* 0 (the default): not on the relay's page; the other
+                             fields are then ignored */
+    const char *game;     /* e.g. "UT2004"; required when listed: 1 to
+                             VNET_MAX_GAME_NAME bytes of printable ASCII, not
+                             only spaces */
+    const char *info;     /* NULL, "" or up to VNET_MAX_ROOM_INFO characters of
+                             UTF-8, without control characters, line breaks or
+                             characters that change the direction of text */
+    int max_players;      /* the game's own limit, 0 to 255; 0 = not shown. The
+                             relay counts the players itself */
+    int host_not_playing; /* 1: the creator is a dedicated server, so it is not
+                             counted as a player */
+    const char *join_url; /* NULL or "": no link. Else where a browser joins this
+                             room, with {code} where the room code goes:
+                             "https://play.example.org/doom/?join={code}".
+                             "http://" or "https://", then host and port (no "@",
+                             no {code}), and {code} exactly once after them. At
+                             most VNET_MAX_JOIN_URL bytes of printable ASCII
+                             without space, " < > \ ^ ` | and braces other than
+                             {code}. The relay only shows a link to a site its
+                             operator allows.
+
+                             It carries whatever else the page needs to start the
+                             same game, such as a list of mod files; the relay
+                             passes it on as it is. Build those parameters first
+                             and append "&join={code}" as plain text:
+                             URLSearchParams and encodeURIComponent() turn {code}
+                             into "%7Bcode%7D", which is not the placeholder and
+                             is VNET_EINVAL. The link is as public as the room,
+                             and whoever wrote it, the page it leads to must treat
+                             its parameters as untrusted */
+} vnet_listing;
+
+/* vnet_status_info.listing */
+#define VNET_LISTING_NONE        0 /* not listed: the relay has confirmed it, or
+                                      nothing was ever sent */
+#define VNET_LISTING_PENDING     1 /* the relay has not yet answered everything. The
+                                      room may well be listed already, with a
+                                      change (or its removal) on its way */
+#define VNET_LISTING_LISTED      2 /* the relay has it as last asked */
+#define VNET_LISTING_UNSUPPORTED 3 /* this relay has the page off, or has not
+                                      answered: it is too old, or its answers are
+                                      being lost, and then the room may be on the
+                                      page. vnet goes on asking every 30 s and a
+                                      later answer counts. Not an error: the
+                                      session goes on */
+/* vnet_status_info.listing_refused: parts the relay does not show. */
+#define VNET_LISTING_NO_INFO 1     /* its operator turned the text off */
+#define VNET_LISTING_NO_LINK 2     /* its operator allows no links to this site */
 
 /* A set of loopback hosts that can reach one another. Opaque. */
 typedef struct vnet_loopback_network vnet_loopback_network;
@@ -439,6 +540,28 @@ typedef struct vnet_config {
                                      poll; see vnet_wake_fn. Native backends
                                      (UDP, loopback, relay-UDP) never call it. */
     void *wake_user;              /* passed to `wake` */
+
+    /* Added in 0.6.0 (again at the end). */
+    int direct;                   /* relay backends: VNET_DIRECT_OFF (0, the
+                                     default) or VNET_DIRECT_AUTO, which shows
+                                     the players' IP addresses to each other;
+                                     read the comment at VNET_DIRECT_OFF. On
+                                     another backend AUTO is VNET_EINVAL. Can be
+                                     changed later with vnet_set_direct() */
+    const vnet_ice_server *ice_servers; /* the STUN servers for direct paths, at
+                                     most 8. NULL: VNET_DEFAULT_STUN only. Needs
+                                     to live only during vnet_create() */
+    int ice_server_count;         /* with ice_servers != NULL; 0 = none, so only
+                                     players on one network, or with public
+                                     addresses, find each other */
+
+    /* Added in 0.7.0 (again at the end). */
+    const vnet_listing *listing;  /* NULL = not listed. Else the same as a call
+                                     of vnet_set_listing() right after
+                                     vnet_create(); with `listed` set, a `room`
+                                     to join or a backend that is not a relay is
+                                     VNET_EINVAL. It and its strings need to live
+                                     only during vnet_create() */
 } vnet_config;
 
 /* Set `cfg` to defaults (equivalent to zeroing it). */
@@ -616,6 +739,12 @@ typedef struct vnet_status_info {
                                 only: add the other peer's for a peer RTT */
     int max_members;         /* relay: the room's member limit (from ROOM),
                                 once READY; 0 otherwise */
+    /* Added in 0.7.0: */
+    int listing;             /* VNET_LISTING_*: what became of the room's listing.
+                                NONE for a joiner, for other backends and once
+                                the session has failed */
+    int listing_refused;     /* bits VNET_LISTING_NO_*; a room can be LISTED
+                                without its text or its link */
 } vnet_status_info;
 
 /*
@@ -647,6 +776,63 @@ int vnet_status(vnet *v, vnet_status_info *out);
  * tests. Returns 0 for a NULL context.
  */
 uint64_t vnet_time(vnet *v);
+
+/* ------------------------------------------------------------------ */
+/* Direct paths                                                        */
+/* ------------------------------------------------------------------ */
+
+#define VNET_PATH_RELAY   0       /* through the relay */
+#define VNET_PATH_PROBING 1       /* through the relay, while a direct path is
+                                     being tried, or has gone silent and is
+                                     watched in case it works again */
+#define VNET_PATH_DIRECT  2       /* straight to the peer */
+
+/*
+ * The path that datagrams to `peer` take now: VNET_PATH_* (the port does not
+ * matter). It can change at any vnet_poll() or vnet_sendto(), in both
+ * directions, and the round-trip time changes with it: a game that measures
+ * that once should allow for a drop back to the relay. During a change a
+ * datagram may arrive out of order or be lost, as always. A path that dies
+ * without a sign is noticed after about a second, but only after several seconds
+ * by a program that calls vnet_poll() just once a second or so.
+ * VNET_EINVAL for a NULL argument or an address that is not IPv4; VNET_ENOTSUP
+ * on a backend that is not a relay backend.
+ */
+int vnet_peer_path(vnet *v, const vnet_addr *peer);
+
+/*
+ * Turn direct paths on or off (VNET_DIRECT_*) on a live context, for a setting
+ * the player can change. Off closes every direct path (the peers are told and
+ * switch back too), and later requests are refused; traffic goes on through the
+ * relay. On starts trying again, also with peers where it had been given up; if
+ * an attempt with a peer has just failed, that can take half a minute.
+ * Returns 0; VNET_EINVAL (NULL context, unknown value); VNET_ENOTSUP on a
+ * backend that is not a relay backend.
+ */
+int vnet_set_direct(vnet *v, int direct);
+
+/* ------------------------------------------------------------------ */
+/* The room list                                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Put this context's room on the relay's page, change what it says there, or
+ * take it off (see vnet_listing above: a listed room is public). The room's
+ * creator only. Call it at any time, also before the room is entered, and as
+ * often as you like, e.g. every frame: the same content again does nothing, and
+ * changes go out at most one every 2 s, the newest winning, each once the relay
+ * has answered the one before. Strings are copied. It is sent and, if lost,
+ * repeated from vnet_poll(); vnet_status() says how far it has got (`listing`,
+ * `listing_refused`). Nothing more is sent in this session once the relay has
+ * said that its page is off.
+ *   listing NULL, or `listed` 0: take the room off the page. This waits for
+ * nothing: it goes at the next vnet_poll() and is repeated until the relay
+ * confirms it: PENDING until then, or UNSUPPORTED after five tries if this
+ * relay has never answered; NONE once confirmed.
+ * Returns 0; VNET_EINVAL (NULL context, or a field that breaks its rules:
+ * nothing changes) or VNET_ENOTSUP (a joiner, or a backend that is not a relay).
+ */
+int vnet_set_listing(vnet *v, const vnet_listing *listing);
 
 /* ------------------------------------------------------------------ */
 /* Statistics                                                          */
@@ -682,10 +868,21 @@ typedef struct vnet_stats {
                                     EWOULDBLOCK/EAGAIN/ENOBUFS; relay-udp (the
                                     same, on the inner UDP socket); relay-ws
                                     bufferedAmount over 64 KiB; relay-wt send
-                                    queue over its cap or stalled. Never the
+                                    queue over its cap or stalled; a direct
+                                    path's bufferedAmount over 64 KiB. Never the
                                     loopback network. Relay control frames
                                     (handshake, keepalive) are not counted.
                                     Added in 0.5.0. */
+    /* Added in 0.6.0: direct paths. */
+    uint64_t direct_tx_datagrams; /* datagrams sent straight to a peer (part of
+                                    wire_datagrams) */
+    uint64_t direct_rx_datagrams; /* datagrams that came straight from a peer */
+    uint64_t direct_up;          /* direct paths that came into use */
+    uint64_t direct_failed;      /* attempts that came to nothing (a peer that
+                                    refuses is not counted) */
+    uint64_t direct_down;        /* direct paths that were given up. Not counted: one
+                                    that is silent for some seconds and then used
+                                    again (vnet_peer_path: PROBING meanwhile) */
 } vnet_stats;
 
 /* Copy the counters out. A NULL `v` gives zeros. */

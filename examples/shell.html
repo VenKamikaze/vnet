@@ -6,7 +6,7 @@
 <title>vnet relay_peer</title>
 </head>
 <body>
-<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX</pre>
+<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX&amp;direct=1&amp;list=GAME&amp;info=TEXT&amp;maxplayers=N</pre>
 <script>
 // Arguments come from the page URL so that a test (or a person) can aim the
 // same wasm file at any relay and room.
@@ -20,11 +20,36 @@ if (q.get('wt')) args.push('--relay-wt', q.get('wt'));
 if (q.get('cert')) args.push('--cert-hash', q.get('cert'));
 if (q.get('wttimeout')) args.push('--wt-timeout', q.get('wttimeout'));
 if (q.get('maxlen')) args.push('--maxlen', q.get('maxlen'));
+if (q.get('direct')) args.push('--direct');
+if (q.get('stun')) args.push('--stun', q.get('stun'));
 if (q.get('verbose')) args.push('--verbose');
 if (q.get('mode')) args.push('--mode', q.get('mode'));
+// The room list: ?list=GAME puts the room this page creates on the relay's /rooms
+// page, with a link that opens this same page and joins. The link carries the
+// relay and the "file" parameters, which stand for whatever a game needs to start
+// the same game (its mods or map).
+//
+// This page takes the relay from its address because it is a test page. A real
+// game must not: a listed link is written by whoever made the room, and could
+// send a player to a relay of their choosing.
+if (q.get('list') && !q.get('room')) {
+  args.push('--list', q.get('list'));
+  if (q.get('info')) args.push('--info', q.get('info'));
+  if (q.get('maxplayers')) args.push('--max-players', q.get('maxplayers'));
+  var join = [];
+  ['relay', 'backend', 'wt', 'cert', 'count', 'timeout'].forEach(function (k) {
+    if (q.get(k)) join.push(k + '=' + encodeURIComponent(q.get(k)));
+  });
+  q.getAll('file').forEach(function (f) { join.push('file=' + encodeURIComponent(f)); });
+  // "{code}" is added as plain text: encodeURIComponent() would turn it into %7Bcode%7D.
+  join.push('room={code}');
+  args.push('--join-url', location.origin + location.pathname + '?' + join.join('&'));
+}
 // Anything else, verbatim and in order: ?arg=--peers&arg=3 (burst_probe's options).
 q.getAll('arg').forEach(function (a) { args.push(a); });
 window.vnetLog = [];
+// What a link brought along: a game would load these, from its own site only.
+if (q.has('file')) window.vnetLog.push('FILES ' + JSON.stringify(q.getAll('file')));
 var Module = {
   arguments: args,
   print: function (t) { window.vnetLog.push(t); document.getElementById('log').textContent += '\n' + t; },
