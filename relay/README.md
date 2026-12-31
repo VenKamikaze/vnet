@@ -57,7 +57,7 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-wt-queue-bytes` | 65536 | bytes of datagrams queued per WebTransport client before its datagrams are dropped (and at most 512 datagrams) |
 | `-stun` | off | UDP listen address of the relay's own STUN server, e.g. `:3478`; members with direct paths on are told about it. See [direct paths inside your network](#direct-paths-inside-your-network) |
 | `-stun-lan` | none | the relay's addresses on your network, at most two, comma separated: `192.168.1.10` or `192.168.1.10:3478`, `[fd00::10]:3478`. IP addresses only; without a port, the port of `-stun`. Needs `-stun` |
-| `-stun-lan-for` | `private` | who is told them: `private` (players seen under a loopback, link-local or private address: RFC 1918, `fc00::/7`), `all`, or a comma-separated list of prefixes, e.g. `192.168.0.0/16,2001:db8:1::/48` |
+| `-stun-lan-for` | `private` | who is told them: `private` (players seen under a loopback, link-local or private address: RFC 1918, `fc00::/7`), `all`, or a comma-separated list of prefixes in which `private` may stand too, e.g. `private,2001:db8:1::/48`. Needs `-stun-lan` |
 | `-rooms` | off | serve the [room list](#room-list) on the `-http` listener (`/rooms`, `/rooms.json`); needs `-http` |
 | `-rooms-info` | on | `-rooms-info=false`: show no line of text written by players |
 | `-rooms-link-sites` | none | sites that a room's Join link may lead to, comma separated, e.g. `https://play.example.org,http://localhost:8000` |
@@ -73,6 +73,8 @@ Two browser players who both have direct paths on (`vnet_config.direct`, vnet 0.
 
 The members set such a path up with messages to each other that the relay forwards like any other `DATA` (destination port 0; [`doco/relay-protocol.md`](../doco/relay-protocol.md#peer-control-messages)). With `-direct=off` (or `VNET_RELAY_DIRECT=off`) the relay drops those and counts them as `direct_blocked` in `/stats`; everyone then stays on the relay, and no game datagram is affected, because nothing can send one to port 0. A member's own port-0 frames, to its own address, still pass.
 
+**The limit of `-direct=off`:** it stops vnet's own signalling. It cannot stop a modified client from sending its address to others inside ordinary game datagrams.
+
 #### Direct paths inside your network
 
 Two PCs in one subnet find each other by themselves. Two in **different subnets of one site** usually do not: a browser does not tell a page its LAN address, and the address a STUN server out on the internet sees is your router's, which many routers do not turn around. A STUN server inside your network sees the LAN address, and the relay can be it. For a relay at home, on `192.168.1.10`, reached as `relay.example.org`:
@@ -82,19 +84,18 @@ Two PCs in one subnet find each other by themselves. Two in **different subnets 
     -stun :3478 -stun-lan 192.168.1.10
 ```
 
-Allow UDP port 3478 to the relay from every subnet with players, and UDP between those subnets. To also serve players outside, forward UDP 3478 on the router as you forward the relay's other ports (without it they use the game's STUN server only, as before). Games and pages need no change (vnet 0.8.0 or later in the page).
+Keep to port 3478 (or 443, 5349, 19302): Firefox refuses some others, such as 5060, and then does without the relay's server. Allow the port (UDP) to the relay from every subnet with players, and UDP between those subnets. To also serve players outside, forward UDP 3478 on the router as you forward the relay's other ports (without it they use the game's STUN server only, as before). Games and pages need no change (vnet 0.8.0 or later in the page).
 
 Members are told two things: a STUN server under the host name of the relay URL they use, and, if `-stun-lan-for` covers them, the addresses in `-stun-lan`. A player's browser then offers its LAN address to the other players of the room who have direct paths on, so **they learn it**, besides the public one.
 
-- The relay goes by the address it sees a player under. If your router replaces the source address of what it turns around by its own, that is a private address and the default still works. Behind a reverse proxy, use `-trust-forwarded-for`. If the relay cannot tell (a proxy without that header, Docker's port forwarding), everybody looks private and is told the LAN address. Players with public addresses on your own network need their prefixes in `-stun-lan-for`.
+- The relay goes by the address it sees a player under. Players at home who use the public name may show up under your **public** address: many routers put it on what they turn around. They are then not told, and get no direct path. Add that address: `-stun-lan-for private,203.0.113.1/32`. If it changes, use `all`, which tells players from the internet the relay's LAN address too. (A router that puts its LAN address, or keeps the player's, needs nothing, and nor does a site whose own DNS gives the relay's LAN address for the name.) To check, open `chrome://webrtc-internals` in a second tab during a game: the servers listed for the connection should include the address from `-stun-lan`.
+- Behind a reverse proxy, use `-trust-forwarded-for`. If the relay cannot tell (a proxy without that header, Docker's port forwarding), everybody looks private and is told the LAN address. Players with public addresses on your own network, as with IPv6, need their prefixes in `-stun-lan-for`.
 - A relay elsewhere (a VPS) sees your public address like any STUN server, so this does not help. Run a STUN server of your own at home (another vnet-relay with `-udp "" -http "" -stun :3478` does) and have the game name it in `vnet_config.ice_servers`.
 - In Docker's default bridge network the STUN server may see Docker's address instead of the player's. Use `--network host`.
 - On a machine with several addresses an answer can leave from another one than was asked, and the browser drops it. Name the address: `-stun 192.168.1.10:3478`.
 - Chrome plans to ask the user before a page may use WebRTC on the local network.
 
 `/stats` has `stun_requests`, `stun_replies`, `stun_refused` (over 20 a second for one address, or 5000 in all) and `stun_malformed`. The server answers STUN Binding requests only; it is no TURN server.
-
-**The limit of `-direct=off`:** it stops vnet's own signalling. It cannot stop a modified client from sending its address to others inside ordinary game datagrams.
 
 If `/stats` shows `panics` > 0, restart the relay soon: a recovered panic is not guaranteed to have left its state consistent.
 

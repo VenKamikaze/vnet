@@ -273,7 +273,7 @@ func TestSTUNAnswersWithoutAllocating(t *testing.T) {
 }
 
 func TestSTUNOverASocket(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, func(c *Config) { c.STUNLAN = []string{"192.168.1.10"} })
 	boom := true
 	e.srv.hub.panicHook = func(where string) {
 		if where == "stun" && boom {
@@ -318,7 +318,8 @@ func TestSTUNOverASocket(t *testing.T) {
 	// Members are told the port it listens on, also for a LAN address without one.
 	ws := dialWS(t, e.wsURL).create()
 	ws.write([]byte{TypeStunQuery})
-	wantEntries(t, ws.read(waitLimit), fmt.Sprintf("host:%d", addr.(*net.UDPAddr).Port))
+	wantEntries(t, ws.read(waitLimit), fmt.Sprintf("host:%d", addr.(*net.UDPAddr).Port),
+		fmt.Sprintf("192.168.1.10:%d", addr.(*net.UDPAddr).Port))
 }
 
 // ---------------------------------------------------------------- the frames
@@ -348,6 +349,8 @@ func TestStunServersWhoIsTold(t *testing.T) {
 		{"203.0.113.0/24,2001:db8:1::/48", "2001:db8:2::3", false},
 		{"203.0.113.0/24", "::ffff:203.0.113.9", true},
 		{"203.0.113.0/24", "192.168.1.20", false},
+		{"private,203.0.113.1/32", "192.168.1.20", true}, {"203.0.113.1/32, private", "203.0.113.1", true},
+		{"private,203.0.113.1/32", "203.0.113.9", false},
 		// Narrower than a /64, which is what the limits count by.
 		{"2001:db8:1:2::8/125", "2001:db8:1:2::9", true},
 		{"2001:db8:1:2::8/125", "2001:db8:1:2::1", false},

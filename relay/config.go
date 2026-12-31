@@ -43,7 +43,7 @@ type Config struct {
 	// Server.ListenSTUN is told to; these only say what members learn about it
 	// beyond that.
 	STUNLAN    []string // the relay's addresses on the operator's network, at most two: "192.168.1.10", "[fd00::10]:3478"; without a port, the STUN server's
-	STUNLANFor string   // who is told them: "private" (the default), "all", or prefixes: "192.168.0.0/16,2001:db8:1::/48"
+	STUNLANFor string   // who is told them: "private" (the default), "all", or a list of prefixes and "private": "private,2001:db8:1::/48"
 	stunLAN    []netip.AddrPort
 	stunFor    stunAudience
 	// Binding requests answered per source address (IPv6: per /64) and in all,

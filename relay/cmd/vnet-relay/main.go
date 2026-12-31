@@ -90,7 +90,7 @@ func main() {
 		linkSites  = fs.String("rooms-link-sites", "", "with -rooms: comma-separated sites that a room's join link may lead to, each http://host[:port] or https://host[:port]; empty means no links")
 		stunAddr   = fs.String("stun", "", "UDP listen address of a STUN server for direct paths, e.g. :3478; members are told to use it; empty disables")
 		stunLAN    = fs.String("stun-lan", "", "with -stun: the relay's own addresses on your network, at most two, comma separated, e.g. 192.168.1.10 or [fd00::10]:3478; none by default")
-		stunLANFor = fs.String("stun-lan-for", "private", "who is told the -stun-lan addresses: private (members seen with a private address), all, or prefixes such as 192.168.0.0/16,2001:db8:1::/48")
+		stunLANFor = fs.String("stun-lan-for", "private", "who is told the -stun-lan addresses: private (members seen with a private address), all, or a list of prefixes in which private may stand too, such as private,2001:db8:1::/48")
 	)
 	direct := onOff(true)
 	fs.Var(&direct, "direct", "let members set up direct paths with each other, which shows them each other's IP address: on or off (off drops the signalling, DATA to port 0 of another member)")
@@ -141,6 +141,9 @@ func main() {
 		for _, s := range strings.Split(*stunLAN, ",") {
 			cfg.STUNLAN = append(cfg.STUNLAN, strings.TrimSpace(s))
 		}
+	}
+	if *stunLAN == "" && strings.TrimSpace(*stunLANFor) != "" && strings.TrimSpace(*stunLANFor) != "private" {
+		log.Fatal("-stun-lan-for needs -stun-lan")
 	}
 	if *stunAddr != "" && !bool(direct) {
 		log.Fatal("-stun is for direct paths: it serves nobody with -direct=off")

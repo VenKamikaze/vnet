@@ -43,7 +43,8 @@ func TestStunFlagsThatStopTheRelay(t *testing.T) {
 		{[]string{"-stun", "127.0.0.1:0", "-direct=off"}, "-direct=off"},
 		{[]string{"-stun", "127.0.0.1:0", "-stun-lan", "home.example.org"}, "stun-lan"},
 		{[]string{"-stun", "127.0.0.1:0", "-stun-lan", "10.0.0.1,10.0.0.2,10.0.0.3"}, "at most 2"},
-		{[]string{"-stun", "127.0.0.1:0", "-stun-lan-for", "nobody"}, "stun-lan-for"},
+		{[]string{"-stun", "127.0.0.1:0", "-stun-lan", "10.0.0.1", "-stun-lan-for", "nobody"}, `stun-lan-for "nobody"`},
+		{[]string{"-stun", "127.0.0.1:0", "-stun-lan-for", "all"}, "-stun-lan-for needs -stun-lan"},
 		{[]string{"-stun", "nonsense"}, "stun:"},
 	} {
 		out, err := relayCmd(t, nil, c.args...).CombinedOutput()

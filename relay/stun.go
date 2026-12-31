@@ -48,8 +48,8 @@ func (a stunAudience) includes(ip netip.Addr) bool {
 		return true
 	}
 	ip = ip.Unmap().WithZone("")
-	if a.private {
-		return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsPrivate() // RFC 1918 and fc00::/7
+	if a.private && (ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsPrivate()) { // RFC 1918 and fc00::/7
+		return true
 	}
 	for _, p := range a.prefixes {
 		if p.Contains(ip) {
@@ -59,17 +59,23 @@ func (a stunAudience) includes(ip netip.Addr) bool {
 	return false
 }
 
-// parseSTUNFor reads "private" (also ""), "all" or a list of prefixes.
+// parseSTUNFor reads "private" (also ""), "all", or a list of prefixes in which
+// "private" may stand too.
 func parseSTUNFor(s string) (stunAudience, error) {
 	switch strings.TrimSpace(s) {
-	case "", stunForPrivate:
+	case "":
 		return stunAudience{private: true}, nil
 	case stunForAll:
 		return stunAudience{all: true}, nil
 	}
 	var a stunAudience
 	for _, f := range strings.Split(s, ",") {
-		p, err := netip.ParsePrefix(strings.TrimSpace(f))
+		f = strings.TrimSpace(f)
+		if f == stunForPrivate {
+			a.private = true
+			continue
+		}
+		p, err := netip.ParsePrefix(f)
 		if err != nil || p.Addr().Is4In6() {
 			return a, fmt.Errorf("relay: stun-lan-for %q: want %q, %q or prefixes such as 192.168.0.0/16",
 				s, stunForPrivate, stunForAll)

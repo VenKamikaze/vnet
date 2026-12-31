@@ -568,10 +568,6 @@ func (h *Hub) wtControl(c *wtConn, msg []byte, now time.Time) bool {
 		h.stunQuery(s, len(msg), now)
 		return true
 	}
-	if msg[0] == TypeStunQuery {
-		h.stunQuery(s, len(msg), now)
-		return true
-	}
 	if isListingFrame(msg[0]) {
 		h.listingFrame(s, msg[0], msg[1:], len(msg), now)
 		return true
