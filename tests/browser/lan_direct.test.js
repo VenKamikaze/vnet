@@ -146,14 +146,15 @@ const nft = (ns, rules) => execFileSync('ip', [...inNs(ns), 'nft', rules]);
 
 // The router: forwards the relay's ports in from the public address. masquerade
 // says whether what it turns round from the site back into the site keeps its
-// source address or gets the router's own.
+// source address (false) or gets the router's own: that inside (true) or the
+// public one ('public').
 function router({ masquerade = false, forwardStun = true } = {}) {
   nft('R', `flush chain ip nat pre
 flush chain ip nat post
 add rule ip nat pre ip daddr ${PUBLIC} tcp dport 8080 dnat to ${LAN}
 add rule ip nat pre ip daddr ${PUBLIC} udp dport 4433 dnat to ${LAN}
 ${forwardStun ? `add rule ip nat pre ip daddr ${PUBLIC} udp dport 3478 dnat to ${LAN}` : ''}
-${masquerade ? 'add rule ip nat post iifname { "lan1", "toB" } oifname "toS" ct status dnat masquerade' : ''}
+${masquerade ? `add rule ip nat post iifname { "lan1", "toB" } oifname "toS" ct status dnat ${masquerade === 'public' ? `snat to ${PUBLIC}` : 'masquerade'}` : ''}
 add rule ip nat post oifname "toW" masquerade
 `);
 }
@@ -247,6 +248,19 @@ const scenarios = {
     router({ masquerade: true });
     const want = [GAME_STUN, HOST, ONSITE];
     await pair(t, A, B, { args: STUN_LAN, direct: true, told: given(t, want, want) });
+  },
+  // A router that puts its public address: the relay cannot tell who is at home,
+  // unless it is told that this address is.
+  async replacespublic({ A, B }, t) {
+    router({ masquerade: 'public' });
+    await pair(`${t} default`, A, B, { args: STUN_LAN, direct: false, told: given(`${t} default`, [GAME_STUN, HOST], [GAME_STUN, HOST]) });
+    const want = [GAME_STUN, HOST, ONSITE];
+    await pair(`${t} listed`, A, B, { args: [...STUN_LAN, '-stun-lan-for', `private,${PUBLIC}/32`], direct: true, told: given(`${t} listed`, want, want) });
+  },
+  // A port that Firefox refuses to use costs the relay's server, no more.
+  async blockedport({ A, A2 }, t) {
+    router();
+    await pair(t, A, A2, { args: ['-stun', ':5060'], direct: true });
   },
   // Nothing turned round at all, over WebSocket and over WebTransport.
   async lan({ A, B }, t) {

@@ -126,15 +126,17 @@ async function openPeerPage(browser, webOrigin, wsUrl, room, extra = {}, initScr
   await page.goto(`${webOrigin}/relay_peer.html?${q}`);
   return { ctx, page, errors };
 }
-// name: 'chromium' or 'firefox'.
+// name: 'chromium' or 'firefox'. (Without this machine's proxy, if it has one: all
+// servers are on the machine itself, though not always on a loopback address.)
 function launchBrowser(name) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(all|https?|no)_proxy$/i.test(k)));
   const pw = require('playwright');
-  if (name === 'chromium') return pw.chromium.launch();
+  if (name === 'chromium') return pw.chromium.launch({ env });
   if (name !== 'firefox') throw new Error('unknown browser: ' + name);
   const bin = arg('firefox-bin', process.env.VNET_FIREFOX || path.join(__dirname, '../../.firefox/firefox/firefox'));
   if (!fs.existsSync(bin)) throw new Error(`no Firefox at ${bin}: run scripts/setup-firefox.sh`);
   // This channel drives an unmodified Firefox (over WebDriver BiDi).
-  return pw.firefox.launch({ channel: 'moz-firefox', executablePath: bin });
+  return pw.firefox.launch({ channel: 'moz-firefox', executablePath: bin, env });
 }
 const pageResult = (p) =>
   withTimeout(p.page.waitForFunction(() => window.vnetResult, null, { timeout: 45000, polling: 20 }).then((h) => h.jsonValue()), 50000, 'the page result');
