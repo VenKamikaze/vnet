@@ -659,9 +659,8 @@ func TestWTRecoveredPanicLeavesTheHubUsable(t *testing.T) {
 	}
 	host.dg(host.dataFrame(2, 1, 1, []byte("x")))
 	host.waitEnded() // the datagram reader recovered, and the connection was closed
-	if th.h.snapshot().Panics != 1 {
-		t.Fatalf("panics = %d", th.h.snapshot().Panics)
-	}
+	// (It is closed a moment before the panic is counted.)
+	waitFor(t, "the panic to be counted", func() bool { return th.h.snapshot().Panics == 1 })
 	if !lockable(th.h) {
 		t.Fatal("a recovered panic left the hub locked")
 	}
