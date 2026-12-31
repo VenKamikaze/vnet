@@ -3360,12 +3360,19 @@ TEST_F(DirectStun, AMalformedAnswerChangesNothing) {
         Servers({good, Entry(0, 0)}),
         Servers({good, Entry(4, 3478, {10, 0, 1})}),
         Servers({good, Entry(6, 3478, kLan4)}),
+        Servers({Entry(6, 3478, kLan4), good}),  // the short one is not the last
         Servers({good, {4, 13}}),
         Servers({Entry(0, 3478, kLan4)}),  // HOST has no address
     };
     tp.url = "ws://relay.example.org/vnet";
     Start(1);
-    for (auto &b : bad) Answer(b);
+    for (auto &b : bad) {
+        Answer(b);
+        // And in memory of just its size, so that a sanitizer sees a read past the end.
+        std::unique_ptr<uint8_t[]> exact(new uint8_t[b.size()]);
+        std::copy(b.begin(), b.end(), exact.get());
+        vnet__direct_stun_servers(vnet__relay_direct(v), tp.url, exact.get(), b.size(), clk.now);
+    }
     Run(2000);
     EXPECT_EQ(Queries(), 1) << "still unanswered";
     EXPECT_EQ(IceNow(), VNET_DEFAULT_STUN);
@@ -3414,6 +3421,31 @@ TEST_F(DirectStun, TheHostIsTheOneInTheRelaysUrl) {
         if (c.host) want += std::string("\nstun:") + c.host + ":3478";
         EXPECT_EQ(IceNow(), want) << (c.url ? c.url : "NULL");
     }
+}
+
+TEST_F(DirectStun, AServerTheBrowserRefusesCostsOnlyTheRelaysServers) {
+    for (int self : {1, 2}) {  // the offerer and the answerer
+        rtc.refuse_url = "192.168.1.10:5060";
+        Start(self);
+        Answer(Servers({Entry(4, 5060, kLan4)}));
+        EXPECT_EQ(IceNow(3 - self), VNET_DEFAULT_STUN);
+        EXPECT_EQ(Path(3 - self), VNET_PATH_PROBING);
+    }
+    // Refused for another reason: the servers stay for the next attempt.
+    rtc.refuse_url.clear();
+    Start(1);
+    Answer(Servers({Entry(4, 3478, kLan4)}));
+    rtc.refuse = 1;
+    int before = rtc.created();
+    SendTo(2);
+    Poll();
+    auto h = Sent(DIRECT_T_HELLO);
+    ASSERT_EQ(h.size(), 1u);
+    Rx(2, DIRECT_T_HELLO, h[0].session, 0, kCaps);
+    EXPECT_EQ(rtc.created(), before);
+    EXPECT_EQ(Path(2), VNET_PATH_RELAY);
+    rtc.refuse = 0;
+    EXPECT_EQ(IceNow(3), std::string(VNET_DEFAULT_STUN) + "\nstun:192.168.1.10:3478");
 }
 
 TEST_F(DirectStun, ALateAnswerTriesFailedPeersAgainAndLeavesAnAttemptAlone) {

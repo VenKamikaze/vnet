@@ -499,6 +499,20 @@ static void promote(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
 
 // ------------------------------------------------------- control messages in
 
+// A new peer connection, 0 if there can be none. A browser may refuse the whole
+// list of servers for one of them (Firefox does for a port it blocks), and the
+// relay's are only an addition: without them, then.
+static int make_pc(vnet_direct *d, int offerer) {
+    int pc = d->ops->create(d->rtc, offerer, d->ice);
+    char *relays = d->ice + d->ice_game, first = *relays;
+    if (pc || !first) return pc;
+    *relays = 0;
+    pc = d->ops->create(d->rtc, offerer, d->ice);
+    if (pc) vnet__logf(d->v, VNET_LOG_WARN, "the browser refuses the relay's STUN servers (a blocked port?): not using them");
+    else *relays = first;  // it was not them
+    return pc;
+}
+
 static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, const uint8_t *body, size_t len,
                      uint64_t now) {
     int lower = we_offer(d, octet);
@@ -515,7 +529,7 @@ static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, c
         // The answer to our HELLO (only we choose sessions).
         if (p->state != D_PROBING || p->agreed || session != p->session) return;
         p->agreed = 1;
-        p->pc = d->ops->create(d->rtc, 1, d->ice);
+        p->pc = make_pc(d, 1);
         if (!p->pc) {
             send_nope(d, octet, session);
             fail_attempt(d, octet, p, "no peer connection", 0, now);
@@ -631,7 +645,7 @@ static void on_description(vnet_direct *d, uint8_t octet, path *p, uint8_t type,
         return;
     }
     if (!lower) {
-        p->pc = d->ops->create(d->rtc, 0, d->ice);
+        p->pc = make_pc(d, 0);
         if (!p->pc) {
             send_nope(d, octet, session);
             fail_attempt(d, octet, p, "no peer connection", 0, now);

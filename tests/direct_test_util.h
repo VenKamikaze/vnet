@@ -72,6 +72,7 @@ struct FakeRtc {
     std::deque<RtcEvent> events;
     int next = 1;
     int refuse = 0;    // create() fails
+    std::string refuse_url;  // create() fails with this among the servers
     int send_rc = 0;   // what send() returns
     bool destroyed = false;
     bool count_only = false;  // send() keeps nothing (allocation test)
@@ -94,6 +95,7 @@ inline const direct_rtc_ops kFakeRtcOps = {
     [](void *r, int offerer, const char *ice) {
         auto *f = static_cast<FakeRtc *>(r);
         if (f->refuse) return 0;
+        if (!f->refuse_url.empty() && std::string(ice).find(f->refuse_url) != std::string::npos) return 0;
         int id = f->next++;
         f->pcs[id].offerer = offerer != 0;
         f->pcs[id].ice = ice;
