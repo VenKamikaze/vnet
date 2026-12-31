@@ -135,6 +135,7 @@ if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d "${HOME:-/nonexistent}/.cache/
 fi
 scratch="$(mktemp -d)"
 export HOME="$scratch"
+unset XDG_RUNTIME_DIR   # (the same for this one)
 # No proxy of this machine's is of any use inside the namespaces.
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 
