@@ -4,7 +4,7 @@
 
 - **Depends on:** 16 (direct paths), 17 (the way new frame types are added).
 - **Version:** 0.8.0. No new API; protocol version 1, two new frame types.
-- **Status:** approved by the user on 31 Dec 2026; in progress.
+- **Status:** approved by the user on 31 Dec 2026; implemented, awaiting review.
 
 ## Why
 
@@ -106,3 +106,38 @@ Settled with the user, 31 Dec 2026:
 
 - The table's last three cases work with a vnet page and a relay with `-stun -stun-lan`, and nothing changes for a relay without them.
 - All seven CI jobs green.
+
+## Outcome
+
+*Written by the implementer, 31 Dec 2026, before review.* Everything under Design, Tests and Docs is there. Version 0.8.0.
+
+**What landed**
+
+- Relay: `relay/stun.go` (the STUN server, its limits, the two frames), the flags `-stun`, `-stun-lan`, `-stun-lan-for`, the counters, ` stun=` on the `LISTEN` line.
+- Client: the query in `src/relay_client.c`, the answer in `src/direct.c`; the browser transports tell their URL.
+- Tests: `relay/stun_test.go`, `relay/cmd/vnet-relay/stun_flags_test.go`, `DirectStun.*` in `tests/test_direct.cpp`, the scenarios `lanstun` and `v070` in `tests/browser/direct_browser.test.js`, `scripts/test-lan-direct.sh` with `tests/browser/lan_direct.test.js`.
+
+**The answer and the first peer connection.** In the browser tests the answer was there before the first peer connection of both players, over WebSocket and over WebTransport: the one connection each made already had the relay's server in its list.
+
+**Deviations and choices the design left open**
+
+- The repeats of the query are not among the deadlines of `vnet_wait()`: only browser builds ask, and they cannot wait in it. Including them also changed what two existing deadline tests see.
+- A context asks only if it can make peer connections (a page without `RTCPeerConnection` does not).
+- An answer is taken whenever it comes, also long after the third query.
+- Who is told the LAN addresses is decided by the address itself, as the per-address limits see it, not by the /64 those count by, so that a longer prefix works.
+- `-stun-lan-for ""` means `private`. A prefix in IPv4-mapped form is refused.
+- The STUN limits remember a source only when it is answered; with the table full, new sources are not answered.
+- A host in the relay's URL that cannot stand in a `stun:` URL (an IPv6 zone, non-ASCII) gets no kind 0 entry.
+- The Docker image declares UDP port 3478.
+- Changes to existing tests: the transport tables of four test files got the new, empty member; the WebTransport fuzz target allows the new frame; CI's check of the container's `LISTEN` line expects ` stun=`.
+- 0.7.0 has no tag yet: `scripts/test-browser.sh` builds commit `fb0afd8` for it (one line to change).
+
+**Results (Linux)**
+
+- 434 ctest cases pass with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
+- `gofmt`, `go vet` and `go test -race` are clean; the four fuzz targets ran 30 s each.
+- MinGW and aarch64 cross builds without warnings.
+- `scripts/test-browser.sh` passes with Chromium and Firefox. Once, in Firefox, the existing case "a listed room whose client times out" (room list, no direct paths) reported a page error, "the connection was interrupted while the page was loading"; it passed in the four runs after.
+- `scripts/test-lan-direct.sh` passes with Chromium, Firefox and both mixed orders. With the 0.7.0 page in it, the cases that need the relay's STUN server fail.
+
+**Not verified:** a real router and two real subnets (the test's are network namespaces, IPv4 only), a relay in Docker with `--network host`, a machine with several addresses, IPv6 addresses in `-stun-lan` on a real network, Safari, Chrome's planned permission prompt.
