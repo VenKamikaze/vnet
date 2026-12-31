@@ -35,13 +35,13 @@ As a subdirectory or with `FetchContent` (use `GIT_REPOSITORY`; archive download
 include(FetchContent)
 FetchContent_Declare(vnet
     GIT_REPOSITORY https://github.com/VenKamikaze/vnet.git
-    GIT_TAG        v0.7.0)          # pin a release tag or commit
+    GIT_TAG        v0.8.0)          # pin a release tag or commit
 FetchContent_MakeAvailable(vnet)
 
 target_link_libraries(mygame PRIVATE vnet::vnet)
 ```
 
-Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
+Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17), `v0.8.0` (a STUN server in the relay, for direct paths inside a LAN, brief 18). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
 
 Or install it and use `find_package`:
 
@@ -119,6 +119,7 @@ Everything after setup is the usual API: sockets are local ports, destinations a
 ```sh
 scripts/setup-emsdk.sh                 # once: installs emsdk into .emsdk (git clone + pinned release)
 scripts/setup-firefox.sh               # once, optional: a pinned Firefox release into .firefox (Linux x86-64)
+scripts/test-lan-direct.sh             # as root: direct paths between two subnets, built of network namespaces
 scripts/test-browser.sh                # builds relay, native peer and wasm page; runs Chromium, and Firefox if installed, via Playwright
 ```
 
@@ -155,7 +156,7 @@ The two steps are separate, and so are their fallbacks:
 | Browser support | n/a | all | Chrome/Edge 97+, Firefox 114+, Safari 26.4+ (macOS, iOS): [Baseline](https://web-platform-dx.github.io/web-features/) "newly available" since 2026-03-24, not yet "widely available"; `serverCertificateHashes` (used for local development) is Chrome/Edge 100+, Firefox 125+, Safari 26.4+ | tested in Chromium and Firefox, also with each other; not tested in Safari |
 | Relay port | UDP 7777 | TCP 8080, or 443 behind a TLS proxy | UDP (443 or any), HTTP/3 | none of its own |
 | Encryption | none | `wss://` via a reverse proxy (Caddy, nginx), as far as the relay | built in (QUIC), as far as the relay; needs a certificate the browser trusts | end to end (DTLS) |
-| **Who learns a player's IP address** | the relay | the relay | the relay | the relay, **every player in the room who has it on**, and a STUN server (by default Cloudflare's) |
+| **Who learns a player's IP address** | the relay | the relay | the relay | the relay, **every player in the room who has it on**, and a STUN server (by default Cloudflare's, and the relay's own if it has one) |
 | Hosting needs | open a UDP port | any HTTP proxy | a public CA certificate, a UDP port the network lets through (some corporate networks and mobile carriers block outgoing UDP/443), the relay itself terminating QUIC (no proxy in front) | nothing; an operator can forbid it with `-direct=off` |
 | Local development | `-udp 127.0.0.1:7777` | `ws://127.0.0.1:8080/vnet` | `-wt 127.0.0.1:4433 -dev-cert`, hash passed as `relay_cert_sha256` | as the transport to the relay |
 | Max datagram | `VNET_MAX_DATAGRAM` (1100) | 1100 | 1100 (a browser's `maxDatagramSize` may report less; vnet checks what really fits) | 1100 |
@@ -182,7 +183,9 @@ cfg.direct = settings.allow_direct ? VNET_DIRECT_AUTO : VNET_DIRECT_OFF;   /* of
 
 Two browser players of a room who both have it on exchange their datagrams over a WebRTC data channel whenever their networks allow it. That is faster, takes load off the relay, and needs no relay upgrade and no other change to the game. All other pairs stay on the relay in the same room: native members, versions before 0.6.0, players who have it off, and networks that do not let the two reach each other.
 
-**It is off by default because it shows players each other's IP address.** Offer it as a setting the player understands; see [`doco/integration.md`](doco/integration.md#direct-paths-between-players-webrtc), also for [why two players may not get a direct path](doco/integration.md#when-there-is-no-direct-path).
+A relay on the players' own network can also be their STUN server (`-stun`, `-stun-lan`), which gets players in different subnets of one site a direct path; see [`relay/README.md`](relay/README.md#direct-paths-inside-your-network). The game changes nothing.
+
+**It is off by default because it shows players each other's IP address** (on one site, also their LAN addresses). Offer it as a setting the player understands; see [`doco/integration.md`](doco/integration.md#direct-paths-between-players-webrtc), also for [why two players may not get a direct path](doco/integration.md#when-there-is-no-direct-path).
 
 ### A page of the games on a relay
 
