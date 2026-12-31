@@ -849,6 +849,7 @@ func FuzzHandleWT(f *testing.F) {
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeListing}, listingBody(1, listListed|listHasInfo|listHasLink, 4, "g")...))...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomInfo}, partBody(1, strings.Repeat("i", 100))...))...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomLink}, partBody(1, "https://a.example/{code}")...))...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeStunQuery})...))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		if len(in) == 0 {
 			return

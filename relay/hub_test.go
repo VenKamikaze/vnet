@@ -1473,6 +1473,7 @@ func FuzzHandleUDP(f *testing.F) {
 	f.Add(append([]byte{TypeListing}, make([]byte, 40)...))
 	f.Add(append([]byte{TypeRoomInfo}, make([]byte, 40)...))
 	f.Add(append([]byte{TypeRoomLink}, make([]byte, 40)...))
+	f.Add(append([]byte{TypeStunQuery}, make([]byte, 16)...))
 	f.Fuzz(func(t *testing.T, p []byte) {
 		th := newTestHub(t, func(c *Config) {
 			c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9

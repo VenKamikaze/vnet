@@ -113,6 +113,7 @@ jobs:
           go test -run XXX -fuzz FuzzHandleUDP -fuzztime 30s .
           go test -run XXX -fuzz FuzzHandleWS -fuzztime 30s .
           go test -run XXX -fuzz FuzzHandleWT -fuzztime 30s .
+          go test -run XXX -fuzz FuzzSTUN -fuzztime 30s .
       - name: Build the Docker image
         run: docker build -t vnet-relay .
       - name: Run the container and talk to it
@@ -125,7 +126,7 @@ jobs:
           # varies (wt=[::]:4433 or wt=0.0.0.0:4433): wait for it, boundedly.
           ok=
           for i in $(seq 50); do
-            if docker logs relay 2>&1 | grep -Eq '^LISTEN udp=.* wt=[^ ]*:4433 wt_cert_sha256=[0-9a-f]{64}$'; then ok=1; break; fi
+            if docker logs relay 2>&1 | grep -Eq '^LISTEN udp=.* wt=[^ ]*:4433 wt_cert_sha256=[0-9a-f]{64} stun=$'; then ok=1; break; fi
             sleep 0.2
           done
           [ -n "$ok" ] || { docker logs relay; exit 1; }

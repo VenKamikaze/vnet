@@ -21,15 +21,16 @@ type Server struct {
 	cfg Config
 	hub *Hub
 
-	mu   sync.Mutex
-	udp  *net.UDPConn
-	wt   *webtransport.Server
-	wtLn *quic.EarlyListener
-	wtTr *quic.Transport
-	wtPC net.PacketConn
-	wg   sync.WaitGroup
-	stop chan struct{}
-	once sync.Once
+	mu       sync.Mutex
+	udp      *net.UDPConn
+	wt       *webtransport.Server
+	wtLn     *quic.EarlyListener
+	wtTr     *quic.Transport
+	wtPC     net.PacketConn
+	stunConn *net.UDPConn
+	wg       sync.WaitGroup
+	stop     chan struct{}
+	once     sync.Once
 
 	roomsWriteTimeout time.Duration // for one answer of the room list
 }
@@ -153,6 +154,9 @@ func (s *Server) Close() {
 		s.mu.Lock()
 		if s.udp != nil {
 			_ = s.udp.Close()
+		}
+		if s.stunConn != nil {
+			_ = s.stunConn.Close()
 		}
 		if s.wtLn != nil {
 			_ = s.wtLn.Close()
