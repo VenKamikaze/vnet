@@ -139,5 +139,6 @@ Settled with the user, 31 Dec 2026:
 - MinGW and aarch64 cross builds without warnings.
 - `scripts/test-browser.sh` passes with Chromium and Firefox. Once, in Firefox, the existing case "a listed room whose client times out" (room list, no direct paths) reported a page error, "the connection was interrupted while the page was loading"; it passed in the four runs after.
 - `scripts/test-lan-direct.sh` passes with Chromium, Firefox and both mixed orders. With the 0.7.0 page in it, the cases that need the relay's STUN server fail.
+- CI on `3cfc89d`: all seven jobs pass; the two-subnet test ran on GitHub's runner with Chromium, Firefox and mixed. On the commit before this work (`ec3c8dc`, the brief alone) the Go test `TestWTRecoveredPanicLeavesTheHubUsable` had failed once in the ASan job (`panics = 0`); it has not been changed here.
 
 **Not verified:** a real router and two real subnets (the test's are network namespaces, IPv4 only), a relay in Docker with `--network host`, a machine with several addresses, IPv6 addresses in `-stun-lan` on a real network, Safari, Chrome's planned permission prompt.
