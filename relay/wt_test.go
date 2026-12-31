@@ -903,6 +903,10 @@ func FuzzHandleWT(f *testing.F) {
 					if len(b)-2 != 1 {
 						t.Fatalf("KEEPALIVE of %d bytes", len(b)-2)
 					}
+				case TypeStunServers:
+					if len(b)-2 != 2 { // this relay has no STUN server
+						t.Fatalf("STUN_SERVERS of %d bytes", len(b)-2)
+					}
 				default:
 					t.Fatalf("unexpected frame type %#x on the control stream", b[2])
 				}

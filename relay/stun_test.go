@@ -274,16 +274,16 @@ func TestSTUNAnswersWithoutAllocating(t *testing.T) {
 
 func TestSTUNOverASocket(t *testing.T) {
 	e := newEnv(t, nil)
-	addr, err := e.srv.ListenSTUN("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	boom := true
 	e.srv.hub.panicHook = func(where string) {
 		if where == "stun" && boom {
 			boom = false
 			panic("a bug")
 		}
+	}
+	addr, err := e.srv.ListenSTUN("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
 	conn, err := net.DialUDP("udp", nil, addr.(*net.UDPAddr))
 	if err != nil {
