@@ -64,9 +64,12 @@ protected:
         if (use_rtc) vnet__direct_set_rtc(vnet__relay_direct(v), &kFakeRtcOps, &rtc);
         ASSERT_EQ(tp.out.size(), 1u);
         tp.in.push_back(RoomFrame(tp.out[0], octet, "WXYZ23", 253));
+        for (auto &f : with_room) tp.in.push_back(f);
+        tp.out.clear();
         vnet_poll(v);
         ASSERT_EQ(vnet_status(v, nullptr), VNET_STATUS_READY);
         sock = vnet_open(v, kPort);
+        first_out = tp.out;
         tp.out.clear();
     }
 
@@ -191,6 +194,8 @@ protected:
     vnet *v = nullptr;
     int self = 0, sock = -1;
     uint32_t next_session = 0x01020304;
+    std::vector<Bytes> with_room;  // frames that arrive together with the ROOM
+    std::vector<Bytes> first_out;  // what Start()'s poll sent
 };
 
 // ------------------------------------------------------------ configuration
@@ -3168,6 +3173,282 @@ TEST_F(Direct, ALateNopeForASessionThatHasEnded) {
     EXPECT_EQ(Path(1), VNET_PATH_PROBING);
     Rx(1, DIRECT_T_NOPE, s);
     EXPECT_EQ(Path(1), VNET_PATH_PROBING);
+}
+
+}  // namespace
+
+// ------------------------------------------------ the relay's STUN servers
+
+namespace {
+
+const Bytes kQuery{RELAY_T_STUN_QUERY};
+
+Bytes Entry(int kind, int port, const Bytes &addr = {}) {
+    return Cat(Bytes{(uint8_t)kind, (uint8_t)(port >> 8), (uint8_t)port}, addr);
+}
+Bytes Servers(const std::vector<Bytes> &entries) {
+    Bytes b{RELAY_T_STUN_SERVERS, (uint8_t)entries.size()};
+    for (auto &e : entries) b = Cat(b, e);
+    return b;
+}
+const Bytes kLan4{192, 168, 1, 10};
+const Bytes kLan6{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10};
+
+class DirectStun : public Direct {
+protected:
+    void Answer(const Bytes &frame) {
+        tp.in.push_back(frame);
+        Poll();
+    }
+    // STUN_QUERY frames sent since the last look.
+    int Queries() {
+        int n = 0;
+        for (size_t i = 0; i < tp.out.size();) {
+            if (tp.out[i] == kQuery) {
+                n++;
+                tp.out.erase(tp.out.begin() + (long)i);
+            } else {
+                i++;
+            }
+        }
+        return n;
+    }
+    // The ICE servers of a connection made now.
+    std::string IceNow(int peer = 2) {
+        int before = rtc.created();
+        Agree(peer);
+        EXPECT_EQ(rtc.created(), before + 1);
+        return rtc.last().ice;
+    }
+};
+
+TEST_F(DirectStun, AsksOnceWhenTheRoomIsEnteredAndBeforeAnyHello) {
+    // A HELLO that is already there when the ROOM is read.
+    with_room = {DataToClient(1, 0, 0, CtlBytes(Ctl{1, DIRECT_T_HELLO, 7, 0, 0, 1, kCaps}))};
+    Start(2);
+    ASSERT_EQ(first_out.size(), 2u);
+    EXPECT_EQ(first_out[0], kQuery);
+    Ctl c;
+    ASSERT_TRUE(ParseCtl(first_out[1], &c));
+    EXPECT_EQ(c.type, DIRECT_T_HELLO);
+    Answer(Servers({Entry(0, 3478)}));
+    Run(10000);
+    EXPECT_EQ(Queries(), 0) << "answered: not again";
+}
+
+TEST_F(DirectStun, ThreeTimesTwoSecondsApartWithoutAnAnswer) {
+    Start(1);
+    ASSERT_EQ(first_out.size(), 1u);
+    EXPECT_EQ(first_out[0], kQuery);
+    Run(1950);
+    EXPECT_EQ(Queries(), 0);
+    Run(50);
+    EXPECT_EQ(Queries(), 1);
+    Run(1950);
+    EXPECT_EQ(Queries(), 0);
+    Run(50);
+    EXPECT_EQ(Queries(), 1);
+    Run(20000);
+    EXPECT_EQ(Queries(), 0) << "three in all";
+    vnet_set_direct(v, VNET_DIRECT_OFF);
+    vnet_set_direct(v, VNET_DIRECT_AUTO);
+    Run(5000);
+    EXPECT_EQ(Queries(), 0) << "not again in this session";
+    // An answer that is very late still counts.
+    Answer(Servers({Entry(4, 3478, kLan4)}));
+    EXPECT_EQ(IceNow(), std::string(VNET_DEFAULT_STUN) + "\nstun:192.168.1.10:3478");
+}
+
+TEST_F(DirectStun, OffNeverAsksAndTurnedOnLaterDoes) {
+    Start(1, VNET_DIRECT_OFF);
+    EXPECT_TRUE(first_out.empty());
+    Run(10000);
+    EXPECT_EQ(Queries(), 0);
+    Answer(Servers({Entry(4, 3478, kLan4)}));  // unasked: nothing
+    vnet_set_direct(v, VNET_DIRECT_AUTO);
+    Poll();
+    EXPECT_EQ(Queries(), 1);
+    // Off again before the answer: the repeats stop, and go on when on again.
+    vnet_set_direct(v, VNET_DIRECT_OFF);
+    Run(10000);
+    EXPECT_EQ(Queries(), 0);
+    vnet_set_direct(v, VNET_DIRECT_AUTO);
+    Poll();
+    EXPECT_EQ(Queries(), 1);
+    EXPECT_EQ(IceNow(), VNET_DEFAULT_STUN) << "the unasked answer was taken";
+}
+
+TEST_F(DirectStun, AContextThatCannotMakeConnectionsNeverAsks) {
+    use_rtc = false;  // as a native build is
+    Start(1);
+    EXPECT_TRUE(first_out.empty());
+    Run(10000);
+    EXPECT_EQ(Queries(), 0);
+    vnet_set_direct(v, VNET_DIRECT_OFF);
+    vnet_set_direct(v, VNET_DIRECT_AUTO);
+    Run(100);
+    EXPECT_EQ(Queries(), 0);
+    // (The same context with connections to make does ask.)
+    vnet_destroy(v);
+    v = nullptr;
+    use_rtc = true;
+    Start(1);
+    EXPECT_EQ(first_out, std::vector<Bytes>{kQuery});
+}
+
+TEST_F(DirectStun, TheRelaysServersAreAddedToTheGames) {
+    const Bytes all = Servers({Entry(0, 3478), Entry(4, 3479, kLan4), Entry(6, 5000, kLan6)});
+    const std::string added = "stun:relay.example.org:3478\nstun:192.168.1.10:3479\nstun:[fd00:0:0:0:0:0:0:10]:5000";
+    tp.url = "wss://relay.example.org/vnet";
+    Start(1);
+    Answer(all);
+    EXPECT_EQ(IceNow(), std::string(VNET_DEFAULT_STUN) + "\n" + added);
+
+    // No server of the game's is not: none at all.
+    vnet_ice_server unused{nullptr, nullptr, nullptr};
+    cfg.ice_servers = &unused;
+    cfg.ice_server_count = 0;
+    Start(1);
+    Answer(all);
+    EXPECT_EQ(IceNow(), added);
+
+    // Duplicates are left out: of the game's, and among the relay's.
+    vnet_ice_server mine[2] = {{"stun:192.168.1.10:3479", nullptr, nullptr}, {"stun:one.example:1", nullptr, nullptr}};
+    cfg.ice_servers = mine;
+    cfg.ice_server_count = 2;
+    Start(1);
+    Answer(Servers({Entry(4, 3479, kLan4), Entry(4, 3479, kLan4), Entry(4, 3478, kLan4)}));
+    EXPECT_EQ(IceNow(), "stun:192.168.1.10:3479\nstun:one.example:1\nstun:192.168.1.10:3478");
+
+    // Nothing to tell, and only the first answer counts.
+    cfg.ice_servers = nullptr;
+    Start(1);
+    Answer(Servers({}));
+    Answer(all);
+    Run(5000);
+    EXPECT_EQ(Queries(), 0);
+    EXPECT_EQ(IceNow(), VNET_DEFAULT_STUN);
+}
+
+TEST_F(DirectStun, TheGamesEightAndTheRelaysThreeAllFit) {
+    std::vector<std::string> urls;
+    for (int i = 0; i < 8; i++) urls.push_back("stun:" + std::string(248, (char)('a' + i)) + ":1");
+    std::vector<vnet_ice_server> mine;
+    for (auto &u : urls) mine.push_back({u.c_str(), nullptr, nullptr});
+    cfg.ice_servers = mine.data();
+    cfg.ice_server_count = 8;
+    const std::string url = "ws://" + std::string(244, 'z') + "/vnet";
+    tp.url = url.c_str();
+    Start(1);
+    Answer(Servers({Entry(0, 65535), Entry(6, 65535, Bytes(16, 0xff)), Entry(6, 65535, Bytes(16, 0xfe))}));
+    std::string ice = IceNow();
+    EXPECT_EQ(std::count(ice.begin(), ice.end(), '\n'), 10);
+    EXPECT_NE(ice.find("\nstun:" + std::string(244, 'z') + ":65535\n"), std::string::npos);
+}
+
+TEST_F(DirectStun, AMalformedAnswerChangesNothing) {
+    const Bytes good = Entry(4, 3478, kLan4);
+    std::vector<Bytes> bad = {
+        {RELAY_T_STUN_SERVERS},
+        {RELAY_T_STUN_SERVERS, 1},
+        {RELAY_T_STUN_SERVERS, 0, 0},                           // a byte too many
+        Servers({good, good, good, good}),                      // more than three
+        {RELAY_T_STUN_SERVERS, 2, 4, 13, 150, 192, 168, 1, 10},  // says two
+        Cat(Servers({good}), {0}),
+        Servers({good, Entry(1, 3478, kLan4)}),  // unknown kind
+        Servers({good, Entry(4, 0, kLan4)}),     // port 0
+        Servers({good, Entry(0, 0)}),
+        Servers({good, Entry(4, 3478, {10, 0, 1})}),
+        Servers({good, Entry(6, 3478, kLan4)}),
+        Servers({good, {4, 13}}),
+        Servers({Entry(0, 3478, kLan4)}),  // HOST has no address
+    };
+    tp.url = "ws://relay.example.org/vnet";
+    Start(1);
+    for (auto &b : bad) Answer(b);
+    Run(2000);
+    EXPECT_EQ(Queries(), 1) << "still unanswered";
+    EXPECT_EQ(IceNow(), VNET_DEFAULT_STUN);
+    Answer(Servers({good}));
+    Start(1);
+    Answer(Servers({good}));
+    EXPECT_EQ(IceNow(), std::string(VNET_DEFAULT_STUN) + "\nstun:192.168.1.10:3478");
+}
+
+TEST_F(DirectStun, TheHostIsTheOneInTheRelaysUrl) {
+    const struct {
+        const char *url, *host;
+    } cases[] = {
+        {"ws://relay.example.org/vnet", "relay.example.org"},
+        {"ws://relay.example.org:8080/vnet", "relay.example.org"},
+        {"wss://Relay-1.Example_x.org./vnet", "Relay-1.Example_x.org."},
+        {"wss://relay.example.org:443", "relay.example.org"},
+        {"https://relay.example.org:4433/vnet", "relay.example.org"},
+        {"https://203.0.113.1/vnet", "203.0.113.1"},
+        {"ws://203.0.113.1:80?x=1", "203.0.113.1"},
+        {"ws://[fd00::10]:8080/vnet", "[fd00::10]"},
+        {"wss://[2001:DB8::1]/vnet", "[2001:DB8::1]"},
+        {"https://[::ffff:192.168.1.1]:4433/vnet", "[::ffff:192.168.1.1]"},
+        {"ws://me:pw@relay.example.org:1/vnet", "relay.example.org"},
+        {"ws://relay.example.org/a@b", "relay.example.org"},
+        // None that can stand in a stun: URL.
+        {nullptr, nullptr},
+        {"", nullptr},
+        {"relay.example.org:7777", nullptr},
+        {"ws://", nullptr},
+        {"ws://:80/vnet", nullptr},
+        {"ws://[fd00::10/vnet", nullptr},
+        {"ws://[]:80/vnet", nullptr},
+        {"ws://[fe80::1%25eth0]/vnet", nullptr},
+        {"ws://[fd00::10]x/vnet", nullptr},
+        {"ws://ex%61mple.org/vnet", nullptr},
+        {"ws://m\xc3\xbcnchen.example/vnet", nullptr},
+        {"ws://a b/vnet", nullptr},
+        {"ws://a\nstun:evil/vnet", nullptr},
+    };
+    for (auto &c : cases) {
+        tp.url = c.url;
+        Start(1);
+        Answer(Servers({Entry(0, 3478)}));
+        std::string want = VNET_DEFAULT_STUN;
+        if (c.host) want += std::string("\nstun:") + c.host + ":3478";
+        EXPECT_EQ(IceNow(), want) << (c.url ? c.url : "NULL");
+    }
+}
+
+TEST_F(DirectStun, ALateAnswerTriesFailedPeersAgainAndLeavesAnAttemptAlone) {
+    Start(1);
+    SendTo(2);
+    Poll();
+    Run(2500);  // eight HELLOs and no answer
+    ASSERT_EQ(Path(2), VNET_PATH_RELAY);
+    ASSERT_EQ(Stats().direct_failed, 1u);
+    // An answer that brings nothing new: the backoff stays.
+    Answer(Servers({}));
+    Sent();
+    Run(3000, 2);
+    EXPECT_TRUE(Sent(DIRECT_T_HELLO).empty());
+
+    Start(1);
+    SendTo(2);
+    Poll();
+    Run(2500);
+    Sent();
+    Run(1000, 2);
+    ASSERT_TRUE(Sent(DIRECT_T_HELLO).empty()) << "30 s of backoff";
+    Answer(Servers({Entry(4, 3478, kLan4)}));
+    Run(50, 2);
+    EXPECT_EQ(Sent(DIRECT_T_HELLO).size(), 1u) << "tried again at once";
+
+    // Under way: the connection stays, with the list it was made with.
+    Start(1);
+    Agree(2);
+    int pc = rtc.created();
+    Answer(Servers({Entry(4, 3478, kLan4)}));
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+    EXPECT_FALSE(rtc.pcs.at(pc).closed);
+    EXPECT_EQ(rtc.created(), pc);
+    EXPECT_TRUE(Sent().empty());
 }
 
 }  // namespace

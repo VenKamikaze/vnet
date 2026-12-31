@@ -291,9 +291,15 @@ static int transport_may_truncate(const rc_state *st) {
     return st->ops->max_data_frame && st->ops->max_data_frame(st->tp) < RELAY_WT_DATA_MAX;
 }
 
-static void enter_ready(rc_state *st, uint64_t now) {
+// Ask the relay for its STUN servers, when that is due (direct.c decides).
+static void send_stun_query(vnet *v, rc_state *st, uint64_t now) {
+    if (vnet__direct_stun_query(st->direct, now)) send_simple(v, st, RELAY_T_STUN_QUERY);
+}
+
+static void enter_ready(vnet *v, rc_state *st, uint64_t now) {
     st->phase = RC_READY;
     vnet__direct_enter(st->direct, st->octet, now);
+    send_stun_query(v, st, now);  // before the first HELLO, so that the answer is there in time
     st->ka_next = now + st->keepalive_ms;
     st->ka_pending = 0;
 }
@@ -337,7 +343,7 @@ static void check_probe(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint6
         if (p[RELAY_DATA_HDR_WS + i] != probe_byte(i, st->octet)) return;
     st->last_rx = now;
     vnet__logf(v, VNET_LOG_INFO, "a %d byte datagram fits over %s", (int)VNET_MAX_DATAGRAM, st->ops->name);
-    enter_ready(st, now);
+    enter_ready(v, st, now);
 }
 
 // ------------------------------------------------------------- fallback
@@ -416,7 +422,7 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
                 send_probe(v, st);
                 st->probe_next = now + RELAY_PROBE_RETRY_MS;
             } else {
-                enter_ready(st, now);
+                enter_ready(v, st, now);
             }
             break;
         case RELAY_T_ERROR: {
@@ -465,6 +471,12 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
                 memcpy(r + 1, st->token, RELAY_TOKEN_LEN);
                 memcpy(r + 1 + RELAY_TOKEN_LEN, p + 1, RELAY_COOKIE_LEN);
                 st->ops->send(st->tp, r, sizeof r);
+            }
+            break;
+        case RELAY_T_STUN_SERVERS:
+            if (st->phase == RC_READY) {
+                st->last_rx = now;
+                vnet__direct_stun_servers(st->direct, st->ops->url ? st->ops->url(st->tp) : NULL, p, n, now);
             }
             break;
         case RELAY_T_LISTING_ACK:
@@ -681,6 +693,9 @@ static void rc_poll(vnet *v) {
         st->hs_next = now + st->hs_backoff;
         send_handshake(v, st);
     }
+
+    // (Here for direct paths turned on since the last poll: ahead of any HELLO.)
+    if (st->phase == RC_READY) send_stun_query(v, st, now);
 
     uint8_t buf[RELAY_MAX_FRAME + 1];
     for (int i = 0; i < MAX_FRAMES_PER_POLL && st->phase != RC_FAILED; i++) {

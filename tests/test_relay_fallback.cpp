@@ -36,8 +36,8 @@ int TpRecv(void *p, uint8_t *buf, size_t cap) {
 void TpDestroy(void *p) { static_cast<ScriptTp *>(p)->destroyed = true; }
 size_t TpMaxFrame(void *p) { return static_cast<ScriptTp *>(p)->max_frame; }
 
-const relay_transport_ops kWtOps = {"relay-wt", 0, TpState, TpSend, TpRecv, TpDestroy, TpMaxFrame, nullptr};
-const relay_transport_ops kWsOps = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, nullptr};
+const relay_transport_ops kWtOps = {"relay-wt", 0, TpState, TpSend, TpRecv, TpDestroy, TpMaxFrame, nullptr, nullptr};
+const relay_transport_ops kWsOps = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, nullptr, nullptr};
 
 // What the core is told to fall back to: a way to open the second transport.
 struct Fallback {

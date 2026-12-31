@@ -35,7 +35,7 @@ int TpSend(void *p, const uint8_t *f, size_t n) {
 }
 int TpRecv(void *p, uint8_t *buf, size_t cap) { return relay_inbox_pop(static_cast<InboxTp *>(p)->q, buf, cap); }
 void TpDestroy(void *) {}
-const relay_transport_ops kOps = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, nullptr};
+const relay_transport_ops kOps = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, nullptr, nullptr};
 
 }  // namespace
 
