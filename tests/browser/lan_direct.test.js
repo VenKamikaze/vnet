@@ -203,7 +203,9 @@ async function pair(t, a, b, { args = [], direct, backend = 'ws', told, onsite =
   const more = (await a.call('state')).peers[2].got - got;
   check(more > 15, `${t}: datagrams arrive (${more} in 1 s)`);
   if (told) told([ia.servers, ib.servers]);
-  const errors = [...await a.call('errors'), ...await b.call('errors')];
+  // (Firefox reports an attempt that failed, which some cases here are about, as an error of the page.)
+  const errors = [...await a.call('errors'), ...await b.call('errors')]
+    .filter((e) => direct || !/^WebRTC: ICE failed/.test(e));
   check(errors.length === 0, `${t}: no page errors ${errors.join('; ')}`);
   await Promise.all([a.call('close'), b.call('close')]);
   await relay.stop();
