@@ -11,8 +11,9 @@
 # WebRTC), which drive Chromium with Playwright against relays started on
 # loopback, and tests/browser/rooms_browser.test.js (the room list and its Join
 # link), which also runs the relay and the client of v0.5.0 and of v0.6.0 against
-# the new ones (and a v0.6.0 page on a direct path to a new one). The tags are
-# fetched if this clone does not have them.
+# the new ones (and a v0.6.0 page on a direct path to a new one). The direct-path
+# test runs the relay and the direct_probe page of 0.7.0 against the new ones.
+# Tags and commits that this clone does not have are fetched.
 # The direct-path test also has a member built from the tag v0.5.0, which knows
 # nothing about direct paths.
 #
@@ -50,14 +51,17 @@ cmake --build "$out/native" --target relay_peer wake_probe burst_probe direct_pr
 # relay_peer, built from its tag. v0.5.0 has no direct paths (the direct-path
 # test uses a member built from it); v0.6.0 is what games ship with today, and
 # is also built for the browser.
-old_build() {  # old_build TAG: into $out/old-TAG
-    local tag=$1 dir=$out/old-$1
-    if ! git -C "$root" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-        git -C "$root" fetch -q --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+old_build() {  # old_build NAME REF (a tag or a full commit id): into $out/old-NAME
+    local ref=$2 dir=$out/old-$1
+    if ! git -C "$root" rev-parse -q --verify "$ref^{commit}" >/dev/null; then
+        case $ref in
+            v*) git -C "$root" fetch -q --depth 1 origin "refs/tags/$ref:refs/tags/$ref" ;;
+            *)  git -C "$root" fetch -q --depth 1 origin "$ref" ;;
+        esac
     fi
     rm -rf "$dir"
     mkdir -p "$dir/src"
-    git -C "$root" archive "$tag" | tar -x -C "$dir/src"
+    git -C "$root" archive "$ref" | tar -x -C "$dir/src"
     cmake -S "$dir/src" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release -DVNET_BUILD_EXAMPLES=OFF \
         -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
     cmake --build "$dir/build" --target vnet -j 4
@@ -67,8 +71,12 @@ old_build() {  # old_build TAG: into $out/old-TAG
 }
 for tag in v0.5.0 v0.6.0; do
     echo "== relay and native relay_peer of $tag"
-    old_build "$tag"
+    old_build "$tag" "$tag"
 done
+# 0.7.0 has no tag yet: this is its commit. Make it v0.7.0 once there is one.
+v070=fb0afd829745f3180e7147bd083a8bfde4d7ec82
+echo "== relay and native relay_peer of 0.7.0"
+old_build v0.7.0 "$v070"
 echo "== native direct_probe with vnet 0.5.0"
 "${CC:-cc}" -std=c11 -O2 -I "$out/old-v0.5.0/src/include" "$root/examples/direct_probe.c" \
     "$out/old-v0.5.0/build/libvnet.a" -o "$out/old-v0.5.0/direct_probe"
@@ -76,6 +84,10 @@ echo "== wasm relay_peer of v0.6.0"
 emcmake cmake -S "$out/old-v0.6.0/src" -B "$out/old-v0.6.0/wasm" -DCMAKE_BUILD_TYPE=Release \
     -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
 cmake --build "$out/old-v0.6.0/wasm" --target relay_peer -j 4
+echo "== wasm direct_probe of 0.7.0"
+emcmake cmake -S "$out/old-v0.7.0/src" -B "$out/old-v0.7.0/wasm" -DCMAKE_BUILD_TYPE=Release \
+    -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
+cmake --build "$out/old-v0.7.0/wasm" --target direct_probe -j 4
 
 echo "== wasm relay_peer"
 emcmake cmake -S "$root" -B "$out/wasm" -DCMAKE_BUILD_TYPE=Release \
@@ -99,6 +111,7 @@ node "$root/tests/browser/wt_burst.test.js" \
     --relay-bin "$out/vnet-relay" --probe-bin "$out/native/burst_probe" --web-dir "$out/wasm"
 
 firefox="${VNET_FIREFOX:-$root/.firefox/firefox/firefox}"
+v070_args=(--v070-relay-bin "$out/old-v0.7.0/vnet-relay" --v070-web-dir "$out/old-v0.7.0/wasm")
 rooms() {  # rooms BROWSER
     node "$root/tests/browser/rooms_browser.test.js" --browser "$1" --firefox-bin "$firefox" \
         --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --web-dir "$out/wasm" \
@@ -110,7 +123,8 @@ rooms chromium
 echo "== Chromium: direct peer paths"
 node "$root/tests/browser/direct_browser.test.js" \
     --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --probe-bin "$out/native/direct_probe" \
-    --old-probe-bin "$out/old-v0.5.0/direct_probe" --web-dir "$out/wasm"
+    --old-probe-bin "$out/old-v0.5.0/direct_probe" --web-dir "$out/wasm" \
+        "${v070_args[@]}"
 
 if [ ! -x "$firefox" ]; then
     echo "== Firefox: NOT TESTED, there is no $firefox (run scripts/setup-firefox.sh)" >&2
@@ -120,7 +134,8 @@ fi
 direct() {  # direct FIRST,SECOND [more arguments]
     node "$root/tests/browser/direct_browser.test.js" --firefox-bin "$firefox" --browsers "$1" --report 0 \
         --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --probe-bin "$out/native/direct_probe" \
-        --old-probe-bin "$out/old-v0.5.0/direct_probe" --web-dir "$out/wasm" "${@:2}"
+        --old-probe-bin "$out/old-v0.5.0/direct_probe" --web-dir "$out/wasm" \
+        "${v070_args[@]}" "${@:2}"
 }
 # "idle" is four minutes of waiting, so it runs beside the others.
 direct firefox,firefox --only idle >"$out/firefox-idle.log" 2>&1 &

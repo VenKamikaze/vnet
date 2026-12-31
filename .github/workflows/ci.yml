@@ -166,6 +166,13 @@ jobs:
         env:
           VNET_REQUIRE_FIREFOX: "1"
         run: scripts/test-browser.sh "$RUNNER_TEMP/browser"
+      # Network namespaces need root. The builds of the step above are used.
+      - name: Direct paths between two subnets (Chromium, Firefox, mixed)
+        run: |
+          for b in chromium firefox chromium,firefox; do
+            sudo env "PATH=$PATH" "HOME=$HOME" "NODE_PATH=$NODE_PATH" "VNET_FIREFOX=$PWD/.firefox/firefox/firefox" \
+              scripts/test-lan-direct.sh "$RUNNER_TEMP/browser" --browsers "$b"
+          done
 
   mingw:
     name: MinGW-w64 cross build (smoke and relay under Wine)

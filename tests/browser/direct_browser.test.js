@@ -7,14 +7,16 @@
 // /stats.
 //
 //   node direct_browser.test.js --relay-bin PATH --peer-bin PATH --probe-bin PATH
-//        --old-probe-bin PATH --web-dir DIR [--only WORD[,WORD...]] [--skip WORD[,WORD...]] [--report 0]
+//        --old-probe-bin PATH --web-dir DIR --v070-relay-bin PATH --v070-web-dir DIR
+//        [--only WORD[,WORD...]] [--skip WORD[,WORD...]] [--report 0]
 //        [--browsers FIRST[,SECOND]] [--firefox-bin PATH]
 //
 // --browsers (chromium or firefox; chromium by default) says which browser the
 // first page of each scenario runs in, and which the second: the first page has
-// the lower address, so it makes the offer. --old-probe-bin is direct_probe built with vnet 0.5.0. The only STUN server any
-// page is given is a socket of this test, so nothing outside this machine is
-// contacted. The scenarios run
+// the lower address, so it makes the offer. --old-probe-bin is direct_probe built with vnet 0.5.0, and the two --v070
+// arguments are the relay and the direct_probe page of vnet 0.7.0. The only STUN
+// server any page is given is a socket of this test or the relay's own, so
+// nothing outside this machine is contacted. The scenarios run
 // side by side where they can; "idle" needs more than two minutes by its nature
 // (vnet sends the frame that keeps a room open once a minute).
 'use strict';
@@ -27,10 +29,15 @@ const { launchBrowser, arg, check, failureCount, withTimeout, startRelay: startR
 
 const PROBE_BIN = arg('probe-bin');
 const OLD_PROBE_BIN = arg('old-probe-bin');
+const V070_RELAY_BIN = arg('v070-relay-bin');
+const V070_WEB_DIR = arg('v070-web-dir');
 const ONLY = arg('only', '').split(',').filter(Boolean);
 const SKIP = arg('skip', '').split(',').filter(Boolean);
 const [FIRST, SECOND = FIRST] = arg('browsers', 'chromium').split(',');
-if (!PROBE_BIN || !OLD_PROBE_BIN) { console.error('--probe-bin and --old-probe-bin are required'); process.exit(2); }
+if (!PROBE_BIN || !OLD_PROBE_BIN || !V070_RELAY_BIN || !V070_WEB_DIR) {
+  console.error('--probe-bin, --old-probe-bin, --v070-relay-bin and --v070-web-dir are required');
+  process.exit(2);
+}
 
 // A failed scenario must not leave its relay (or a native member) running.
 const children = new Set();
@@ -38,8 +45,8 @@ process.on('exit', () => children.forEach((c) => c.kill('SIGTERM')));
 process.on('SIGTERM', () => process.exit(143));
 // Nor may a hang block a CI job: the whole test takes about six minutes.
 setTimeout(() => { console.error('ERROR: watchdog: still running after 15 minutes'); process.exit(1); }, 15 * 60000).unref();
-async function startRelay(args) {
-  const r = await startRelayProcess(args);
+async function startRelay(args, bin) {
+  const r = await startRelayProcess(args, bin);
   children.add(r.child);
   return r;
 }
@@ -119,11 +126,27 @@ async function arrivals(p, o, ms) {
   return (await p.state()).peers[o].got - a;
 }
 
+// This machine's own address, or loopback if it has no other.
+const ownAddress = () => {
+  const own = Object.values(os.networkInterfaces()).flat().find((i) => i.family === 'IPv4' && !i.internal);
+  return own ? own.address : '127.0.0.1';
+};
+
+// The relay with its STUN server, reached by this machine's own address: pages
+// are told the host of the relay's URL, and Chromium cannot ask a STUN server
+// on 127.0.0.1 (see stunSink).
+function startStunRelay(extra = [], bin) {
+  const host = ownAddress();
+  return startRelay(['-http', `${host}:0`, '-wt', `${host}:0`, '-dev-cert', '-dev-cert-names', host, ...extra], bin);
+}
+
+// The ICE server URLs of each peer connection the page has made.
+const iceOf = (p) => p.page.evaluate(() => window.__pcs.map((pc) => pc.__cfg.iceServers.map((s) => [].concat(s.urls).join(' '))));
+
 // Stands in for a STUN server: counts the binding requests and answers none.
 function stunSink() {
   // (Chromium asks from its real interfaces, which cannot reach 127.0.0.1.)
-  const own = Object.values(os.networkInterfaces()).flat().find((i) => i.family === 'IPv4' && !i.internal);
-  const host = own ? own.address : '127.0.0.1';
+  const host = ownAddress();
   const sock = dgram.createSocket('udp4');
   const sink = { requests: 0, close: () => sock.close() };
   sock.on('message', (m) => { if (m.length >= 20 && m.readUInt16BE(0) === 1) sink.requests++; });
@@ -483,6 +506,70 @@ const scenarios = {
     noErrors(t, host, guest);
     await close(host, guest);
     relay.child.kill('SIGTERM');
+  },
+
+  // The relay's STUN server (brief 18): pages are told about it, ask it, and
+  // had the answer before their first peer connection.
+  async lanstun({ browser, other, origin }, t) {
+    for (const backend of ['ws', 'wt']) {
+      const relay = await startStunRelay(['-stun', `${ownAddress()}:0`]);
+      const want = `stun:${relay.stun}`;
+      const a = await openProbe(browser, origin, relay, null, { backend });
+      const code = await a.room();
+      await sleep(500);
+      let s = await getJSON(relay.stats, '/stats');
+      check(s.stun_requests === 0 && (await a.pcs()) === 0, `${t} ${backend}: alone in the room, nobody asks the STUN server`);
+      const b = await openProbe(other, origin, relay, code, { backend });
+      await Promise.all([a.direct(2), b.direct(1)]);
+      s = await getJSON(relay.stats, '/stats');
+      check(s.stun_requests > 0 && s.stun_replies > 0 && s.stun_malformed === 0,
+        `${t} ${backend}: the relay's STUN server is asked (${s.stun_requests} requests, ${s.stun_replies} answered)`);
+      const [ia, ib] = [await iceOf(a), await iceOf(b)];
+      check(JSON.stringify([ia, ib]) === JSON.stringify([[[want]], [[want]]]),
+        `${t} ${backend}: the answer was there before the first peer connection of each (${JSON.stringify([ia, ib])})`);
+      noErrors(`${t} ${backend}`, a, b);
+      await close(a, b);
+      relay.child.kill('SIGTERM');
+    }
+  },
+
+  // 0.7.0 and this version, both ways round: a direct path as before.
+  async v070({ browser, other, origin }, t) {
+    const web = await serveWeb(V070_WEB_DIR);
+    const oldOrigin = `http://127.0.0.1:${web.address().port}`;
+    // A 0.7.0 page on the new relay, with a STUN server it knows nothing of.
+    let relay = await startStunRelay(['-stun', `${ownAddress()}:0`]);
+    let a = await openProbe(browser, oldOrigin, relay, null);
+    let b = await openProbe(other, origin, relay, await a.room());
+    await Promise.all([a.direct(2), b.direct(1)]);
+    check(true, `${t}: a 0.7.0 page and a new one on the new relay: direct`);
+    check(JSON.stringify(await iceOf(a)) === '[[]]', `${t}: the 0.7.0 page is told nothing`);
+    check(JSON.stringify(await iceOf(b)) === JSON.stringify([[`stun:${relay.stun}`]]), `${t}: the new one is`);
+    let s = await getJSON(relay.stats, '/stats');
+    check(s.malformed === 0 && s.panics === 0, `${t}: and the relay is content (${s.malformed} malformed)`);
+    noErrors(t, a, b);
+    await close(a, b);
+    relay.child.kill('SIGTERM');
+    // New pages on the 0.7.0 relay: the question goes unanswered, three times.
+    relay = await startStunRelay([], V070_RELAY_BIN);
+    for (const backend of ['ws', 'wt']) {
+      const before = await getJSON(relay.stats, '/stats');
+      a = await openProbe(browser, origin, relay, null, { backend });
+      b = await openProbe(other, origin, relay, await a.room(), { backend });
+      await Promise.all([a.direct(2), b.direct(1)]);
+      await sleep(5000);
+      s = await getJSON(relay.stats, '/stats');
+      check(s.malformed - before.malformed === 6, `${t} ${backend}: the 0.7.0 relay ignores the three queries of each (${s.malformed - before.malformed})`);
+      await sleep(2500);
+      const later = await getJSON(relay.stats, '/stats');
+      check(later.malformed === s.malformed, `${t} ${backend}: and there is no fourth`);
+      check((await a.state()).peers[2].path === 'direct' && (await arrivals(a, 2, 1000)) > 15, `${t} ${backend}: the direct path is there and stays`);
+      check(JSON.stringify(await iceOf(a)) === '[[]]', `${t} ${backend}: with the game's servers alone`);
+      noErrors(`${t} ${backend}`, a, b);
+      await close(a, b);
+    }
+    relay.child.kill('SIGTERM');
+    web.close();
   },
 };
 

@@ -43,14 +43,15 @@ const withTimeout = (p, ms, what) => Promise.race([
 
 // ---- child processes
 
-function startRelay(extraArgs = []) {
-  const child = spawn(RELAY_BIN, ['-udp', '127.0.0.1:0', '-http', '127.0.0.1:0', '-stats', '127.0.0.1:0', ...extraArgs],
+// (bin: another relay than the one under test, such as a released version.)
+function startRelay(extraArgs = [], bin = RELAY_BIN) {
+  const child = spawn(bin, ['-udp', '127.0.0.1:0', '-http', '127.0.0.1:0', '-stats', '127.0.0.1:0', ...extraArgs],
     { stdio: ['ignore', 'pipe', 'inherit'], env: { PATH: process.env.PATH } });
   const rl = readline.createInterface({ input: child.stdout });
   const ready = new Promise((resolve, reject) => {
     rl.on('line', (line) => {
-      const m = /^LISTEN udp=(\S+) http=(\S+) stats=(\S+)(?: wt=(\S*) wt_cert_sha256=(\S*))?/.exec(line);
-      if (m) resolve({ child, udp: m[1], http: m[2], stats: m[3], wt: m[4] || '', certHash: m[5] || '' });
+      const m = /^LISTEN udp=(\S+) http=(\S+) stats=(\S+)(?: wt=(\S*) wt_cert_sha256=(\S*))?(?: stun=(\S*))?/.exec(line);
+      if (m) resolve({ child, udp: m[1], http: m[2], stats: m[3], wt: m[4] || '', certHash: m[5] || '', stun: m[6] || '' });
     });
     child.on('exit', (c) => reject(new Error('relay exited early: ' + c)));
   });
