@@ -4,7 +4,7 @@
 
 - **Depends on:** 16 (direct paths), 17 (the way new frame types are added).
 - **Version:** 0.8.0. No new API; protocol version 1, two new frame types.
-- **Status:** approved by the user on 31 Dec 2026; implemented, awaiting review.
+- **Status:** done, reviewed (31 Dec 2026).
 
 ## Why
 
@@ -45,7 +45,7 @@ Settled with the user, 31 Dec 2026:
 |---|---|---|
 | `-stun` | off | UDP listen address of the STUN server, e.g. `:3478` |
 | `-stun-lan` | none | the relay's addresses on the operator's network, at most two, comma separated: `192.168.1.10` or `192.168.1.10:3478`, `[fd00::10]:3478`. IP addresses only. Without a port: the port of `-stun`. Needs `-stun` |
-| `-stun-lan-for` | `private` | who is told them: `private`, `all`, or a comma-separated list of prefixes (`192.168.0.0/16,2001:db8:1::/48`) for a site whose players are seen with public addresses |
+| `-stun-lan-for` | `private` | who is told them: `private`, `all`, or a comma-separated list of prefixes, in which `private` may stand too (`private,2001:db8:1::/48`), for a site whose players are seen with public addresses |
 
 - `private` means loopback, link-local, RFC 1918 and `fc00::/7`, after IPv4-mapped IPv6 addresses are unmapped. The address is the one the per-address limits use, so `-trust-forwarded-for` counts.
 - A bad value stops the relay at start-up. `-stun` with `-direct=off` is an error too: it would serve nobody.
@@ -139,6 +139,16 @@ Settled with the user, 31 Dec 2026:
 - MinGW and aarch64 cross builds without warnings.
 - `scripts/test-browser.sh` passes with Chromium and Firefox. Once, in Firefox, the existing case "a listed room whose client times out" (room list, no direct paths) reported a page error, "the connection was interrupted while the page was loading"; it passed in the four runs after.
 - `scripts/test-lan-direct.sh` passes with Chromium, Firefox and both mixed orders. With the 0.7.0 page in it, the cases that need the relay's STUN server fail.
-- CI on `3cfc89d`: all seven jobs pass; the two-subnet test ran on GitHub's runner with Chromium, Firefox and mixed. On the commit before this work (`ec3c8dc`, the brief alone) the Go test `TestWTRecoveredPanicLeavesTheHubUsable` had failed once in the ASan job (`panics = 0`); it has not been changed here.
+- CI on `3cfc89d`: all seven jobs pass; the two-subnet test ran on GitHub's runner with Chromium, Firefox and mixed. On the commit before this work (`ec3c8dc`, the brief alone) the Go test `TestWTRecoveredPanicLeavesTheHubUsable` had failed once in the ASan job (`panics = 0`): see below.
+
+**After the review**
+
+- A browser may refuse a connection for one server in its list: Firefox does for ports it blocks (5060, 10080). That cost its players every direct path. Now the connection is made without the relay's servers.
+- A router can also put its *public* address on what it turns around. Players at home then look like players from the internet and are not told the LAN address. The docs said otherwise. `-stun-lan-for` takes `private` as part of a list, for `private,203.0.113.1/32`; the case is in the two-subnet test.
+- `-stun-lan-for` without `-stun-lan` is an error.
+- `TestWTRecoveredPanicLeavesTheHubUsable` looked at the counter a moment too early (a fault of the test, older than this brief); it waits for it now.
+- The browser tests start browsers without the machine's proxy settings: behind a proxy, Chromium asked it for the relay on the machine's own address.
+
+Run again after that, on Linux: 435 ctest cases (gcc with warnings as errors, and under ASan and UBSan), `go test -race`, the whole `scripts/test-browser.sh`, and `scripts/test-lan-direct.sh` with Chromium, Firefox and both mixed orders, all without a failure.
 
 **Not verified:** a real router and two real subnets (the test's are network namespaces, IPv4 only), a relay in Docker with `--network host`, a machine with several addresses, IPv6 addresses in `-stun-lan` on a real network, Safari, Chrome's planned permission prompt.
