@@ -143,12 +143,12 @@ Settled with the user, 31 Dec 2026:
 
 **After the review**
 
-- A browser may refuse a connection for one server in its list: Firefox does for ports it blocks (5060, 10080). That cost its players every direct path. Now the connection is made without the relay's servers.
+- One STUN server on a port that browsers block (53, 5060, 10080 and others) spoiled the whole list, and cost those players every direct path: Firefox refuses to make the connection, and Chromium 153 makes one that never finds a path (159 does not mind). The client leaves such a server out, and the relay warns about the port when it starts. Should a browser refuse the list all the same, the connection is made without the relay's servers. The first fix knew of Firefox only; CI, which has Chromium 153 where the development container has 159, found the rest.
 - A router can also put its *public* address on what it turns around. Players at home then look like players from the internet and are not told the LAN address. The docs said otherwise. `-stun-lan-for` takes `private` as part of a list, for `private,203.0.113.1/32`; the case is in the two-subnet test.
 - `-stun-lan-for` without `-stun-lan` is an error.
 - `TestWTRecoveredPanicLeavesTheHubUsable` looked at the counter a moment too early (a fault of the test, older than this brief); it waits for it now.
 - The browser tests start browsers without the machine's proxy settings: behind a proxy, Chromium asked it for the relay on the machine's own address.
 
-Run again after that, on Linux: 435 ctest cases (gcc with warnings as errors, and under ASan and UBSan), `go test -race`, the whole `scripts/test-browser.sh`, and `scripts/test-lan-direct.sh` with Chromium, Firefox and both mixed orders, all without a failure.
+Run again after that, on Linux: 436 ctest cases (gcc with warnings as errors, and under ASan and UBSan), `go test -race`, the whole `scripts/test-browser.sh`, and `scripts/test-lan-direct.sh` with Chromium 153 and 159, Firefox 162 and mixed.
 
 **Not verified:** a real router and two real subnets (the test's are network namespaces, IPv4 only), a relay in Docker with `--network host`, a machine with several addresses, IPv6 addresses in `-stun-lan` on a real network, Safari, Chrome's planned permission prompt.

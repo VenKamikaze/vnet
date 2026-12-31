@@ -131,7 +131,8 @@ async function openPeerPage(browser, webOrigin, wsUrl, room, extra = {}, initScr
 function launchBrowser(name) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(all|https?|no)_proxy$/i.test(k)));
   const pw = require('playwright');
-  if (name === 'chromium') return pw.chromium.launch({ env });
+  // (VNET_CHROMIUM: another Chromium than Playwright's own.)
+  if (name === 'chromium') return pw.chromium.launch({ env, executablePath: process.env.VNET_CHROMIUM || undefined });
   if (name !== 'firefox') throw new Error('unknown browser: ' + name);
   const bin = arg('firefox-bin', process.env.VNET_FIREFOX || path.join(__dirname, '../../.firefox/firefox/firefox'));
   if (!fs.existsSync(bin)) throw new Error(`no Firefox at ${bin}: run scripts/setup-firefox.sh`);

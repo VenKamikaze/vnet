@@ -3423,11 +3423,25 @@ TEST_F(DirectStun, TheHostIsTheOneInTheRelaysUrl) {
     }
 }
 
+TEST_F(DirectStun, AServerOnAPortThatBrowsersBlockIsLeftOut) {
+    tp.url = "ws://relay.example.org/vnet";
+    for (int port : {1, 25, 53, 995, 5060, 6000, 6669, 10080}) {
+        Start(1);
+        Answer(Servers({Entry(0, port), Entry(4, 3478, kLan4), Entry(6, port, kLan6)}));
+        EXPECT_EQ(IceNow(), std::string(VNET_DEFAULT_STUN) + "\nstun:192.168.1.10:3478") << port;
+    }
+    for (int port : {80, 443, 3478, 5349, 19302}) {
+        Start(1);
+        Answer(Servers({Entry(0, port)}));
+        EXPECT_EQ(IceNow(), std::string(VNET_DEFAULT_STUN) + "\nstun:relay.example.org:" + std::to_string(port));
+    }
+}
+
 TEST_F(DirectStun, AServerTheBrowserRefusesCostsOnlyTheRelaysServers) {
     for (int self : {1, 2}) {  // the offerer and the answerer
-        rtc.refuse_url = "192.168.1.10:5060";
+        rtc.refuse_url = "192.168.1.10:3478";
         Start(self);
-        Answer(Servers({Entry(4, 5060, kLan4)}));
+        Answer(Servers({Entry(4, 3478, kLan4)}));
         EXPECT_EQ(IceNow(3 - self), VNET_DEFAULT_STUN);
         EXPECT_EQ(Path(3 - self), VNET_PATH_PROBING);
     }

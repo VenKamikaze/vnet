@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -320,6 +323,51 @@ func TestSTUNOverASocket(t *testing.T) {
 	ws.write([]byte{TypeStunQuery})
 	wantEntries(t, ws.read(waitLimit), fmt.Sprintf("host:%d", addr.(*net.UDPAddr).Port),
 		fmt.Sprintf("192.168.1.10:%d", addr.(*net.UDPAddr).Port))
+}
+
+func TestBlockedSTUNPorts(t *testing.T) {
+	for _, c := range []struct {
+		lan  []string
+		port uint32
+		want []uint16
+	}{
+		{nil, 3478, nil}, {nil, 443, nil}, {nil, 0, nil}, {nil, 5060, []uint16{5060}},
+		{[]string{"192.168.1.10"}, 53, []uint16{53}},
+		{[]string{"192.168.1.10:5060", "[fd00::10]:10080"}, 3478, []uint16{5060, 10080}},
+	} {
+		s, err := New(Config{STUNLAN: c.lan})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.hub.stunPort.Store(c.port)
+		if got := s.BlockedSTUNPorts(); !slices.Equal(got, c.want) {
+			t.Errorf("%v %d: %v, want %v", c.lan, c.port, got, c.want)
+		}
+	}
+}
+
+// The same list is in the client.
+func TestBadPortsAreThoseOfTheClient(t *testing.T) {
+	src, err := os.ReadFile("../src/direct.c")
+	if err != nil {
+		t.Skip("no client source beside the relay")
+	}
+	_, rest, ok := strings.Cut(string(src), "static const uint16_t bad[] = {")
+	list, _, ok2 := strings.Cut(rest, "};")
+	if !ok || !ok2 {
+		t.Fatal("the list is not where it was")
+	}
+	var client []uint16
+	for _, f := range strings.FieldsFunc(list, func(r rune) bool { return r < '0' || r > '9' }) {
+		n, err := strconv.ParseUint(f, 10, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client = append(client, uint16(n))
+	}
+	if !slices.Equal(client, badPorts) {
+		t.Fatalf("client %v\nrelay  %v", client, badPorts)
+	}
 }
 
 // ---------------------------------------------------------------- the frames

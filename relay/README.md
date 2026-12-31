@@ -84,7 +84,7 @@ Two PCs in one subnet find each other by themselves. Two in **different subnets 
     -stun :3478 -stun-lan 192.168.1.10
 ```
 
-Keep to port 3478 (or 443, 5349, 19302): Firefox refuses some others, such as 5060, and then does without the relay's server. Allow the port (UDP) to the relay from every subnet with players, and UDP between those subnets. To also serve players outside, forward UDP 3478 on the router as you forward the relay's other ports (without it they use the game's STUN server only, as before). Games and pages need no change (vnet 0.8.0 or later in the page).
+Keep to port 3478 (443, 5349 and 19302 are fine too): browsers block some others, such as 53 and 5060, and players then do without the relay's server. The relay warns about those when it starts. Allow the port (UDP) to the relay from every subnet with players, and UDP between those subnets. To also serve players outside, forward UDP 3478 on the router as you forward the relay's other ports (without it they use the game's STUN server only, as before). Games and pages need no change (vnet 0.8.0 or later in the page).
 
 Members are told two things: a STUN server under the host name of the relay URL they use, and, if `-stun-lan-for` covers them, the addresses in `-stun-lan`. A player's browser then offers its LAN address to the other players of the room who have direct paths on, so **they learn it**, besides the public one.
 

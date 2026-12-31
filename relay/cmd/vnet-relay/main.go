@@ -185,6 +185,9 @@ func main() {
 			log.Fatalf("stun: %v", err)
 		}
 		stunBound = a.String()
+		for _, p := range srv.BlockedSTUNPorts() {
+			log.Printf("WARNING: browsers block port %d, so players will not use a STUN server there; 3478 is the usual port", p)
+		}
 	}
 	var httpSrv *http.Server
 	if *httpAddr != "" {

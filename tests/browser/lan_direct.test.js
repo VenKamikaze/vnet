@@ -257,10 +257,10 @@ const scenarios = {
     const want = [GAME_STUN, HOST, ONSITE];
     await pair(`${t} listed`, A, B, { args: [...STUN_LAN, '-stun-lan-for', `private,${PUBLIC}/32`], direct: true, told: given(`${t} listed`, want, want) });
   },
-  // A port that Firefox refuses to use costs the relay's server, no more.
+  // A port that browsers block costs the relay's server, no more.
   async blockedport({ A, A2 }, t) {
     router();
-    await pair(t, A, A2, { args: ['-stun', ':5060'], direct: true });
+    await pair(t, A, A2, { args: ['-stun', ':5060'], direct: true, told: given(t, [GAME_STUN], [GAME_STUN]) });
   },
   // Nothing turned round at all, over WebSocket and over WebTransport.
   async lan({ A, B }, t) {

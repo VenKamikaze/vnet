@@ -501,7 +501,8 @@ static void promote(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
 
 // A new peer connection, 0 if there can be none. A browser may refuse the whole
 // list of servers for one of them (Firefox does for a port it blocks), and the
-// relay's are only an addition: without them, then.
+// relay's are only an addition: without them, then. (A net for what
+// blocked_port() does not know.)
 static int make_pc(vnet_direct *d, int offerer) {
     int pc = d->ops->create(d->rtc, offerer, d->ice);
     char *relays = d->ice + d->ice_game, first = *relays;
@@ -1076,6 +1077,21 @@ static int add_ice(vnet_direct *d, const char *url) {
     return 1;
 }
 
+// The ports browsers block (the "bad ports" of the Fetch standard; also in
+// relay/stun.go). One such server spoils the whole list: Firefox refuses to make
+// the connection, and Chromium 153 makes one that never finds a path.
+static int blocked_port(unsigned port) {
+    static const uint16_t bad[] = {
+        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104,
+        109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
+        526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+        3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        if (bad[i] == port) return 1;
+    return 0;
+}
+
 void vnet__direct_stun_servers(vnet_direct *d, const char *relay_url, const uint8_t *p, size_t n, uint64_t now) {
     if (!d->self || !d->stun_sent || d->stun_done) return;
     if (n < 2 || p[0] != RELAY_T_STUN_SERVERS || p[1] > DIRECT_STUN_MAX) return;
@@ -1110,6 +1126,10 @@ void vnet__direct_stun_servers(vnet_direct *d, const char *relay_url, const uint
     for (int i = 0; i < p[1]; i++) {
         char url[DIRECT_ICE_URL_MAX + 1], host[DIRECT_ICE_URL_MAX - 10];
         const uint8_t *a = e[i].addr;
+        if (blocked_port(e[i].port)) {
+            vnet__logf(d->v, VNET_LOG_WARN, "not using the relay's STUN server on port %u: browsers block it", (unsigned)e[i].port);
+            continue;
+        }
         if (e[i].kind == RELAY_STUN_HOST) {
             if (!url_host(relay_url, host, sizeof host)) continue;
         } else if (e[i].kind == RELAY_STUN_IPV4) {
