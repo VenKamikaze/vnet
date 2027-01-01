@@ -169,6 +169,11 @@ const noUdp = (on) => nft('A', on ? `table ip noudp {
 chain in { type filter hook input priority 0; iif lo accept; meta l4proto udp drop; };
 chain out { type filter hook output priority 0; oif lo accept; meta l4proto udp drop; }; }` : 'delete table ip noudp');
 
+// The two players of one subnet cannot reach each other (guest Wi-Fi): their
+// ports of the router's bridge are kept apart.
+const isolate = (on) => ['toA', 'toA2'].forEach((dev) =>
+  execFileSync('ip', ['-n', `${NETNS}R`, 'link', 'set', dev, 'type', 'bridge_slave', 'isolated', on ? 'on' : 'off']));
+
 // Player A takes no datagram it has not asked for.
 function firewall(on) {
   nft('A', on ? `table ip fw { chain in { type filter hook input priority 0; policy drop;
@@ -276,6 +281,18 @@ const scenarios = {
     await pair(`${t} default`, A, B, { args: STUN_LAN, direct: false, told: given(`${t} default`, [GAME_STUN, HOST], [GAME_STUN, HOST]), why: [SAME_SITE, SAME_SITE] });
     const want = [GAME_STUN, HOST, ONSITE];
     await pair(`${t} listed`, A, B, { args: [...STUN_LAN, '-stun-lan-for', `private,${PUBLIC}/32`], direct: true, told: given(`${t} listed`, want, want) });
+  },
+  // One subnet that keeps its players apart: a STUN server on the site does not
+  // help, and without one vnet cannot tell.
+  async guests({ A, A2 }, t) {
+    router({ masquerade: true });
+    isolate(true);
+    try {
+      await pair(`${t} default`, A, A2, { args: STUN, direct: false, why: [SAME_SITE, SAME_SITE] });
+      await pair(`${t} lan`, A, A2, { args: STUN_LAN, direct: false, why: [BLOCKED, BLOCKED] });
+    } finally {
+      isolate(false);
+    }
   },
   // A port that browsers block costs the relay's server, no more.
   async blockedport({ A, A2 }, t) {

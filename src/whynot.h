@@ -18,6 +18,8 @@
 #define CAND_SRFLX 0x01  // an address seen from outside (srflx or prflx): a STUN server answered
 #define CAND_PLAIN 0x02  // a host address as it is (not a .local name), that works beyond its subnet
 #define CAND_ENDED 0x04  // no more candidates will come
+#define CAND_V4 0x08  // an address that can be used is IPv4
+#define CAND_V6 0x10  // or IPv6
 
 // One side of an attempt. All zeros to begin with. Addresses are 16 bytes
 // (IPv4 as ::ffff:a.b.c.d).

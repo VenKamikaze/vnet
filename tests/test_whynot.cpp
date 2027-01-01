@@ -27,7 +27,7 @@ std::string Cand(const std::string &type, const std::string &addr, const std::st
     return "candidate:1 1 " + proto + " 2122252543 " + addr + " 36386 typ " + type;
 }
 
-// "plain srflx own=1 public=1", as far as it applies.
+// "plain srflx own=1 public=1", as far as it applies (the families aside).
 std::string Text(const cand_side &s) {
     std::string t;
     if (s.flags & CAND_PLAIN) t += "plain ";
@@ -166,6 +166,23 @@ TEST(WhyNot, Verdicts) {
     EXPECT_EQ(Verdict({pub}, {pub2}), VNET_WHY_BLOCKED);
     EXPECT_EQ(Verdict({pub, pub2}, {pub2}), VNET_WHY_SAME_SITE) << "any of them";
     EXPECT_EQ(Verdict({a}, {b}), VNET_WHY_BLOCKED) << "no public address to compare";
+    // A public address of each side's own: IPv6, or a carrier's.
+    const std::string v6a = Cand("srflx", "2001:db8:1::2"), v6b = Cand("srflx", "2001:db8:2::2"),
+                      ca = Cand("srflx", "100.64.1.2"), cb = Cand("srflx", "100.64.2.2");
+    EXPECT_EQ(Verdict({pub, v6a}, {pub, v6b}), VNET_WHY_BLOCKED);
+    EXPECT_EQ(Verdict({pub, ca}, {pub, cb}), VNET_WHY_BLOCKED);
+    EXPECT_EQ(Verdict({pub, v6a}, {pub, cb}), VNET_WHY_BLOCKED);
+    EXPECT_EQ(Verdict({pub, a}, {pub, v6b}), VNET_WHY_BLOCKED);
+    EXPECT_EQ(Verdict({pub, v6a}, {pub}), VNET_WHY_SAME_SITE) << "one side's says nothing";
+    EXPECT_EQ(Verdict({pub}, {pub, cb}), VNET_WHY_SAME_SITE);
+    EXPECT_EQ(Verdict({pub, v6a}, {pub, v6a}), VNET_WHY_SAME_SITE);
+    // Nothing in common to speak: IPv4 on one side, IPv6 on the other.
+    EXPECT_EQ(Verdict({pub}, {v6b}), VNET_WHY_FAILED);
+    EXPECT_EQ(Verdict({v6a}, {pub}), VNET_WHY_FAILED);
+    EXPECT_EQ(Verdict({Cand("host", "192.168.1.5")}, {Cand("host", "fd00::5")}), VNET_WHY_FAILED);
+    EXPECT_EQ(Verdict({pub, v6a}, {v6b}), VNET_WHY_BLOCKED);
+    EXPECT_EQ(Verdict({v6a}, {v6b}), VNET_WHY_BLOCKED);
+    EXPECT_EQ(Verdict({Cand("srflx", "::ffff:203.0.113.1")}, {pub2}), VNET_WHY_BLOCKED) << "mapped is IPv4";
 }
 
 }  // namespace

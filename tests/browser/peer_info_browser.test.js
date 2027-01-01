@@ -129,7 +129,8 @@ async function twoNew({ browser, other, web }) {
   x = await a.until(2, 'a new round trip', (p) => p.rtt >= 2 * DELAY - 1, 8000);
   check(x.rtt < 2 * DELAY + 80 && x.why === WHY.OFF_HERE, `${t}: back on the relay (${text(x)})`);
   y = await b.peer(1);
-  check(y.why !== WHY.NONE, `${t}: and the other is told something (${text(y)})`);
+  y = await b.until(1, 'told why', (p) => p.why === WHY.OFF_THERE, 3000);
+  check(y.path === 'relay', `${t}: and the other is told why (${text(y)})`);
   await flows(t, a, b);
   noErrors(t, a, b);
   await close(a, b);
@@ -163,6 +164,26 @@ async function noWebrtc({ browser, other, web }) {
   r.child.kill('SIGTERM');
 }
 
+// WebRTC is there to be seen, but no connection can be made (an extension, a
+// setting): each side hears the truth.
+async function brokenWebrtc({ browser, other, web }) {
+  for (const brokenFirst of [false, true]) {
+    const t = `a ${brokenFirst ? 'first' : 'second'} page whose RTCPeerConnection throws`;
+    const r = await relay();
+    const broken = { initScript: () => { window.RTCPeerConnection = function () { throw new Error('blocked'); }; } };
+    const a = await open(browser, web, r, null, brokenFirst ? broken : {});
+    const b = await open(other, web, r, await a.room(), brokenFirst ? {} : broken);
+    const [bad, good, o, p] = brokenFirst ? [a, b, 2, 1] : [b, a, 1, 2];
+    await Promise.all([bad.until(o, 'its reason', (x) => x.why === WHY.NO_WEBRTC_HERE),
+      good.until(p, 'its reason', (x) => x.why === WHY.NO_WEBRTC_THERE)]);
+    check(true, `${t}: ${text(await bad.peer(o))}; ${text(await good.peer(p))}`);
+    await flows(t, a, b);
+    noErrors(t, a, b);
+    await close(a, b);
+    r.child.kill('SIGTERM');
+  }
+}
+
 // A released page and a new one, each of them first once.
 async function released({ browser, other, web }, name, old) {
   for (const newFirst of [true, false]) {
@@ -188,6 +209,20 @@ async function released({ browser, other, web }, name, old) {
       check(s.peers[p].path === c.path && s.stats.unroutable === 0 && s.bad === 0,
         `${t}: and the released page goes on as before (${s.peers[p].path}, ${s.stats.unroutable} unroutable)`);
       await flows(t, a, b);
+      // The new page turns them off with the path up: its DOWN carries a byte
+      // the released page does not know. And on again.
+      if (c.path === 'direct') {
+        await mine.cmd('off');
+        await theirs.until(p, `${t}: the released page goes back`, (y) => y.path === 'relay');
+        await flows(`${t}, turned off`, a, b);
+        const z = await theirs.state();
+        check(z.stats.unroutable === 0 && z.bad === 0 && z.stats.direct_down === 1,
+          `${t}: turned off here, the released page takes the DOWN (${JSON.stringify(z.stats)})`);
+        await mine.cmd('on');
+        await Promise.all([mine.until(o, 'direct again', (y) => y.path === 'direct', 40000),
+          theirs.until(p, 'direct again', (y) => y.path === 'direct', 40000)]);
+        check(true, `${t}: and on again: direct`);
+      }
       noErrors(t, a, b);
       await close(a, b);
       r.child.kill('SIGTERM');
@@ -206,6 +241,7 @@ async function main() {
   await twoNew(env);
   await offThere(env);
   await noWebrtc(env);
+  await brokenWebrtc(env);
   await Promise.all(old.map(([name, o]) => released(env, name, o)));
   await browser.close();
   if (other !== browser) await other.close();

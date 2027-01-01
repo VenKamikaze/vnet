@@ -3769,7 +3769,7 @@ TEST_F(PeerInfo, OtherEndsOfAnAttemptAreNotExplained) {
     s = Sent(DIRECT_T_HELLO).at(0).session;
     rtc.refuse = 1;
     Rx(2, DIRECT_T_HELLO, s, 0, kCaps);
-    EXPECT_EQ(Why(2), VNET_WHY_FAILED);
+    EXPECT_EQ(Why(2), VNET_WHY_NO_WEBRTC_HERE) << "none was ever made here";
     rtc.refuse = 0;
 }
 
@@ -3796,7 +3796,7 @@ TEST_F(PeerInfo, ARefusalSaysWhyIfTheOtherSideDoes) {
     } cases[] = {
         {{}, VNET_WHY_REFUSED},   {{0}, VNET_WHY_REFUSED},
         {{1}, VNET_WHY_OFF_THERE}, {{2}, VNET_WHY_NO_WEBRTC_THERE},
-        {{4}, VNET_WHY_REFUSED},  {{255, 1}, VNET_WHY_REFUSED},
+        {{5}, VNET_WHY_REFUSED},  {{255, 1}, VNET_WHY_REFUSED},
         {{1, 99}, VNET_WHY_OFF_THERE},
     };
     for (int octet : {1, 5}) {
@@ -3955,6 +3955,200 @@ TEST_F(PeerInfo, HostileCandidatesAreReadWithoutHarm) {
     EXPECT_EQ(Why(2), VNET_WHY_NO_STUN_THERE) << "none of it was an address";
 }
 
+// Off and on again here changes nothing about what the other side said, and it
+// is not going to say it again.
+TEST_F(PeerInfo, ARefusalOutlivesOurOffAndOn) {
+    for (int octet : {1, 5}) {
+        for (auto &t : {std::pair<int, int>{DIRECT_NO_OFF, VNET_WHY_OFF_THERE},
+                        {DIRECT_NO_WEBRTC, VNET_WHY_NO_WEBRTC_THERE},
+                        {0, VNET_WHY_REFUSED}}) {
+            Start(octet);
+            SendTo(3);
+            Poll();
+            Rx(3, DIRECT_T_NOPE, Sent(DIRECT_T_HELLO).at(0).session, 0, {(uint8_t)t.first});
+            ASSERT_EQ(Why(3), t.second);
+            vnet_set_direct(v, VNET_DIRECT_OFF);
+            EXPECT_EQ(Why(3), VNET_WHY_OFF_HERE);
+            vnet_set_direct(v, VNET_DIRECT_AUTO);
+            EXPECT_EQ(Why(3), t.second) << octet;
+            tp.out.clear();
+            Run(DIRECT_BACKOFF_FIRST_MS, 3);
+            EXPECT_TRUE(Sent(DIRECT_T_HELLO).empty()) << "still refused";
+        }
+    }
+}
+
+// A member who offers to make a path has them on and can make one.
+TEST_F(PeerInfo, AHelloDisprovesWhatSaidOtherwise) {
+    for (int octet : {1, 5}) {
+        for (int nope : {(int)DIRECT_NO_OFF, (int)DIRECT_NO_WEBRTC, 0, -1}) {
+            for (bool off_here : {false, true}) {
+                Start(octet);
+                SendTo(3);
+                Poll();
+                uint32_t s = Sent(DIRECT_T_HELLO).at(0).session;
+                if (nope < 0)
+                    Run(DIRECT_MAX_SENDS * DIRECT_RESEND_MS + 100);  // NO_ANSWER
+                else
+                    Rx(3, DIRECT_T_NOPE, s, 0, {(uint8_t)nope});
+                ASSERT_NE(Why(3), VNET_WHY_NONE);
+                int before = Why(3);
+                // A late copy of the session that is over says nothing.
+                if (s) {
+                    Rx(3, DIRECT_T_HELLO, s, 0, kCaps);
+                    EXPECT_EQ(Why(3), before) << "a late copy";
+                }
+                // Nor does a HELLO without the capability.
+                Rx(3, DIRECT_T_HELLO, octet == 1 ? 0 : 77, 0, {0});
+                EXPECT_EQ(Why(3), before);
+                if (off_here) vnet_set_direct(v, VNET_DIRECT_OFF);
+                Rx(3, DIRECT_T_HELLO, octet == 1 ? 0 : 78, 0, kCaps);
+                if (off_here) vnet_set_direct(v, VNET_DIRECT_AUTO);
+                EXPECT_EQ(Why(3), VNET_WHY_NONE) << octet << " " << nope << " " << off_here;
+            }
+        }
+    }
+    // What was found out from an attempt stays.
+    Start(1);
+    ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
+    Run(DIRECT_BACKOFF_FIRST_MS);
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    EXPECT_EQ(Why(2), VNET_WHY_SAME_SITE);
+}
+
+// No peer connection to be had: the other side is told why, as far as it can be.
+TEST_F(PeerInfo, ASideThatCannotMakeAConnectionSaysSo) {
+    for (int octet : {1, 5}) {
+        for (bool made_before : {false, true}) {
+            Start(octet);
+            if (made_before) {
+                Agree(2);
+                ASSERT_GE(rtc.created(), 1);
+            }
+            rtc.refuse = 100;
+            tp.out.clear();
+            SendTo(3);
+            Poll();
+            if (octet == 1) {
+                Rx(3, DIRECT_T_HELLO, Sent(DIRECT_T_HELLO).back().session, 0, kCaps);
+            } else {
+                Rx(3, DIRECT_T_HELLO, 55, 0, kCaps);
+                Rx(3, DIRECT_T_OFFER, 55, 1, Sdp("offer"));
+            }
+            auto n = Sent(DIRECT_T_NOPE);
+            ASSERT_EQ(n.size(), 1u) << octet;
+            EXPECT_EQ(n[0].body, Bytes{(uint8_t)(made_before ? DIRECT_NO_FAILED : DIRECT_NO_WEBRTC)}) << octet;
+            EXPECT_EQ(Path(3), VNET_PATH_RELAY);
+            EXPECT_EQ(Why(3), made_before ? VNET_WHY_FAILED : VNET_WHY_NO_WEBRTC_HERE) << octet;
+            rtc.refuse = 0;
+        }
+    }
+}
+
+TEST_F(PeerInfo, ARefusalForGoodNeverLeavesNothingToShow) {
+    Start(1);
+    SendTo(3);
+    Poll();
+    Rx(3, DIRECT_T_NOPE, Sent(DIRECT_T_HELLO).at(0).session, 0, {DIRECT_NO_FAILED});
+    EXPECT_EQ(Why(3), VNET_WHY_FAILED);
+    // A description that is none of ours ends it the same way.
+    Start(5);
+    Rx(3, DIRECT_T_HELLO, 55, 0, kCaps);
+    Rx(3, DIRECT_T_OFFER, 55, 1, Str2Bytes("v=0\r\nm=audio 9 RTP/AVP 0\r\n"));
+    auto n = Sent(DIRECT_T_NOPE);
+    ASSERT_EQ(n.size(), 1u);
+    EXPECT_EQ(n[0].body, Bytes{DIRECT_NO_FAILED});
+}
+
+// ---- a path that the other side turns off
+
+TEST_F(PeerInfo, OurDownSaysWhenWeTurnedThemOff) {
+    Start(1);
+    Up(2);
+    tp.out.clear();
+    vnet_set_direct(v, VNET_DIRECT_OFF);
+    auto down = Sent(DIRECT_T_DOWN);
+    ASSERT_EQ(down.size(), 1u);
+    EXPECT_EQ(down[0].body, Bytes{DIRECT_NO_OFF});
+    // The repeats say the same, also when they are on again by then.
+    vnet_set_direct(v, VNET_DIRECT_AUTO);
+    Run(DIRECT_RESEND_MS + 20);
+    down = Sent(DIRECT_T_DOWN);
+    ASSERT_FALSE(down.empty());
+    EXPECT_EQ(down[0].body, Bytes{DIRECT_NO_OFF});
+    // Any other end says nothing.
+    Start(1);
+    Up(2);
+    tp.out.clear();
+    rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+    Poll();
+    down = Sent(DIRECT_T_DOWN);
+    ASSERT_EQ(down.size(), 1u);
+    EXPECT_TRUE(down[0].body.empty());
+}
+
+TEST_F(PeerInfo, TheirDownSaysThatTheyTurnedThemOff) {
+    for (int octet : {1, 5}) {
+        const struct {
+            Bytes body;
+            int why;
+        } cases[] = {{{DIRECT_NO_OFF}, VNET_WHY_OFF_THERE},
+                     {{}, VNET_WHY_LOST},
+                     {{0}, VNET_WHY_LOST},
+                     {{99}, VNET_WHY_LOST}};
+        for (auto &t : cases) {
+            Start(octet);
+            uint32_t s = Up(3);
+            Rx(3, DIRECT_T_DOWN, s, 40, t.body);
+            ASSERT_EQ(Path(3), VNET_PATH_RELAY);
+            EXPECT_EQ(Why(3), t.why) << octet;
+            // The browser sees the connection close first; the DOWN comes after.
+            Start(octet);
+            s = Up(3);
+            rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+            Poll();
+            ASSERT_EQ(Why(3), VNET_WHY_LOST);
+            Rx(3, DIRECT_T_DOWN, s + 1, 40, t.body);
+            EXPECT_EQ(Why(3), VNET_WHY_LOST) << "another session";
+            Rx(3, DIRECT_T_DOWN, s, 40, t.body);
+            EXPECT_EQ(Why(3), t.why) << octet;
+        }
+        // During an attempt, with the channel open on their side.
+        Start(octet);
+        uint32_t s = Agree(3);
+        Rx(3, DIRECT_T_DOWN, s, 40, {DIRECT_NO_OFF});
+        EXPECT_EQ(Why(3), VNET_WHY_OFF_THERE);
+        // A late one does not touch what came after.
+        Start(octet);
+        s = Up(3);
+        rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+        Poll();
+        vnet_set_direct(v, VNET_DIRECT_OFF);
+        vnet_set_direct(v, VNET_DIRECT_AUTO);
+        Rx(3, DIRECT_T_DOWN, s, 40, {DIRECT_NO_OFF});
+        EXPECT_EQ(Why(3), VNET_WHY_NONE);
+    }
+}
+
+// ---- attempts
+
+TEST_F(PeerInfo, AttemptsAreThoseThatFailedInARow) {
+    Start(1);
+    ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
+    EXPECT_EQ(Info(2).attempts, 1);
+    Run(DIRECT_BACKOFF_FIRST_MS, 2);
+    Up(2);
+    EXPECT_EQ(Info(2).attempts, 0) << "there is a path";
+    peers_ping = false;
+    Run(DIRECT_SILENT_MS + 100);
+    ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+    EXPECT_EQ(Info(2).attempts, 0) << "silent, but there";
+    peers_ping = true;
+    rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+    Poll();
+    EXPECT_EQ(Info(2).attempts, 2) << "it broke soon after it came up";
+}
+
 // ---- the round trip
 
 TEST_F(PeerInfo, NothingNewIsSentUnlessTheGameAsks) {
@@ -4109,7 +4303,10 @@ TEST_F(PeerInfo, TheRoundTripOnTheChannelAndAcrossAChangeOfPath) {
     ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
     EXPECT_EQ(Info(2).rtt_ms, -1) << "measured on a way that datagrams no longer take";
     tp.out.clear();
+    uint64_t came_up = clk.now;
     seq = ChanEcho(200);
+    // (The last one went 100 ms before: sooner than a turn is due.)
+    EXPECT_LE(clk.now - 200 - came_up, DIRECT_ECHO_EARLY_MS) << "the new path is soon measured";
     EXPECT_TRUE(Echoes().empty()) << "not through the relay";
     // The wrong way round, and a wrong number.
     Rx(2, DIRECT_T_ECHO_REPLY, 0, seq);
@@ -4295,6 +4492,142 @@ TEST_F(PeerInfo, AMemberWhoIsGoneLosesItsRoundTripAndReason) {
     ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
     list(2, {{1, 1}, {2, 5}});
     EXPECT_EQ(Why(2), VNET_WHY_NONE) << "another member has the address now";
+}
+
+// The list of who is in the room, as the relay sends it: {address, id} each.
+struct Members {
+    static Bytes Frame(uint16_t rev, const std::vector<std::pair<int, int>> &who) {
+        Bytes f{RELAY_T_MEMBERS, (uint8_t)(rev >> 8), (uint8_t)rev, 0, (uint8_t)who.size()};
+        for (auto &m : who) {
+            f.push_back((uint8_t)m.first);
+            f.push_back(0);
+            f.push_back(0);
+            f.push_back((uint8_t)m.second);
+        }
+        return f;
+    }
+};
+
+// The address has a new owner while our path to the old one still stands.
+TEST_F(PeerInfo, TheNextOwnerOfAnAddressInheritsNothing) {
+    cfg.peer_rtt = 1;
+    cfg.members = 1;
+    for (bool dropped : {false, true}) {
+        Start(1);
+        tp.in.push_back(Members::Frame(1, {{1, 1}, {2, 2}}));
+        ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
+        Run(DIRECT_BACKOFF_FIRST_MS, 2);
+        Up(2);
+        int seq = ChanEcho(30);
+        rtc.Event(rtc.created(), DIRECT_EV_MESSAGE, EchoPing(DIRECT_PING_HEARING | DIRECT_PING_REPLY, seq));
+        Poll();
+        ASSERT_EQ(Info(2).rtt_ms, 30);
+        tp.in.push_back(Members::Frame(2, {{1, 1}, {2, 7}}));
+        Poll();
+        EXPECT_EQ(Why(2), VNET_WHY_NONE);
+        EXPECT_EQ(Info(2).rtt_ms, -1);
+        // What the old channel answers is not the new member.
+        seq = ChanEcho(20);
+        rtc.Event(rtc.created(), DIRECT_EV_MESSAGE, EchoPing(DIRECT_PING_HEARING | DIRECT_PING_REPLY, seq));
+        Poll();
+        ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
+        EXPECT_EQ(Info(2).rtt_ms, -1);
+        peers_ping = false;
+        if (dropped) rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+        Run(DIRECT_SILENT_MS + 100);
+        EXPECT_EQ(Why(2), VNET_WHY_NONE) << "not the former member's LOST";
+        EXPECT_EQ(Info(2).attempts, 0);
+        // The next attempt is with the new one, and says what it says.
+        peers_ping = true;
+        if (!dropped) {
+            rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+            Poll();
+            EXPECT_EQ(Why(2), VNET_WHY_NONE);
+        }
+        Run(DIRECT_BACKOFF_FIRST_MS);
+        ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
+        EXPECT_EQ(Info(2).attempts, 1);
+    }
+    // A member who goes takes the count along.
+    Start(1);
+    tp.in.push_back(Members::Frame(1, {{1, 1}, {2, 2}}));
+    ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
+    ASSERT_EQ(Info(2).attempts, 1);
+    tp.in.push_back(Members::Frame(2, {{1, 1}, {2, 7}}));
+    Poll();
+    EXPECT_EQ(Info(2).attempts, 0);
+}
+
+// A relay up to 0.8.0 never sends a list.
+TEST_F(PeerInfo, WithoutAListFromTheRelayEverythingStillShows) {
+    cfg.peer_rtt = 1;
+    cfg.members = 1;
+    Start(1, VNET_DIRECT_OFF);
+    int seq = Echo(2, 40);
+    Rx(2, DIRECT_T_ECHO_REPLY, 0, seq);
+    EXPECT_EQ(Info(2).rtt_ms, 40);
+    EXPECT_EQ(Why(2), VNET_WHY_OFF_HERE);
+}
+
+// ---- one member against the others' round trips
+
+// With more players than turns, it gets no more turns than anybody else.
+TEST_F(PeerInfo, AMemberThatFlipsItsPathDoesNotJumpTheQueue) {
+    cfg.peer_rtt = 1;
+    Start(1);
+    Up(2);
+    int pc = rtc.created();
+    rtc.pcs.at(pc).sent.clear();
+    std::map<int, int> count;
+    bool hears = true;
+    for (int i = 0; i < 2000; i++) {  // 20 s in 10 ms steps
+        clk.now += 10;
+        if (i % 50 == 0)
+            for (int o = 3; o < 27; o++) SendTo(o);
+        if (i % 10 == 0) {
+            hears = !hears;
+            rtc.Event(pc, DIRECT_EV_MESSAGE, Ping(hears ? DIRECT_PING_HEARING : 0));
+            SendTo(2);
+        }
+        tp.in.push_back(B({RELAY_T_KEEPALIVE}));
+        Poll();
+        for (auto &e : Echoes()) count[e.peer]++;
+        for (auto &m : rtc.pcs.at(pc).sent)
+            if (m.size() == 7 && (m[4] & DIRECT_PING_ECHO)) count[2]++;
+        rtc.pcs.at(pc).sent.clear();
+    }
+    for (int o = 3; o < 27; o++) EXPECT_GE(count[o], 7) << o;
+    EXPECT_LE(count[2], 9) << "ten a second for 25 players";
+}
+
+TEST_F(PeerInfo, AMemberThatFlipsItsPathDoesNotStopTheOthersBeingMeasured) {
+    cfg.peer_rtt = 1;
+    Start(1);
+    Up(2);
+    int pc = rtc.created();
+    rtc.pcs.at(pc).sent.clear();
+    std::map<int, int> count;
+    int attacker = 0;
+    bool hears = true;
+    for (int i = 0; i < 2000; i++) {  // 20 s in 10 ms steps
+        clk.now += 10;
+        if (i % 50 == 0)
+            for (int o = 3; o <= 7; o++) SendTo(o);
+        if (i % 10 == 0) {  // "I hear you", "I don't", ...
+            hears = !hears;
+            rtc.Event(pc, DIRECT_EV_MESSAGE, Ping(hears ? DIRECT_PING_HEARING : 0));
+            SendTo(2);
+        }
+        tp.in.push_back(B({RELAY_T_KEEPALIVE}));
+        Poll();
+        for (auto &e : Echoes()) (e.peer == 2 ? attacker : count[e.peer])++;
+        for (auto &m : rtc.pcs.at(pc).sent)
+            if (m.size() == 7 && (m[4] & DIRECT_PING_ECHO)) attacker++;
+        rtc.pcs.at(pc).sent.clear();
+    }
+    for (int o = 3; o <= 7; o++) EXPECT_GE(count[o], 9) << o;
+    EXPECT_LE(attacker, 22) << "one a second at most";
+    EXPECT_GE(attacker, 9);
 }
 
 }  // namespace

@@ -109,6 +109,7 @@ typedef struct path {
     uint32_t ended;      // the last session that ended, so that a late message does not revive it
 
     // A DOWN on its way (whatever the state is by now).
+    uint8_t down_why;       // DIRECT_NO_OFF, or 0: nothing to say
     uint32_t down_session;  // 0: none
     uint16_t down_seq;
     uint8_t down_sends;
@@ -120,7 +121,8 @@ typedef struct path {
     uint64_t answer_from;    // the last answer to it, plus DIRECT_ANSWER_MS
     uint64_t last_traffic;   // the last game datagram to or from the peer (has_traffic)
 
-    uint8_t why;  // VNET_WHY_*: how the latest attempt or path ended
+    uint8_t why;     // VNET_WHY_*: how the latest attempt or path ended
+    uint8_t former;  // what there is here was with a member who has gone (until the next attempt)
 
     // The round trip.
     uint8_t echo_out;  // an echo is out and may still be answered
@@ -136,6 +138,7 @@ struct vnet_direct {
     vnet *v;
     direct_host host;
     int on;
+    uint8_t made_one;  // a peer connection has been made here: a later failure is no lack of WebRTC
     const direct_rtc_ops *ops;  // NULL: no path type in this build or page
     void *rtc;
     int own_rtc_tried;
@@ -213,9 +216,13 @@ static void send_hello(vnet_direct *d, uint8_t octet, uint32_t session) {
 
 // The byte says why, as far as that is anybody's business. (Members up to 0.8.0
 // do not look at it.)
-static void send_nope(vnet_direct *d, uint8_t octet, uint32_t session) {
-    uint8_t why = !d->on ? DIRECT_NO_OFF : !d->ops ? DIRECT_NO_WEBRTC : DIRECT_NO_NOT_NOW;
+static void send_nope_why(vnet_direct *d, uint8_t octet, uint32_t session, uint8_t why) {
     send_ctl(d, octet, DIRECT_T_NOPE, session, 0, &why, 1);
+}
+
+// For a refusal that says no more than how we stand.
+static void send_nope(vnet_direct *d, uint8_t octet, uint32_t session) {
+    send_nope_why(d, octet, session, !d->on ? DIRECT_NO_OFF : !d->ops ? DIRECT_NO_WEBRTC : DIRECT_NO_NOT_NOW);
 }
 
 // A budget of `burst`, refilled by one every `every` ms. *t is the time at which
@@ -270,7 +277,7 @@ static void ack_new(vnet_direct *d, uint8_t octet, path *p, uint32_t session, ui
 }
 
 static void send_down(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
-    send_ctl(d, octet, DIRECT_T_DOWN, p->down_session, p->down_seq, NULL, 0);
+    send_ctl(d, octet, DIRECT_T_DOWN, p->down_session, p->down_seq, &p->down_why, p->down_why ? 1 : 0);
     p->down_sends++;
     p->down_next = now + DIRECT_RESEND_MS;
 }
@@ -287,8 +294,12 @@ static uint64_t backoff(unsigned fails) {
 }
 
 // The round trip was measured, or is being measured, on a way that datagrams no
-// longer take: start afresh.
-static void forget_rtt(path *p) { p->rtt_known = p->echo_out = 0; p->echo_next = 0; }
+// longer take: start afresh, and soon. (But a member can change its path at will:
+// no more than one echo in DIRECT_ECHO_EARLY_MS for that.)
+static void forget_rtt(path *p) {
+    p->rtt_known = p->echo_out = 0;
+    if (p->echo_next > p->echo_at + DIRECT_ECHO_EARLY_MS) p->echo_next = p->echo_at + DIRECT_ECHO_EARLY_MS;
+}
 
 // Take the attempt or the path apart. The caller sets the new state.
 static void teardown(vnet_direct *d, path *p) {
@@ -312,6 +323,7 @@ static void failed_again(path *p, uint64_t now) {
 
 // Tell the peer that we have stopped using this session's path.
 static void start_down(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint16_t seq, uint64_t now) {
+    p->down_why = d->on ? 0 : DIRECT_NO_OFF;  // (as it is now: the repeats say the same)
     p->down_session = session;
     p->down_seq = seq;
     p->down_sends = 0;
@@ -385,6 +397,7 @@ static int start_attempt(vnet_direct *d, uint8_t octet, path *p, uint32_t sessio
     if (!att) return -1;
     p->att = att;
     p->state = D_PROBING;
+    if (p->former) p->former = p->fails = 0;
     d->probing++;
     p->owed = 0;
     p->session = session;
@@ -615,7 +628,7 @@ static void echo_timers(vnet_direct *d, uint64_t now) {
         path *p = &d->paths[o];
         if (now - p->echo_at > DIRECT_ECHO_LATEST_MS) p->echo_out = 0;
         if (o == d->self || !fresh_traffic(p, now) || now < p->echo_next) continue;
-        if (!next || p->echo_next < d->paths[next].echo_next) next = o;
+        if (!next || p->echo_at < d->paths[next].echo_at) next = o;
     }
     if (next && take(&d->echo_gate, 1, DIRECT_ECHO_GAP_MS, now)) send_echo(d, (uint8_t)next, &d->paths[next], now);
 }
@@ -630,17 +643,33 @@ static int make_pc(vnet_direct *d, path *p, int offerer) {
     p->att->had_servers = d->ice[0] != 0;
     int pc = d->ops->create(d->rtc, offerer, d->ice);
     char *relays = d->ice + d->ice_game, first = *relays;
-    if (pc || !first) return pc;
-    *relays = 0;
-    pc = d->ops->create(d->rtc, offerer, d->ice);
-    if (pc) vnet__logf(d->v, VNET_LOG_WARN, "the browser refuses the relay's STUN servers (a blocked port?): not using them");
-    else *relays = first;  // it was not them
+    if (!pc && first) {
+        *relays = 0;
+        pc = d->ops->create(d->rtc, offerer, d->ice);
+        if (pc) vnet__logf(d->v, VNET_LOG_WARN, "the browser refuses the relay's STUN servers (a blocked port?): not using them");
+        else *relays = first;  // it was not them
+    }
+    if (pc) d->made_one = 1;
     return pc;
+}
+
+// No peer connection to be had: give the attempt up and say what can be said.
+// A page that has never made one cannot (WebRTC turned off, or blocked by an
+// extension); one that has is short of something for now.
+static void no_pc(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
+    send_nope_why(d, octet, p->session, d->made_one ? DIRECT_NO_FAILED : DIRECT_NO_WEBRTC);
+    fail_attempt(d, octet, p, d->made_one ? VNET_WHY_FAILED : VNET_WHY_NO_WEBRTC_HERE, "no peer connection", 0, now);
 }
 
 static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, const uint8_t *body, size_t len,
                      uint64_t now) {
     int lower = we_offer(d, octet);
+    // A member that offers to make one has them on and can: whatever said
+    // otherwise is out of date. (Not a late copy of a session that is over.)
+    if ((len ? body[0] : 0) & DIRECT_CAP_RTC && (session == 0 || session != p->ended) &&
+        (p->why == VNET_WHY_OFF_THERE || p->why == VNET_WHY_NO_WEBRTC_THERE || p->why == VNET_WHY_REFUSED ||
+         p->why == VNET_WHY_NO_ANSWER))
+        p->why = VNET_WHY_NONE;
     if (!((len ? body[0] : 0) & our_caps(d))) {
         // Off here, or nothing in common. If it is off, remember that the peer
         // no longer refuses: our NOPE makes it wait for a HELLO of ours, so if we
@@ -655,10 +684,7 @@ static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, c
         if (p->state != D_PROBING || p->agreed || session != p->session) return;
         p->agreed = 1;
         p->pc = make_pc(d, p, 1);
-        if (!p->pc) {
-            send_nope(d, octet, session);
-            fail_attempt(d, octet, p, VNET_WHY_FAILED, "no peer connection", 0, now);
-        }
+        if (!p->pc) no_pc(d, octet, p, now);
         return;
     }
     if (!lower && session == 0) return;  // the lower member never asks
@@ -702,6 +728,7 @@ static void on_nope(vnet_direct *d, uint8_t octet, path *p, uint32_t session, co
         case DIRECT_NO_OFF: p->why = VNET_WHY_OFF_THERE; break;
         case DIRECT_NO_WEBRTC: p->why = VNET_WHY_NO_WEBRTC_THERE; break;
         case DIRECT_NO_NOT_NOW: break;  // what was found out before still stands
+        case DIRECT_NO_FAILED: p->why = VNET_WHY_FAILED; break;
         default: p->why = VNET_WHY_REFUSED;
     }
     vnet__logf(d->v, VNET_LOG_DEBUG, "10.0.0.%u does not want a direct path", (unsigned)octet);
@@ -772,15 +799,14 @@ static void on_description(vnet_direct *d, uint8_t octet, path *p, uint8_t type,
     size_t total = reassemble(p->att, seq, frag, nfrags, body, len);
     if (total == 0) return;
     if (!is_data_only(p->att->in_buf, total)) {
-        send_nope(d, octet, session);
+        send_nope_why(d, octet, session, DIRECT_NO_FAILED);
         fail_attempt(d, octet, p, VNET_WHY_FAILED, "not a description of a data channel", 0, now);
         return;
     }
     if (!lower) {
         p->pc = make_pc(d, p, 0);
         if (!p->pc) {
-            send_nope(d, octet, session);
-            fail_attempt(d, octet, p, VNET_WHY_FAILED, "no peer connection", 0, now);
+            no_pc(d, octet, p, now);
             return;
         }
     }
@@ -826,14 +852,19 @@ static void on_ack(path *p, uint32_t session, uint16_t seq) {
         if (p->att->cand[i].m.seq == seq) p->att->cand[i].m.pending = 0;
 }
 
-static void on_down(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint16_t seq, uint64_t now) {
+static void on_down(vnet_direct *d, uint8_t octet, path *p, uint32_t session, uint16_t seq, const uint8_t *body,
+                    size_t len, uint64_t now) {
     if (session == 0 || (session != p->session && session != p->ended)) return;
+    int off = len && body[0] == DIRECT_NO_OFF;
     if (session != p->session) {
         ack_again(d, octet, p, session, seq, now);
+        // The browser may have seen the connection close before this arrived.
+        if (off && p->state == D_FAILED && session == p->ended) p->why = VNET_WHY_OFF_THERE;
         return;
     }
     ack_new(d, octet, p, session, seq, now);
     end_current(d, octet, p, "the peer has stopped using it", now);
+    if (off) p->why = VNET_WHY_OFF_THERE;
 }
 
 int vnet__direct_control(vnet_direct *d, uint8_t octet, const uint8_t *m, size_t n, uint64_t now) {
@@ -858,7 +889,7 @@ int vnet__direct_control(vnet_direct *d, uint8_t octet, const uint8_t *m, size_t
         case DIRECT_T_NOPE: on_nope(d, octet, p, session, body, len, now); break;
         case DIRECT_T_ECHO: on_echo(d, octet, p, seq, now); break;
         case DIRECT_T_ECHO_REPLY: on_echo_reply(d, p, seq, 0, now); break;
-        case DIRECT_T_DOWN: on_down(d, octet, p, session, seq, now); break;
+        case DIRECT_T_DOWN: on_down(d, octet, p, session, seq, body, len, now); break;
         default: break;  // unknown types are ignored (forward compatibility)
     }
     return 1;
@@ -1195,13 +1226,16 @@ int vnet__direct_path(const vnet_direct *d, uint8_t octet) {
 void vnet__direct_info(const vnet_direct *d, uint8_t octet, uint64_t now, vnet_peer_info *out) {
     if (!is_peer(d, octet)) return;
     const path *p = &d->paths[octet];
-    out->attempts = p->fails;
-    if (p->rtt_known && now - p->rtt_at <= DIRECT_RTT_STALE_MS)
+    // A channel that was made with a former member measures that one, if anything.
+    if (p->rtt_known && now - p->rtt_at <= DIRECT_RTT_STALE_MS && !(p->former && on_channel(p)))
         out->rtt_ms = (int)((p->rtt16 + 8) / 16);
+    // Attempts that failed in a row: none to speak of with a path.
+    if (!p->former && p->state != D_DIRECT) out->attempts = p->fails;
     if (on_channel(p)) return;
     // What is so of us comes before anything found out about them.
     if (!d->on) out->why = VNET_WHY_OFF_HERE;
     else if (!d->ops) out->why = VNET_WHY_NO_WEBRTC_HERE;
+    else if (p->former) return;  // what there is says nothing of the member now at this address
     else if (p->state == D_DIRECT) out->why = VNET_WHY_LOST;  // silent: on the relay meanwhile
     else out->why = p->why;
 }
@@ -1209,6 +1243,9 @@ void vnet__direct_info(const vnet_direct *d, uint8_t octet, uint64_t now, vnet_p
 void vnet__direct_forget(vnet_direct *d, uint8_t octet) {
     path *p = &d->paths[octet];
     p->why = VNET_WHY_NONE;
+    p->fails = 0;
+    p->retry_at = 0;
+    p->former = p->state == D_PROBING || p->state == D_DIRECT;
     forget_rtt(p);
 }
 
@@ -1375,7 +1412,8 @@ void vnet__direct_set(vnet_direct *d, int direct, uint64_t now) {
         p->owed = 0;
         p->fails = 0;
         p->retry_at = now;
-        p->why = VNET_WHY_NONE;
+        // A refusal still stands: nothing else would say so again.
+        if (p->state != D_REFUSED) p->why = VNET_WHY_NONE;
         if (on || !d->self) continue;
         if (p->state == D_DIRECT) {
             drop_path(d, octet, p, "direct paths were turned off", 1, now);

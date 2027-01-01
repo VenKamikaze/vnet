@@ -363,7 +363,7 @@ const char *vnet_why_string(int why) {
         case VNET_WHY_NO_STUN_HERE: return "no STUN server answered: UDP to the internet may be blocked here";
         case VNET_WHY_NO_STUN_THERE: return "the other player offers no address that works outside their own network";
         case VNET_WHY_SAME_SITE:
-            return "same public address but no way across: probably different subnets without a local STUN server";
+            return "same public address but no way to each other: a STUN server on your own network may help";
         case VNET_WHY_BLOCKED: return "a firewall or router does not let the two players reach each other";
         case VNET_WHY_LOST: return "the direct path broke and is being tried again";
         case VNET_WHY_FAILED: return "the direct path failed, for a reason that cannot be told";

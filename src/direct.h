@@ -33,6 +33,7 @@
 #define DIRECT_NO_OFF 1       // direct paths are off here
 #define DIRECT_NO_WEBRTC 2    // no peer connections in this build or page
 #define DIRECT_NO_NOT_NOW 3   // nothing to do with either: too early, no resources, not agreed
+#define DIRECT_NO_FAILED 4    // an attempt broke down here: do not wait for us
 
 // Sequence numbers of one attempt run from 1 to this; that also bounds the
 // number of candidates either side can make the other take.
@@ -67,6 +68,7 @@
 #define DIRECT_TAILS 4                  // but only the first few times
 // The round trip to each player (doco/20-peer-info.md)
 #define DIRECT_ECHO_MS 2000u         // between two echoes to one player,
+#define DIRECT_ECHO_EARLY_MS 1000u   // after a change of path: not sooner than this after the last
 #define DIRECT_ECHO_GAP_MS 100u      // and between any two: with many players the turns are longer
 #define DIRECT_ECHO_LATEST_MS 2000u  // an answer later than this does not count
 #define DIRECT_ECHO_LOOK_MS 200u     // poll this often while one is out, so as not to be taken for stalled

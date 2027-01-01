@@ -850,8 +850,9 @@ int vnet_set_direct(vnet *v, int direct);
 #define VNET_WHY_NO_STUN_THERE   8   /* the other browser offers no address that
                                         works outside its own subnet */
 #define VNET_WHY_SAME_SITE       9   /* both behind one public address, with no way
-                                        to each other: probably different subnets,
-                                        and no STUN server of the relay's there */
+                                        to each other: often different subnets with
+                                        no STUN server there, but also a network
+                                        that keeps its players apart */
 #define VNET_WHY_BLOCKED        10   /* both offered usable addresses and nothing got
                                         through: a firewall, or routers */
 #define VNET_WHY_LOST           11   /* it was direct and broke; it is tried again */
@@ -864,7 +865,9 @@ typedef struct vnet_peer_info {
                        -1: not known (vnet_config.peer_rtt) */
     int why;        /* VNET_WHY_*: why the path is not direct, by the latest
                        attempt that ended; it stays while the next one runs */
-    int attempts;   /* attempts that failed in a row */
+    int attempts;   /* attempts that failed in a row, paths that broke soon after
+                       they came up included; at most 5, then vnet stops trying
+                       by itself. 0 while there is a direct path */
 } vnet_peer_info;
 
 /*

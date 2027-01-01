@@ -30,6 +30,9 @@ static int is(const char *w, size_t n, const char *want) {
 
 enum { A_NONE, A_LOCAL_NAME, A_PRIVATE, A_PUBLIC };
 
+// How an IPv4 address begins in 16 bytes.
+static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+
 // The class of an address, and the address itself in 16 bytes. A_NONE also for
 // those that no other machine can use (loopback, link-local, unspecified): they
 // say nothing about reaching anybody.
@@ -43,7 +46,6 @@ static int classify(const char *s, size_t n, uint8_t out[16]) {
     } else if (vnet__parse_ipv6(s, n, out) != 0) {
         return A_NONE;
     }
-    static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
     if (memcmp(out, mapped, sizeof mapped) == 0) {
         const uint8_t *a = out + 12;
         if (a[0] == 0 || a[0] == 127 || (a[0] == 169 && a[1] == 254) || a[0] >= 224) return A_NONE;
@@ -89,6 +91,7 @@ void vnet__cand_line(cand_side *s, const char *line, size_t len) {
     uint8_t a[16];
     int kind = classify(addr, alen, a);
     if (kind == A_NONE || kind == A_LOCAL_NAME) return;
+    s->flags |= memcmp(a, mapped, sizeof mapped) == 0 ? CAND_V4 : CAND_V6;
     if (host) s->flags |= CAND_PLAIN;
     else s->flags |= CAND_SRFLX;
     if (kind == A_PRIVATE) keep(s->own, &s->nown, a);
@@ -110,11 +113,14 @@ void vnet__cand_sdp(cand_side *s, const uint8_t *sdp, size_t len) {
 // An address another player could be reached at, as far as it says.
 static int usable(const cand_side *s) { return (s->flags & (CAND_SRFLX | CAND_PLAIN)) != 0; }
 
-// Has `a` a private address that `b` has not? (A STUN server that sees the
-// router's address for both says nothing about either.)
+// Has `a` an address that `b` has not: a private one, or a public one of its own
+// (IPv6, or a carrier's 100.64/10)? A STUN server that sees the router's address
+// for both says nothing about either.
 static int has_its_own(const cand_side *a, const cand_side *b) {
     for (int i = 0; i < a->nown; i++)
         if (!among((const uint8_t(*)[16])b->own, b->nown, a->own[i])) return 1;
+    for (int i = 0; i < a->npublic; i++)
+        if (!among((const uint8_t(*)[16])b->public_seen, b->npublic, a->public_seen[i])) return 1;
     return 0;
 }
 
@@ -127,6 +133,8 @@ int vnet__why_verdict(const cand_side *ours, int ours_waited, const cand_side *t
     }
     if (!usable(theirs))
         return theirs_waited || (theirs->flags & CAND_ENDED) ? VNET_WHY_NO_STUN_THERE : VNET_WHY_FAILED;
+    // One side IPv4 only, the other IPv6 only: no firewall's doing.
+    if (!(ours->flags & theirs->flags & (CAND_V4 | CAND_V6))) return VNET_WHY_FAILED;
     for (int i = 0; i < ours->npublic; i++)
         if (among((const uint8_t(*)[16])theirs->public_seen, theirs->npublic, ours->public_seen[i]))
             return has_its_own(ours, theirs) && has_its_own(theirs, ours) ? VNET_WHY_BLOCKED : VNET_WHY_SAME_SITE;
