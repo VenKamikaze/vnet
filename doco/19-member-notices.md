@@ -191,4 +191,10 @@ Run after that, on Linux: 458 ctest cases (gcc with warnings as errors, and unde
 
 The second review, of `998ac63`, found two inaccurate sentences in the docs, corrected since. It ran the client against a model of the relay over a random network (no list was rolled back with delays up to 28 s and 30% loss; a client too far behind always recovered), cut the network under a WebSocket client again (`TIMED_OUT` each time) and closed 120 connections under load (`CLOSED` each time).
 
+CI then failed in three Go tests on a commit that changed only documents. None of it was the relay misbehaving towards a player:
+
+- `TestMembersWebTransportControlStreamThatStopsTimedOut` (new here) did not wait for the round that follows a join, which comes after the `ROOM` reply.
+- `TestWebTransportSessionsArePerAddressCapped…` is older and fails about once in 2000 runs under load, with 0.8.0 as well. It gave a slot back right after a client had been refused. That client's first flight is two packets, each refused by itself, and the second could take the slot until its handshake timed out. It also used the slot when the statistics showed it free, a moment before it was. Its neighbour `TestWebTransportConnectionsWithoutASession…` had both gaps too. Both tests now wait for the end of the refusal and for the slot itself: 9238 runs under load without a failure, and with the gaps made wider on purpose the old versions always fail and the new ones pass.
+- The neighbour's failure on the macOS runner was another one: a fourth connection got no answer at all for 5 s. That was seen once, did not happen on Linux, and is **not explained**.
+
 **Still open:** the reason Firefox over a WebSocket gives for a reload; nothing helps closing all of Chromium; no check over a real network, with a pulled cable in a browser, or in Safari; how a page restored from the back/forward cache behaves was not tried.
