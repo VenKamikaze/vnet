@@ -143,7 +143,7 @@ async function closedTab(browser, webOrigin, relay, transport, url, extra) {
 // A page that leaves in its "pagehide" handler (?bye=1), reloaded: the others
 // hear BYE at once. Except from Firefox over a WebSocket, which has closed the
 // socket before "pagehide" runs: they hear of it at once all the same.
-async function reloadWithGoodbye(browser, webOrigin, transport, url, extra) {
+async function reloadWithGoodbye(browser, webOrigin, relay, transport, url, extra) {
   console.log(`${BROWSER}: a reload with the pagehide handler, over ${transport}`);
   const open = (room, more = {}) => openPeerPage(browser, webOrigin, url, room,
     { members: '1', count: '5', timeout: '60000', ...extra, ...more });
@@ -164,8 +164,17 @@ async function reloadWithGoodbye(browser, webOrigin, transport, url, extra) {
   const why = BROWSER === 'firefox' && transport === 'relay-ws' ? '(bye|closed)' : 'bye';
   check(new RegExp(`^LEFT 10\\.0\\.0\\.2 id=2 why=${why}$`).test(seen[0]) && took <= WITHIN_MS && host.errors.length + a.errors.length === 0,
     `${transport}: a reloaded page that says goodbye is reported as leaving after ${took} ms: ` + JSON.stringify(seen));
-  await a.ctx.close();
-  await host.ctx.close();
+  await closeAll(relay, a, host);
+}
+
+// Closes the pages and waits until the relay has nobody left, then their
+// contexts. A member left behind (closing a context can stop a WebTransport
+// close from being sent) would be sent lists during the cases that follow.
+async function closeAll(relay, ...pages) {
+  for (const p of pages) await p.page.close();
+  const end = Date.now() + 25000;
+  while ((await getJSON(relay.stats, '/stats')).sessions && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+  for (const p of pages) await p.ctx.close();
 }
 
 // A native member of `code`, which stays until it is killed.
@@ -242,7 +251,7 @@ async function unpolledLists(browser, webOrigin, relay) {
     'the session holds, and the next member is reported: ' + JSON.stringify(await notices(host)));
   a.kill('SIGTERM');
   b.kill('SIGTERM');
-  await host.ctx.close();
+  await closeAll(relay, host);
 }
 
 // Two pages that exchange their datagrams as they always have; --members on
@@ -311,8 +320,8 @@ async function main() {
     await closedTab(browser, webOrigin, relay, 'relay-ws', `ws://${relay.http}/vnet`, { backend: 'ws' });
     await closedTab(browser, webOrigin, relay, 'relay-wt', `https://${relay.wt}/vnet`,
       { backend: 'wt', cert: relay.certHash });
-    await reloadWithGoodbye(browser, webOrigin, 'relay-ws', `ws://${relay.http}/vnet`, { backend: 'ws' });
-    await reloadWithGoodbye(browser, webOrigin, 'relay-wt', `https://${relay.wt}/vnet`,
+    await reloadWithGoodbye(browser, webOrigin, relay, 'relay-ws', `ws://${relay.http}/vnet`, { backend: 'ws' });
+    await reloadWithGoodbye(browser, webOrigin, relay, 'relay-wt', `https://${relay.wt}/vnet`,
       { backend: 'wt', cert: relay.certHash });
     await fullRoom(browser, webOrigin);
     await unpolledLists(browser, webOrigin, relay);
