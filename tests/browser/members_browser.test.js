@@ -171,6 +171,7 @@ async function oldClient(browser, webOrigin, relay, old) {
   const watcher = await openPeerPage(browser, webOrigin, `ws://${relay.http}/vnet`, null,
     { backend: 'ws', members: '1', count: '20', timeout: '60000' });
   const { code } = await pageRoom(watcher);
+  await logged(watcher, /^MEMBERS 1$/);  // (so that the old client is not one of those already there)
   const child = spawn(old.peerBin, ['--relay', relay.udp, '--room', code, '--count', '20', '--timeout', '20000'],
     { stdio: ['ignore', 'pipe', 'inherit'] });
   children.push(child);

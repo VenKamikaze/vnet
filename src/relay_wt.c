@@ -335,11 +335,13 @@ EM_JS(void, vnet_wt_close, (int id), {
   delete T.s[id];
   var close = function () { try { s.wt.close({ closeCode: 0, reason: "" }); } catch (e) {} };
   // A control frame that was just written (the LEAVE) is lost if the session
-  // closes under it (seen in Firefox): close once the stream has taken it, or
-  // after 250 ms if it does not.
+  // closes under it (Firefox, more often than not, also if closed as soon as
+  // the stream has taken it): close a moment after that, or after 500 ms if it
+  // does not.
   if (s.ctlInFlight > 0 && s.cw) {
-    try { s.cw.close().then(close, close); } catch (e) { close(); }
-    setTimeout(close, 250);
+    var later = function () { setTimeout(close, 100); };
+    try { s.cw.close().then(later, close); } catch (e) { close(); }
+    setTimeout(close, 500);
   } else close();
   // A MessageChannel port with a listener stays alive, with everything its
   // closure holds (s, the session, its writers), until it is closed.
