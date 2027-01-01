@@ -100,7 +100,7 @@ Rules:
 - **Echo:** both ways; over the relay, over the channel, across a change of path; old, repeated and forged replies; our own stall; the limits; off: none is sent, but answered; no echo without traffic; rtt forgotten.
 - **Real relay, native over UDP:** two contexts with impairment of a known delay show it; `-direct=off` gives -1.
 - **Browser:** with 0.8.0 (and 0.6.0) pages both ways round: as before, `REFUSED` or `NO_ANSWER`, and an RTT of -1; two new pages: an RTT over the relay and on a direct path, Chromium and Firefox.
-- **`scripts/test-lan-direct.sh`:** its cases without a path check `why`: two subnets without a STUN server on the site `SAME_SITE`; one player firewalled and the LAN address known only to one side in the way that fails `BLOCKED`; UDP blocked altogether for one player `NO_STUN_HERE` there and `NO_STUN_THERE` at the other.
+- **`scripts/test-lan-direct.sh`:** its cases without a path check `why`: two subnets without a STUN server on the site `SAME_SITE`; both with usable addresses and a firewall that lets nothing through between them `BLOCKED`; UDP blocked altogether for one player `NO_STUN_HERE` there and `NO_STUN_THERE` at the other.
 - `examples/direct_probe` and `relay_peer` print it.
 - Each test fails without the change. No existing test is loosened.
 
