@@ -159,19 +159,37 @@ add rule ip nat post oifname "toW" masquerade
 `);
 }
 
+// No datagram passes between the two subnets; the relay and the STUN servers
+// are reached as ever.
+const apart = (on) => nft('R', on ? `table ip apart { chain between { type filter hook forward priority -5;
+ip saddr 10.1.0.0/24 ip daddr 10.2.0.0/24 drop; ip saddr 10.2.0.0/24 ip daddr 10.1.0.0/24 drop; }; }` : 'delete table ip apart');
+
+// Player A can send and take no UDP at all.
+const noUdp = (on) => nft('A', on ? `table ip noudp {
+chain in { type filter hook input priority 0; iif lo accept; meta l4proto udp drop; };
+chain out { type filter hook output priority 0; oif lo accept; meta l4proto udp drop; }; }` : 'delete table ip noudp');
+
+// The two players of one subnet cannot reach each other (guest Wi-Fi): their
+// ports of the router's bridge are kept apart.
+const isolate = (on) => ['toA', 'toA2'].forEach((dev) =>
+  execFileSync('ip', ['-n', `${NETNS}R`, 'link', 'set', dev, 'type', 'bridge_slave', 'isolated', on ? 'on' : 'off']));
+
 // Player A takes no datagram it has not asked for.
 function firewall(on) {
   nft('A', on ? `table ip fw { chain in { type filter hook input priority 0; policy drop;
 ct state established,related accept; iif lo accept; }; }` : 'delete table ip fw');
 }
 
+// The VNET_WHY_* numbers that a path which is not there is explained by.
+const NO_STUN_HERE = 7, NO_STUN_THERE = 8, SAME_SITE = 9, BLOCKED = 10;
+
 // Two players enter a room of a relay started with args, and either get a direct
-// path or are seen to give up.
-async function pair(t, a, b, { args = [], direct, backend = 'ws', told, onsite = true }) {
+// path or are seen to give up, and to say why (each side's VNET_WHY_*).
+async function pair(t, a, b, { args = [], direct, backend = 'ws', told, onsite = true, why }) {
   const relay = await startRelay('S', ['-udp', '', '-http', '0.0.0.0:8080',
     ...(backend === 'wt' ? ['-wt', '0.0.0.0:4433', '-dev-cert', '-dev-cert-names', PUBLIC] : []), ...args]);
   const query = [['relay', `ws://${PUBLIC}:8080/vnet`], ['backend', backend], ['direct', '1'], ['timeout', '60000'],
-    ['arg', '--stun'], ['arg', GAME_STUN]];
+    ['arg', '--stun'], ['arg', GAME_STUN], ['arg', '--rtt']];
   if (backend === 'wt') { query[0][1] = `https://${PUBLIC}:4433/vnet`; query.push(['cert', relay.wt_cert_sha256]); }
   const code = await a.call('open', query);
   await b.call('open', [...query, ['room', code]]);
@@ -203,6 +221,13 @@ async function pair(t, a, b, { args = [], direct, backend = 'ws', told, onsite =
   await sleep(1000);
   const more = (await a.call('state')).peers[2].got - got;
   check(more > 15, `${t}: datagrams arrive (${more} in 1 s)`);
+  // And each player knows the round trip, and why there is no path if there is none.
+  await sleep(1500);
+  const [xa, xb] = [(await a.call('state')).peers[2], (await b.call('state')).peers[1]];
+  const said = [xa, xb].map((x) => `why ${x.why} (${x.why_text}), rtt ${x.rtt}`).join('; ');
+  const want = why || [0, 0];
+  check(xa.why === want[0] && xb.why === want[1], `${t}: ${said}`);
+  check([xa, xb].every((x) => x.rtt >= 0 && x.rtt < 150), `${t}: a round trip on the path in use (${xa.rtt} and ${xb.rtt} ms)`);
   if (told) told([ia.servers, ib.servers]);
   // (Firefox reports an attempt that failed, which some cases here are about, as an error of the page.)
   const errors = [...await a.call('errors'), ...await b.call('errors')]
@@ -231,7 +256,7 @@ const scenarios = {
   // As up to 0.7.0, and with a new relay that has no STUN server.
   async without({ A, B }, t) {
     router();
-    await pair(t, A, B, { direct: false, told: given(t, [GAME_STUN], [GAME_STUN]) });
+    await pair(t, A, B, { direct: false, told: given(t, [GAME_STUN], [GAME_STUN]), why: [SAME_SITE, SAME_SITE] });
   },
   // A router that keeps the source: the relay's public name is enough.
   async keeps({ A, B }, t) {
@@ -241,7 +266,7 @@ const scenarios = {
   // A router that puts its own address: it is not, without -stun-lan ...
   async replaces({ A, B }, t) {
     router({ masquerade: true });
-    await pair(t, A, B, { args: STUN, direct: false });
+    await pair(t, A, B, { args: STUN, direct: false, why: [SAME_SITE, SAME_SITE] });
   },
   // ... and with it, it is.
   async replaceslan({ A, B }, t) {
@@ -253,9 +278,21 @@ const scenarios = {
   // unless it is told that this address is.
   async replacespublic({ A, B }, t) {
     router({ masquerade: 'public' });
-    await pair(`${t} default`, A, B, { args: STUN_LAN, direct: false, told: given(`${t} default`, [GAME_STUN, HOST], [GAME_STUN, HOST]) });
+    await pair(`${t} default`, A, B, { args: STUN_LAN, direct: false, told: given(`${t} default`, [GAME_STUN, HOST], [GAME_STUN, HOST]), why: [SAME_SITE, SAME_SITE] });
     const want = [GAME_STUN, HOST, ONSITE];
     await pair(`${t} listed`, A, B, { args: [...STUN_LAN, '-stun-lan-for', `private,${PUBLIC}/32`], direct: true, told: given(`${t} listed`, want, want) });
+  },
+  // One subnet that keeps its players apart: a STUN server on the site does not
+  // help, and without one vnet cannot tell.
+  async guests({ A, A2 }, t) {
+    router({ masquerade: true });
+    isolate(true);
+    try {
+      await pair(`${t} default`, A, A2, { args: STUN, direct: false, why: [SAME_SITE, SAME_SITE] });
+      await pair(`${t} lan`, A, A2, { args: STUN_LAN, direct: false, why: [BLOCKED, BLOCKED] });
+    } finally {
+      isolate(false);
+    }
   },
   // A port that browsers block costs the relay's server, no more.
   async blockedport({ A, A2 }, t) {
@@ -268,6 +305,27 @@ const scenarios = {
     const want = [GAME_STUN, HOST, ONSITE];
     await pair(`${t} ws`, A, B, { args: STUN_LAN, direct: true, told: given(`${t} ws`, want, want) });
     await pair(`${t} wt`, A, B, { args: STUN_LAN, direct: true, backend: 'wt', told: given(`${t} wt`, want, want) });
+  },
+  // Each sees its own address on the site, and the router lets nothing across.
+  async blocked({ A, B }, t) {
+    router({ forwardStun: false });
+    apart(true);
+    try {
+      await pair(t, A, B, { args: STUN_LAN, direct: false, why: [BLOCKED, BLOCKED] });
+    } finally {
+      apart(false);
+    }
+  },
+  // UDP blocked altogether for one player, with each of the two as the one.
+  async noudp({ A, B }, t) {
+    router();
+    noUdp(true);
+    try {
+      await pair(`${t} first`, A, B, { args: STUN, direct: false, why: [NO_STUN_HERE, NO_STUN_THERE] });
+      await pair(`${t} second`, B, A, { args: STUN, direct: false, why: [NO_STUN_THERE, NO_STUN_HERE] });
+    } finally {
+      noUdp(false);
+    }
   },
   async firewalled({ A, B }, t) {
     router({ forwardStun: false });

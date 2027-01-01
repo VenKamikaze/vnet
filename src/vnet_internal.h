@@ -160,6 +160,8 @@ int vnet__relay_set_listing(vnet *v, const vnet_listing *listing);
 // VNET_ENOTSUP and 0 for any other.
 int vnet__relay_members(vnet *v, vnet_member *out, int cap);
 int vnet__relay_next_member_event(vnet *v, vnet_member_event *out);
+// The rtt_ms, why and attempts of vnet_get_peer_info() for 10.0.0.<octet>.
+void vnet__relay_peer_info(vnet *v, uint8_t octet, vnet_peer_info *out);
 // Transport constructors (the WebSocket and WebTransport ones also exist in
 // native builds, where they return VNET_ENOTSUP).
 int vnet__relay_wt_check_args(const char *url, const char *cert_sha256, uint8_t hash[32], int *hashlen);

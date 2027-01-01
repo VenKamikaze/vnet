@@ -12,12 +12,16 @@
  *   --len N         payload bytes, 5 .. 1100 (default 60)
  *   --duration MS   leave after this long (default: natively 10000, in a page never)
  *   --direct        turn direct paths on
+ *   --rtt           measure the round trip to each peer (vnet_config.peer_rtt)
  *   --stun URL      the STUN server for them. Without it there is NONE: a test
  *                   must not contact a third party
  *   --wake          browser: poll from the wake callback too
  *   --backend auto|ws|wt|udp, --relay-wt URL, --cert-hash HEX, --timeout MS
  *
  * It prints "ROOM <code> <address> <transport>" and at the end "RESULT {json}".
+ * For each peer the JSON has its path and, from vnet_get_peer_info(), "rtt" (ms,
+ * -1: not known), "why" (the VNET_WHY_* number), "attempts" and "why_text".
+ *
  * A page also keeps that JSON up to date in window.vnetProbe and obeys the words
  * pushed to window.vnetProbeCmd: "off" and "on" (vnet_set_direct), "stop" and
  * "go" (sending), "freeze" (the main loop ends; only wake-ups are left), "mark"
@@ -42,6 +46,7 @@
 #define MAX_SEQ 65536
 
 #define HAS_DIRECT (VNET_VERSION_MAJOR > 0 || VNET_VERSION_MINOR >= 6)
+#define HAS_PEER_INFO (VNET_VERSION_MAJOR > 0 || VNET_VERSION_MINOR >= 9)
 
 typedef struct count {
     uint32_t sent;
@@ -54,7 +59,7 @@ typedef struct count {
 
 static struct {
     vnet *v;
-    int sock, peers, len, sending, entered, done, direct;
+    int sock, peers, len, sending, entered, done, direct, rtt;
     uint64_t interval, duration, timeout, t0, next_send, entered_at;
     uint32_t bad;           /* wrong length or content */
     count c[MAX_PEER + 1];
@@ -110,9 +115,17 @@ static size_t report(char *out, size_t cap) {
         /* missing: not here although a later one is. (Before the first one the peer
          * may not have been in the room.) */
         uint32_t missing = c->unique ? c->last - c->first + 1 - c->unique : 0;
-        ADD("%s\"%d\":{\"path\":\"%s\",\"sent\":%u,\"got\":%u,\"missing\":%u,\"copies\":%u,\"max_gap\":%u}", any++ ? "," : "",
+        ADD("%s\"%d\":{\"path\":\"%s\",\"sent\":%u,\"got\":%u,\"missing\":%u,\"copies\":%u,\"max_gap\":%u", any++ ? "," : "",
             o, path, (unsigned)c->sent, (unsigned)c->got, (unsigned)missing, (unsigned)(c->got - c->unique),
             (unsigned)c->max_gap);
+#if HAS_PEER_INFO
+        vnet_addr who = member(o);
+        vnet_peer_info info;
+        if (vnet_get_peer_info(g.v, &who, &info) == VNET_OK)
+            ADD(",\"rtt\":%d,\"why\":%d,\"attempts\":%d,\"why_text\":\"%s\"", info.rtt_ms, info.why, info.attempts,
+                vnet_why_string(info.why));  /* (no sentence of ours needs escaping) */
+#endif
+        ADD("}");
     }
     ADD("},\"stats\":{\"unroutable\":%u,\"tx_dropped\":%u,\"rx_overflow\":%u,\"wire_datagrams\":%u", (unsigned)s.unroutable,
         (unsigned)s.tx_dropped, (unsigned)s.rx_overflow, (unsigned)s.wire_datagrams);
@@ -268,6 +281,7 @@ int main(int argc, char **argv) {
         const char *val = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--direct")) g.direct = 1;
         else if (!strcmp(a, "--wake")) wake = 1;
+        else if (!strcmp(a, "--rtt")) g.rtt = 1;
         else if (!val) goto usage;
         else if (!strcmp(a, "--relay")) relay = argv[++i];
         else if (!strcmp(a, "--room")) room = argv[++i];
@@ -294,6 +308,9 @@ int main(int argc, char **argv) {
     cfg.relay_cert_sha256 = cert_hash;
     cfg.room = room && *room ? room : NULL;
     cfg.rx_queue_len = 1024;
+#if HAS_PEER_INFO
+    cfg.peer_rtt = g.rtt;
+#endif
 #if defined(__EMSCRIPTEN__)
     if (wake) cfg.wake = on_wake;
 #endif
@@ -325,7 +342,7 @@ int main(int argc, char **argv) {
 
 usage:
     fprintf(stderr, "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--room CODE] [--peers N] [--interval MS] [--len N]\n"
-                    "          [--duration MS] [--direct] [--stun URL] [--wake] [--backend auto|ws|wt|udp] [--relay-wt URL]\n"
+                    "          [--duration MS] [--direct] [--rtt] [--stun URL] [--wake] [--backend auto|ws|wt|udp] [--relay-wt URL]\n"
                     "          [--cert-hash HEX] [--timeout MS]\n", argv[0]);
     return 2;
 }

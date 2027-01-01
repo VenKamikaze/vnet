@@ -507,7 +507,17 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
             }
             break;
         case RELAY_T_MEMBERS:
-            if (st->phase == RC_READY && vnet__members_frame(&st->members, st->octet, p, n)) st->last_rx = now;
+            if (st->phase == RC_READY) {
+                uint16_t before[256];
+                memcpy(before, st->members.here, sizeof before);
+                int had = st->members.rev != 0;  // (the first list changes nothing)
+                if (!vnet__members_frame(&st->members, st->octet, p, n)) break;
+                st->last_rx = now;
+                // What was found out about an address says nothing any more once
+                // the member there has gone, or another has come.
+                for (int o = 0; o < 256; o++)
+                    if (had && st->members.here[o] != before[o]) vnet__direct_forget(st->direct, (uint8_t)o);
+            }
             break;
         case RELAY_T_DATA:
             if (st->phase == RC_PROBE) {
@@ -906,6 +916,13 @@ int vnet__relay_next_member_event(vnet *v, vnet_member_event *out) {
     if (v->be != &rc_backend) return 0;
     rc_state *st = v->bs;
     return st->phase == RC_READY ? vnet__members_event(&st->members, out) : 0;
+}
+
+void vnet__relay_peer_info(vnet *v, uint8_t octet, vnet_peer_info *out) {
+    rc_state *st = v->bs;
+    // A member that the room's list does not have is gone (or was never there).
+    if (st->phase != RC_READY || (st->members.on && st->members.rev && !st->members.here[octet])) return;
+    vnet__direct_info(st->direct, octet, vnet__now(v), out);
 }
 
 int vnet__relay_init_fallback(vnet *v, const vnet_config *cfg, const relay_transport_ops *ops, void *tp,

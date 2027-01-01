@@ -13,6 +13,8 @@
 # link), which also runs the relay and the client of v0.5.0 and of v0.6.0 against
 # the new ones (and a v0.6.0 page on a direct path to a new one). The direct-path
 # test runs the relay and the direct_probe page of 0.7.0 against the new ones,
+# tests/browser/peer_info_browser.test.js (round trips and reasons) runs the
+# direct_probe pages of v0.6.0 and 0.8.0 against new ones,
 # and tests/browser/members_browser.test.js (join and leave notices), which also
 # runs the relays and clients of v0.5.0, v0.6.0, 0.7.0 and 0.8.0 against the new
 # ones, and the pages of v0.6.0 and 0.8.0.
@@ -98,7 +100,9 @@ cmake --build "$out/old-v0.7.0/wasm" --target direct_probe -j 4
 echo "== wasm relay_peer of 0.8.0"
 emcmake cmake -S "$out/old-v0.8.0/src" -B "$out/old-v0.8.0/wasm" -DCMAKE_BUILD_TYPE=Release \
     -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
-cmake --build "$out/old-v0.8.0/wasm" --target relay_peer -j 4
+cmake --build "$out/old-v0.8.0/wasm" --target relay_peer direct_probe -j 4
+echo "== wasm direct_probe of v0.6.0"
+cmake --build "$out/old-v0.6.0/wasm" --target direct_probe -j 4
 
 echo "== wasm relay_peer"
 emcmake cmake -S "$root" -B "$out/wasm" -DCMAKE_BUILD_TYPE=Release \
@@ -139,6 +143,14 @@ rooms chromium
 echo "== Chromium: join and leave notices"
 members chromium
 
+info() {  # info FIRST[,SECOND]
+    node "$root/tests/browser/peer_info_browser.test.js" --browsers "$1" --firefox-bin "$firefox" \
+        --relay-bin "$out/vnet-relay" --web-dir "$out/wasm" \
+        --old "v0.6.0=$out/old-v0.6.0/wasm,v0.8.0=$out/old-v0.8.0/wasm"
+}
+echo "== Chromium: connection details"
+info chromium
+
 echo "== Chromium: direct peer paths"
 node "$root/tests/browser/direct_browser.test.js" \
     --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --probe-bin "$out/native/direct_probe" \
@@ -164,6 +176,12 @@ echo "== Firefox: the room list"
 rooms firefox
 echo "== Firefox: join and leave notices"
 members firefox
+echo "== Firefox: connection details"
+info firefox
+echo "== Firefox and Chromium: connection details"
+info firefox,chromium
+echo "== Chromium and Firefox: connection details"
+info chromium,firefox
 echo "== Firefox: direct peer paths"
 direct firefox,firefox --skip idle
 echo "== Firefox and Chromium: direct peer paths"

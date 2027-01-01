@@ -55,6 +55,14 @@
  *                          them, until --timeout is over, also after its RESULT.
  *   --leave-after MS       leave the room (vnet_destroy) MS after entering it
  *
+ * The other player (vnet_get_peer_info):
+ *   --peer-info            measure the round trip (vnet_config.peer_rtt) and print
+ *                          "PEER 10.0.0.N path=relay|probing|direct rtt=MS why=W
+ *                          attempts=A (sentence)" when path, why or attempts change
+ *                          or the round trip becomes known or unknown, and once a
+ *                          second besides. Like --members, it then stays in the room
+ *                          until --timeout is over.
+ *
  * After entering the room it prints "ROOM <code> <virtual address>". The guest
  * sends HELLO to "room-host:5000" until the host answers WELCOME; then each
  * side sends N numbered datagrams of varying length and content to the other
@@ -111,6 +119,9 @@ typedef struct peer {
     int member_count;             /* as last printed; 0 = nothing yet */
     uint64_t leave_after, entered_at;
     int over;                     /* nothing more to do */
+    int peer_info;                /* --peer-info */
+    vnet_peer_info info;          /* as last printed */
+    uint64_t next_info;
 } peer;
 
 #define MAX_COUNT 100000
@@ -263,6 +274,25 @@ static void print_members(peer *p) {
     fflush(stdout);
 }
 
+/* --peer-info: the other player's path, round trip and reason. */
+static void print_peer(peer *p) {
+    static const char *const paths[] = {"relay", "probing", "direct"};
+    vnet_peer_info i;
+    if (!p->have_other || vnet_get_peer_info(p->v, &p->other, &i) != VNET_OK) return;
+    uint64_t now = vnet_time(p->v);
+    if (i.path == p->info.path && i.why == p->info.why && i.attempts == p->info.attempts &&
+        (i.rtt_ms < 0) == (p->info.rtt_ms < 0) && now < p->next_info)
+        return;
+    p->info = i;
+    p->next_info = now + 1000;
+    char addr[40];
+    vnet_addr_to_string(&p->other, addr, sizeof addr);
+    *strrchr(addr, ':') = 0;
+    printf("PEER %s path=%s rtt=%d why=%d attempts=%d (%s)\n", addr, paths[i.path], i.rtt_ms, i.why, i.attempts,
+           vnet_why_string(i.why));
+    fflush(stdout);
+}
+
 /* The two players' exchange. */
 static void exchange(peer *p) {
     uint64_t now = vnet_time(p->v);
@@ -349,6 +379,7 @@ static void step(peer *p) {
     if (p->over) return;
     vnet_poll(p->v);
     if (p->members) print_members(p);
+    if (p->peer_info) print_peer(p);
     uint64_t now = vnet_time(p->v);
     if (p->leave_after && p->entered && now - p->entered_at >= p->leave_after) {
         printf("LEAVING\n");
@@ -359,8 +390,14 @@ static void step(peer *p) {
         return;
     }
     if (!p->done) exchange(p);
-    /* With --members it stays in the room, to print what happens in it. */
-    if (p->done && (!p->members || now - p->t0 > p->timeout_ms || vnet_status(p->v, NULL) == VNET_STATUS_FAILED))
+    /* With --members or --peer-info it stays in the room, to print what happens
+     * there. The game's datagrams, which the round trip needs, go on. */
+    if (p->done && p->peer_info && p->have_other && now >= p->next_finished) {
+        uint8_t f = MSG_FINISHED;
+        send_msg(p, &f, 1);
+        p->next_finished = now + 500;
+    }
+    if (p->done && ((!p->members && !p->peer_info) || now - p->t0 > p->timeout_ms || vnet_status(p->v, NULL) == VNET_STATUS_FAILED))
         p->over = 1;
 }
 
@@ -425,6 +462,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--join-url") && val) listing.join_url = argv[++i];
         else if (!strcmp(a, "--max-players") && val) listing.max_players = atoi(argv[++i]);
         else if (!strcmp(a, "--members")) p.members = 1;
+        else if (!strcmp(a, "--peer-info")) p.peer_info = 1;
         else if (!strcmp(a, "--leave-after") && val) p.leave_after = (uint64_t)atoll(argv[++i]);
         else if (!strcmp(a, "--direct")) p.direct = 1;
         else if (!strcmp(a, "--verbose")) verbose = 1;
@@ -432,7 +470,8 @@ int main(int argc, char **argv) {
             fprintf(stderr,
                     "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--relay-udp HOST:PORT] [--room CODE] [--count N] [--port P] [--timeout MS]\n"
                     "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n"
-                    "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL] [--members] [--leave-after MS]\n",
+                    "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL] [--members] [--leave-after MS]\n"
+                    "          [--peer-info]\n",
                     argv[0]);
             return 2;
         }
@@ -473,6 +512,7 @@ int main(int argc, char **argv) {
         cfg.ice_server_count = strcmp(stun, "none") != 0;
     }
     cfg.members = p.members;
+    cfg.peer_rtt = p.peer_info;
     if (verbose) cfg.log = log_line;
     cfg.room = room;
     if (!room) cfg.listing = &listing;  /* only the creator describes a room; unlisted unless --list */

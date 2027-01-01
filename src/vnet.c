@@ -338,6 +338,39 @@ int vnet_set_direct(vnet *v, int direct) {
     return VNET_OK;
 }
 
+int vnet_get_peer_info(vnet *v, const vnet_addr *peer, vnet_peer_info *out) {
+    if (!out) return VNET_EINVAL;
+    int path = vnet_peer_path(v, peer);
+    if (path < 0) return path;
+    memset(out, 0, sizeof *out);
+    out->path = path;
+    out->rtt_ms = -1;
+    if (peer->bytes[0] == 10 && peer->bytes[1] == 0 && peer->bytes[2] == 0)
+        vnet__relay_peer_info(v, peer->bytes[3], out);
+    return VNET_OK;
+}
+
+const char *vnet_why_string(int why) {
+    switch (why) {
+        case VNET_WHY_NONE: return "nothing to report";
+        case VNET_WHY_OFF_HERE: return "direct paths are turned off in this game";
+        case VNET_WHY_NO_WEBRTC_HERE: return "this build or page cannot make direct paths";
+        case VNET_WHY_OFF_THERE: return "the other player has direct paths turned off";
+        case VNET_WHY_NO_WEBRTC_THERE: return "the other player's build or page cannot make direct paths";
+        case VNET_WHY_REFUSED: return "the other player's game refused, without saying why";
+        case VNET_WHY_NO_ANSWER:
+            return "no answer: an older game, a relay that forbids direct paths, or a game that is paused";
+        case VNET_WHY_NO_STUN_HERE: return "no STUN server answered: UDP to the internet may be blocked here";
+        case VNET_WHY_NO_STUN_THERE: return "the other player offers no address that works outside their own network";
+        case VNET_WHY_SAME_SITE:
+            return "same public address but no way to each other: a STUN server on your own network may help";
+        case VNET_WHY_BLOCKED: return "a firewall or router does not let the two players reach each other";
+        case VNET_WHY_LOST: return "the direct path broke and is being tried again";
+        case VNET_WHY_FAILED: return "the direct path failed, for a reason that cannot be told";
+        default: return "unknown reason";
+    }
+}
+
 int vnet_set_listing(vnet *v, const vnet_listing *listing) {
     if (!v) return VNET_EINVAL;
     return vnet__relay_set_listing(v, listing);

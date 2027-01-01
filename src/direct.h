@@ -24,8 +24,16 @@
 #define DIRECT_T_ACK 5
 #define DIRECT_T_NOPE 6
 #define DIRECT_T_DOWN 7
+#define DIRECT_T_ECHO 8        // "send this back" (session 0, seq: the echo's number)
+#define DIRECT_T_ECHO_REPLY 9
 
 #define DIRECT_CAP_RTC 0x01  // HELLO body, bit 0: WebRTC data channel
+
+// NOPE body (vnet 0.9.0): why not. None, or 0: no reason given.
+#define DIRECT_NO_OFF 1       // direct paths are off here
+#define DIRECT_NO_WEBRTC 2    // no peer connections in this build or page
+#define DIRECT_NO_NOT_NOW 3   // nothing to do with either: too early, no resources, not agreed
+#define DIRECT_NO_FAILED 4    // an attempt broke down here: do not wait for us
 
 // Sequence numbers of one attempt run from 1 to this; that also bounds the
 // number of candidates either side can make the other take.
@@ -58,6 +66,20 @@
 #define DIRECT_RELAY_HEARD_MIN 3        // this many: the address has a new owner
 #define DIRECT_TAIL_MS 1000u            // none this soon after switching to the path,
 #define DIRECT_TAILS 4                  // but only the first few times
+// The round trip to each player (doco/20-peer-info.md)
+// The list of who is in the room can come after a new member's first messages
+// (the relay may hold it back for a second): what began within this time of it
+// is taken to be with whoever has the address now.
+#define DIRECT_LATE_LIST_MS 3000u
+#define DIRECT_ECHO_MS 2000u         // between two echoes to one player,
+#define DIRECT_ECHO_EARLY_MS 1000u   // after a change of path: not sooner than this after the last
+#define DIRECT_ECHO_GAP_MS 100u      // and between any two: with many players the turns are longer
+#define DIRECT_ECHO_LATEST_MS 2000u  // an answer later than this does not count
+#define DIRECT_ECHO_LOOK_MS 200u     // poll this often while one is out, so as not to be taken for stalled
+#define DIRECT_RTT_STALE_MS 10000u   // this long without an answer: not known
+#define DIRECT_ECHO_ANSWER_MS 250u   // answers: one per peer in this time,
+#define DIRECT_ECHO_ANSWERS 32       // and for all peers together this many,
+#define DIRECT_ECHO_ANSWER_EVERY_MS 50u  // plus one in this time
 // Limits on what other members can make us send (it counts against our own rate
 // limit at the relay). An honest peer repeats a message every DIRECT_RESEND_MS.
 #define DIRECT_ANSWER_MS 125u           // between two answers to one peer,
@@ -82,6 +104,8 @@
 // ping, whose first byte is a set of flags (ignore other bits, further bytes).
 #define DIRECT_CHAN_HDR 4
 #define DIRECT_PING_HEARING 0x01  // "I hear you on this channel"
+#define DIRECT_PING_ECHO 0x02     // "send this back": bytes 1 and 2 are its number
+#define DIRECT_PING_REPLY 0x04    // the answer, with the number
 #define DIRECT_CHAN_MAX (DIRECT_CHAN_HDR + VNET_MAX_DATAGRAM)
 
 // What a peer connection reports. Events are queued by the implementation and
@@ -148,6 +172,12 @@ void vnet__direct_poll(vnet_direct *d, uint64_t now);
 int vnet__direct_next_due(const vnet_direct *d, uint64_t now, uint64_t *due);
 void vnet__direct_set(vnet_direct *d, int direct, uint64_t now);
 int vnet__direct_path(const vnet_direct *d, uint8_t octet);  // VNET_PATH_*
+// Fill in rtt_ms, why and attempts for 10.0.0.<octet> (which keeps rtt_ms -1
+// and why NONE as given when it is no peer).
+void vnet__direct_info(const vnet_direct *d, uint8_t octet, uint64_t now, vnet_peer_info *out);
+// The member at 10.0.0.<octet> has gone, or a new one has come: forget what was
+// found out about the address.
+void vnet__direct_forget(vnet_direct *d, uint8_t octet);
 // 1: send the relay a STUN_QUERY now (it is counted as sent).
 int vnet__direct_stun_query(vnet_direct *d, uint64_t now);
 // The relay's answer, a whole STUN_SERVERS frame; relay_url is the URL it was

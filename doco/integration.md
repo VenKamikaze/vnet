@@ -162,7 +162,29 @@ If your privacy notice lists who receives players' addresses, add the server.
 
 ### When there is no direct path
 
-The game goes on through the relay, and `vnet_peer_path()` says `VNET_PATH_RELAY` (or `VNET_PATH_PROBING` during an attempt). That is normal and no error. The usual reasons:
+The game goes on through the relay, and `vnet_peer_path()` says `VNET_PATH_RELAY` (or `VNET_PATH_PROBING` during an attempt). That is normal and no error. Since 0.9.0 `vnet_get_peer_info()` says why, as a number (`why`) and in an English sentence (`vnet_why_string(why)`):
+
+| `VNET_WHY_` | What happened | What can be done |
+|---|---|---|
+| `NONE` | the path is direct, or no attempt has ended yet (none is made before the two exchange datagrams) | nothing |
+| `OFF_HERE` | this context has direct paths off | turn them on (`vnet_config.direct`). In a native build that changes nothing: it then reads `NO_WEBRTC_HERE` |
+| `NO_WEBRTC_HERE` | this build or page cannot make one: a native build, or a browser that has not let the page make a single connection | a browser build, in a browser with WebRTC not blocked by a setting or an extension |
+| `OFF_THERE` | the other player has them off | that player turns them on, unless theirs is a native build with `direct` off: there turning it on changes nothing |
+| `NO_WEBRTC_THERE` | the other player's build or page cannot | as `NO_WEBRTC_HERE`, there |
+| `REFUSED` | the other side said no and not why: vnet 0.6.0 to 0.8.0 | turn direct paths on there, or update its page to see the reason |
+| `NO_ANSWER` | nothing came back: a vnet before 0.6.0, a relay with `-direct=off`, or a game that is not polling | update that page; the relay's operator allows direct paths |
+| `NO_STUN_HERE` | no STUN server answered this browser | allow UDP out from this network; name a server that answers (`ice_servers`) |
+| `NO_STUN_THERE` | the other browser offers no address that works outside its own network | the same, there |
+| `SAME_SITE` | both are behind one public address and found no way to each other: often different subnets of one site | a STUN server inside the site may help: the relay's [`-stun` and `-stun-lan`](../relay/README.md#direct-paths-inside-your-network), with UDP allowed between the subnets. It does not when the shared address is a carrier's or a VPN's and the two are not on one network, nor when one subnet keeps its players apart (guest Wi-Fi, a firewall on one of the machines): there the network or the firewall has to change, or they stay on the relay |
+| `BLOCKED` | both offered usable addresses and nothing got through | a firewall that blocks UDP between them, or routers that do not allow it (below). Often nothing: the relay does the job |
+| `LOST` | it was direct and broke; it is tried again | nothing; if it stays, the next attempt says more |
+| `FAILED` | something else: no resources, an unusable description, an attempt that ended before it could tell, one player with IPv4 addresses only and the other with IPv6 only | nothing; see the log |
+
+The reason is a **best guess**, made from the addresses the two browsers offered each other: a failed connection does not say why it failed. Show it; do not decide anything by it. It is that of the latest attempt that ended, stays while the next one runs, and goes when a path is up; `OFF_THERE`, `NO_WEBRTC_THERE`, `REFUSED` and `NO_ANSWER` go as soon as the other side offers a path itself. No IP address is in it, nor in the log.
+
+`attempts` counts the attempts that failed in a row, paths that broke soon after they came up included. It stops at 5, after which vnet no longer tries by itself, and is 0 while there is a direct path.
+
+The usual causes in more detail:
 
 - **One of the two has it off**, is a native build, or uses a vnet before 0.6.0; or the relay runs with `-direct=off`.
 - **A firewall blocks UDP** between them.
@@ -170,6 +192,23 @@ The game goes on through the relay, and `vnet_peer_path()` says `VNET_PATH_RELAY
 - **They are on one site but in different subnets**, and the relay is not set up for it. Browsers normally do not tell a page the machine's LAN address. They give a random name ending in `.local`, which the other browser looks up by multicast DNS, and that does not cross a router. What is left is the way through the public address, which many routers do not turn around inside. So two PCs in one subnet can get a direct path and two in different subnets not, without any firewall. **The fix is a STUN server inside the site**, which sees the LAN addresses: a relay there started with `-stun` and `-stun-lan` ([how](../relay/README.md#direct-paths-inside-your-network)); the page needs vnet 0.8.0, the game no change. Each player's LAN address then becomes visible to the other players of the room who have direct paths on. With a relay elsewhere, run a STUN server at home and name it in `ice_servers`. UDP between the subnets must be allowed in any case.
 
 While the two players still exchange datagrams, vnet tries again by itself: 2 s after the loss of a path that had lasted at least 30 s, otherwise after 30 s and then twice as long each time. After five failures in a row it stops, until the other player's side starts an attempt or the network changes.
+
+### Each player's round trip
+
+Set `vnet_config.peer_rtt = 1` and `vnet_get_peer_info()` gives `rtt_ms` for each player the game exchanges datagrams with: the round trip to that player's game, by the way datagrams go at that moment, direct or through the relay. -1 means not known.
+
+```c
+vnet_peer_info pi;
+if (vnet_get_peer_info(v, &player, &pi) == VNET_OK)
+    show(player, pi.rtt_ms, pi.path, pi.why ? vnet_why_string(pi.why) : "");
+```
+
+vnet sends a small echo every 2 s for each of these players (at most 10 a second in all, so with more than 20 players the turns are longer), through the relay as a message of its own or on the direct path with a ping. The relay counts them against its per-client limits like any frame. The other side needs vnet 0.9.0, and answers whatever its own settings; with an older one, with a relay started with `-direct=off` (which drops the echoes that go through it), or without game traffic, `rtt_ms` stays -1.
+
+- It is measured from poll to poll, so a frame of each side's loop is in it, and a game that polls rarely shows as far away. A hidden page that polls once a second may show nothing, or a second more.
+- It is smoothed (each new sample counts a quarter), starts afresh when the path changes, and is -1 again after 10 s without an answer.
+- `VNET_IMPAIR` delays the game's datagrams, not the echoes: `rtt_ms` does not show it.
+- It is not `relay_rtt_ms`, which is this client's own leg to the relay.
 
 **Round-trip times change when the path does.** Going direct usually shortens them; dropping back to the relay lengthens them again, at any moment. A game that measures once (a lockstep input delay chosen in the lobby, say) must allow for a drop back, or it runs slow until it measures again. `vnet_peer_path(v, &peer)` returns `VNET_PATH_RELAY`, `VNET_PATH_PROBING` (through the relay, while a direct path is being tried, or while one that has gone silent is watched) or `VNET_PATH_DIRECT` and is cheap enough to call every frame: remember the last value and measure again when it changes. Around a change, datagrams can overtake each other or get lost, as ever.
 
@@ -342,4 +381,4 @@ A `pkg-config` file and a single-file amalgamation are not provided.
 - **1.0** comes after Bit Riot's native and browser netplay (briefs 07 and 12) have consumed the API.
 - **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.9.0`) and bump it on purpose.
 - A shared-library build, if one is ever offered, would add a `size` field to `vnet_status_info` first; as a static library it needs none.
-- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`), 0.7.0 the room list (adds `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`), 0.8.0 the relay's STUN server, for direct paths between subnets of one site (no API change), 0.9.0 join and leave notices (adds `vnet_config.members`, `vnet_members()`, `vnet_next_member_event()`).
+- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`), 0.7.0 the room list (adds `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`), 0.8.0 the relay's STUN server, for direct paths between subnets of one site (no API change), 0.9.0 join and leave notices (adds `vnet_config.members`, `vnet_members()`, `vnet_next_member_event()`) and connection details (adds `vnet_config.peer_rtt`, `vnet_get_peer_info()`, `vnet_why_string()`).
