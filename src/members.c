@@ -17,6 +17,7 @@ size_t vnet__members_poll(vnet_members_state *ms, uint64_t now, uint8_t *out) {
             }
             ms->sends++;  // counted per send, so that a suspended page does not use them up
         }
+        ms->timed++;
     }
     ms->ack_due = 0;
     ms->next_send = now + (ms->rev || ms->quiet ? MEMBERS_QUIET_RETRY_MS : MEMBERS_RETRY_MS);
@@ -45,8 +46,16 @@ static int check(uint8_t self, const uint8_t *p, size_t n) {
 int vnet__members_frame(vnet_members_state *ms, uint8_t self, const uint8_t *p, size_t n) {
     if (!ms->on || !check(self, p, n)) return 0;
     uint16_t rev = get16(p + 1);
-    // An older list, overtaken on the way (16-bit serial numbers).
-    if (ms->rev && (int16_t)(uint16_t)(rev - ms->rev) < 0) return 1;
+    // An older list (16-bit serial numbers) was overtaken on the way. But one
+    // also looks older when more than 32768 have passed us by, and then it is
+    // what the relay answers with each time we ask. So: older lists on both
+    // sides of one query of ours (30 s apart) mean that it is the current one.
+    if (ms->rev && (int16_t)(uint16_t)(rev - ms->rev) < 0) {
+        int again = ms->old_at && ms->timed - ms->old_at == 1;
+        ms->old_at = ms->timed;
+        if (!again) return 1;
+    }
+    ms->old_at = 0;
     // The acknowledgement: of a new revision, and again of the current one,
     // since the relay repeats it only if it has not had it.
     ms->ack_due = 1;

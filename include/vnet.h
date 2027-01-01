@@ -908,9 +908,15 @@ void vnet_get_stats(const vnet *v, vnet_stats *out);
 
 /*
  * A relay knows who is in a room, and a context with vnet_config.members set is
- * told (see "Who is in the room" in doco/integration.md). A member that closes
- * its page or leaves is known to the others at once; one that just goes silent
- * (a pulled cable, lost Wi-Fi) after the relay's 15 s.
+ * told (see "Who is in the room" in doco/integration.md). A member that leaves,
+ * or whose connection is closed (a closed tab, a crashed page), is known to the
+ * others at once. One of which nothing is heard any more is known only when the
+ * relay gives it up: a pulled cable, lost Wi-Fi, a killed program, and over
+ * WebTransport also a whole browser that is closed or killed. That takes up to
+ * about 15 s, over WebTransport 15 to 20 s.
+ *
+ * A browser game should call vnet_destroy() from its page's "pagehide" handler:
+ * see doco/integration.md.
  */
 #define VNET_MEMBER_JOINED 1
 #define VNET_MEMBER_LEFT   2
@@ -919,7 +925,8 @@ void vnet_get_stats(const vnet *v, vnet_stats *out);
 #define VNET_LEFT_UNKNOWN   0 /* too many came and went to tell */
 #define VNET_LEFT_BYE       1 /* it left the room */
 #define VNET_LEFT_CLOSED    2 /* its connection closed: a closed or crashed page */
-#define VNET_LEFT_TIMED_OUT 3 /* the relay heard nothing for 15 s */
+#define VNET_LEFT_TIMED_OUT 3 /* the relay gave it up: it heard nothing from it, or
+                                 it stopped taking what was sent to it */
 
 typedef struct vnet_member {
     vnet_addr addr;           /* 10.0.0.N, port 0 */

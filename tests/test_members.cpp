@@ -250,6 +250,66 @@ TEST_F(Members_, AnOlderListIsIgnoredAndARepeatAcknowledged) {
     EXPECT_EQ(Who(v), "3: 1#1 2#2 3#3");
 }
 
+// More than 32768 revisions behind, every list looks older: one that comes again
+// after the next query is taken all the same.
+TEST_F(Members_, AListThatStillLooksOlderAfterTheNextQueryIsTaken) {
+    Start();
+    Queries();
+    Take(Members(10, {{1, 0, 1}, {2, 0, 2}}));
+    Events(v);
+    const Bytes far = Members(40010, {{2, 0, 2}, {3, 0, 3}});
+    EXPECT_EQ(Take(far), V{});
+    EXPECT_EQ(Take(far), V{}) << "no query of ours in between: a duplicate";
+    EXPECT_EQ(Poll(30000), V{Query(10)});
+    EXPECT_EQ(Who(v), "2: 1#1 2#2");
+    EXPECT_EQ(Take(far), V{Query(40010)});
+    EXPECT_EQ(Events(v), "-1#1:0 +3#3");
+}
+
+// Lists overtaken on the way stay ignored: around an acknowledgement, and with a
+// newer one or a long silence between them.
+TEST_F(Members_, OvertakenListsAreNotTakenForAFreshStart) {
+    Start();
+    Queries();
+    const Bytes old = Members(3, {{2, 0, 2}});
+    Take(Members(4, {{1, 0, 1}, {2, 0, 2}}));
+    // One before the acknowledgement of a newer list has gone out, one after it.
+    tp.in.push_back(Members(5, {{1, 0, 1}, {2, 0, 2}, {3, 0, 3}}));
+    tp.in.push_back(old);
+    EXPECT_EQ(Poll(), V{Query(5)});
+    EXPECT_EQ(Take(old), V{});
+    // One, a query, a newer list, and one again.
+    Poll(30000);
+    Take(Members(6, {{1, 0, 1}, {2, 0, 2}}));
+    EXPECT_EQ(Take(old), V{});
+    // Two queries apart.
+    Poll(60000);
+    EXPECT_EQ(Take(old), V{});
+    EXPECT_EQ(Who(v), "2: 1#1 2#2");
+}
+
+// An id that comes round again at an address is a new stay, not one from before.
+TEST_F(Members_, AnIdThatComesRoundAgainIsNotBefore) {
+    Start();
+    Take(Members(1, {{2, 0, 2}, {3, 0, 3}}));
+    EXPECT_EQ(Events(v), "+3#3b");
+    Take(Members(2, {{2, 0, 2}}));
+    EXPECT_EQ(Events(v), "-3#3:0");
+    Take(Members(3, {{2, 0, 2}, {3, 0, 3}}));
+    EXPECT_EQ(Events(v), "+3#3");
+}
+
+// A list is something heard from the relay, like any other frame of its.
+TEST_F(Members_, AListShowsThatTheRelayIsThere) {
+    Start();
+    for (int i = 1; i <= 60; i++) {
+        clk.now += 500;
+        tp.in.push_back(Members((uint16_t)i, {{2, 0, 2}}));
+        vnet_poll(v);
+        ASSERT_EQ(vnet_status(v, nullptr), VNET_STATUS_READY) << i;
+    }
+}
+
 // Every fault leaves everything as it was, and nothing is read past the end.
 TEST_F(Members_, AMalformedListChangesNothing) {
     const Bytes good = Members(7, {{1, 0, 1}, {2, 0, 2}, {3, VNET_LEFT_BYE, 3}});

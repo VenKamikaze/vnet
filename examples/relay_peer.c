@@ -365,6 +365,18 @@ static void step(peer *p) {
 }
 
 #if defined(__EMSCRIPTEN__)
+/* What a game does in its page's "pagehide" handler (the page's ?bye=1): leave
+ * the room now, so that the others hear it at once. The loop must not use the
+ * context afterwards. */
+static peer *the_peer;
+
+EMSCRIPTEN_KEEPALIVE void relay_peer_bye(void) {
+    if (!the_peer || the_peer->over) return;
+    the_peer->over = 1;
+    vnet_destroy(the_peer->v);
+    the_peer->v = NULL;
+}
+
 static void loop(void *arg) {
     peer *p = arg;
     step(p);
@@ -481,6 +493,7 @@ int main(int argc, char **argv) {
     p.t0 = vnet_time(p.v);
 
 #if defined(__EMSCRIPTEN__)
+    the_peer = &p;
     emscripten_set_main_loop_arg(loop, &p, 0, 1);
 #else
     while (!p.over) {

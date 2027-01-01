@@ -23,6 +23,8 @@ typedef struct vnet_members_state {
     int quiet;           // MEMBERS_SENDS of them: asking slowly
     int ack_due;         // a list has come that wants its acknowledgement
     uint64_t next_send;  // of the next query
+    uint32_t timed;      // queries sent when due, acknowledgements left out
+    uint32_t old_at;     // `timed` when a list older than `rev` last came; 0 = none since
     uint8_t self;        // this context's address, from the lists' checks
 
     // Ids by address; 0 = nobody.

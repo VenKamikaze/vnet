@@ -206,15 +206,40 @@ while (vnet_next_member_event(v, &e)) {
 |---|---|
 | `VNET_LEFT_BYE` | it left the room (`vnet_destroy()`) |
 | `VNET_LEFT_CLOSED` | its connection closed: a closed or crashed page |
-| `VNET_LEFT_TIMED_OUT` | the relay heard nothing from it for 15 s |
+| `VNET_LEFT_TIMED_OUT` | the relay gave it up: nothing was heard from it, or it stopped taking what was sent to it |
 | `VNET_LEFT_UNKNOWN` | too many came and went since you last looked to tell |
 
 For a lobby, `vnet_members(v, out, cap)` returns how many are in the room, this player included, and writes up to `cap` of them, by address. It returns `VNET_EAGAIN` while that is not known yet, and `VNET_ENOTSUP` if it never will be as things stand: no relay backend, `members` off, or the relay has not answered (it is too old, or its answers are being lost; vnet goes on asking every 30 s). The game then falls back on its own timeouts, as before.
 
-Keep your own timeouts in any case. A closed tab is reported within about a second, but a pulled cable, lost Wi-Fi or a killed native program still takes the relay's 15 s, because that is all the relay has to go by.
+Keep your own timeouts in any case. A closed tab or a crashed page is reported within about a second. Where nothing tells the relay, it has only silence to go by:
+
+- a pulled cable, lost Wi-Fi or a killed native program takes up to about 15 s (over WebSocket sometimes less, if the room is sending a lot);
+- a silent WebTransport member takes 15 to 20 s, because QUIC counts its 15 s from the last exchange or keep-alive;
+- **closing or killing the whole browser** sends nothing over WebTransport, so the others hear `VNET_LEFT_TIMED_OUT` only after about 18 to 20 s. Closing one tab is not the same thing.
+
+### Leave when the page goes
+
+A browser game should call `vnet_destroy()` from its page's `pagehide` handler, so that the others are told at once that the player left (`VNET_LEFT_BYE`):
+
+```c
+EMSCRIPTEN_KEEPALIVE void game_leave(void) {
+    vnet_destroy(game.net);   /* NULL is allowed */
+    game.net = NULL;          /* the main loop must look at this and use it no more */
+}
+```
+
+```js
+addEventListener('pagehide', () => Module._game_leave());
+addEventListener('pageshow', (e) => { if (e.persisted) Module._game_join_again(); });
+```
+
+What it brought in tests on one machine: a Firefox page reloaded over WebTransport, `CLOSED` after 7.7 s became `BYE` after 0.3 s; Firefox closed as a whole, `TIMED_OUT` after 18.5 s became 0.3 s (one run); a reloaded Chromium page was reported as `BYE` at once. Closing the whole of Chromium was not helped (one run). It is best effort, and your timeouts stay.
+
+`pagehide` also fires, with `event.persisted` true, for a page that the browser keeps and may show again (the back/forward cache). Leave then too: such a page does not run, and its connection is not one to count on. If it is shown again (`pageshow` with `persisted`), create a new context and join again; the player is a new one, with a new id.
 
 What a game has to know:
 
+- **A change of transport looks like a new player.** With `VNET_BACKEND_RELAY_AUTO`, a page that enters over WebTransport and then falls back to WebSocket is seen as `JOINED`, `LEFT`, `JOINED`.
 - **A stay is an address and an id.** A freed address goes to the next player who joins; the id tells them apart. A player who comes back (a reloaded page, say) is a new player, with a new id.
 - **It need not be the old address, nor in that order.** The old connection may close only after the new page is in the room: Firefox over WebTransport took 6 to 9 s to close a reloaded page's connection. You then hear of the new player first, at another address, and of the old one's leaving later.
 - **The notices are the difference** between the room now and what you have been told, so nothing queues up. Somebody who came and went between two looks is not reported, and every `LEFT` there is comes before any `JOINED`. `before` is 1 for those who were already there when you first heard.

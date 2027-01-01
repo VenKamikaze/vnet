@@ -193,9 +193,19 @@ A member that wants to know who is in its room asks the relay (since vnet 0.9.0)
 
 A query counts against the member's ordinary [limits](#limits). Over UDP it is taken like `DATA`: it needs the token, and the list goes to the member's proven address only (a query with a member's token from another address also draws a `PATH_CHALLENGE` there). `/stats` counts the lists sent (`members_sent`). An older relay ignores the query, which is no error.
 
-**Losing a member.** A `LEAVE`, and a WebSocket or QUIC connection that closes (a closed or crashed page), take a member out at once. A silent one (a pulled cable, lost Wi-Fi, a killed native program) is noticed only after the [timeout](#sessions-keepalive-and-timeouts), 15 s, as before; so is a WebTransport connection that QUIC gave up as idle, and it counts as timed out.
+**Losing a member, and what `how` says.**
 
-**The client** asks as soon as it is in the room, again after a second, five times in all, and then every 30 s, reporting that the relay does not support it until there is an answer. It answers each list of a newer revision (16-bit serial numbers) with a query naming it, also when the revision is the one it has (that acknowledgement was lost), and ignores an older one. With a list in hand it still asks every 30 s, so that a change whose every copy was lost does not stay unknown. A list is checked whole before any of it is used: its length, `n` (at most 261), octets 1 to 253, no address twice among those here, `how` at most 3, no id 0, and the client's own address among those here.
+| What happens | When it is taken out | `how` |
+|---|---|---|
+| it sends `LEAVE` | at once | 1, left |
+| its WebSocket or QUIC connection is closed (a closed or crashed page) | at once | 2, closed |
+| the relay closes the connection for a protocol error (an unusable frame, a bad control frame length, too many streams) | at once | 2, closed |
+| a write to it takes too long (WebSocket, or the WebTransport control stream: 5 s), its control queue overflows (32 frames), or TCP or QUIC gives the connection up | then | 3, timed out |
+| nothing is heard from it: a pulled cable, lost Wi-Fi, a killed program | after the [timeout](#sessions-keepalive-and-timeouts): 15 s, over WebTransport 15 to 20 s (QUIC counts from the last exchange or keep-alive) | 3, timed out |
+
+Over WebTransport a browser that is closed or killed as a whole sends nothing: the member is lost as a silent one is, after about 18 to 20 s.
+
+**The client** asks as soon as it is in the room, again after a second, five times in all, and then every 30 s, reporting that the relay does not support it until there is an answer. It answers each list of a newer revision (16-bit serial numbers) with a query naming it, also when the revision is the one it has (that acknowledgement was lost), and ignores an older one, which was overtaken on the way. Older lists on both sides of one of its 30 s queries are the exception: it has then fallen more than 32768 revisions behind, and takes the list. With a list in hand it still asks every 30 s, so that a change whose every copy was lost does not stay unknown. A list is checked whole before any of it is used: its length, `n` (at most 261), octets 1 to 253, no address twice among those here, `how` at most 3, no id 0, and the client's own address among those here.
 
 ## Sessions, keepalive and timeouts
 

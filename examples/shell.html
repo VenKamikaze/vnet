@@ -6,7 +6,7 @@
 <title>vnet relay_peer</title>
 </head>
 <body>
-<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX&amp;direct=1&amp;list=GAME&amp;info=TEXT&amp;maxplayers=N&amp;members=1&amp;leaveafter=MS</pre>
+<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX&amp;direct=1&amp;list=GAME&amp;info=TEXT&amp;maxplayers=N&amp;members=1&amp;leaveafter=MS&amp;bye=1</pre>
 <script>
 // Arguments come from the page URL so that a test (or a person) can aim the
 // same wasm file at any relay and room.
@@ -57,6 +57,9 @@ var Module = {
   print: function (t) { window.vnetLog.push(t); document.getElementById('log').textContent += '\n' + t; },
   printErr: function (t) { window.vnetLog.push('ERR ' + t); }
 };
+// ?bye=1: leave the room when the page goes (a reload, a closed tab), as a game
+// should: see "Who is in the room" in doco/integration.md.
+if (q.get('bye')) window.addEventListener('pagehide', function () { if (Module._relay_peer_bye) Module._relay_peer_bye(); });
 </script>
 {{{ SCRIPT }}}
 </body>
