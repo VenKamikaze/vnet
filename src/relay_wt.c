@@ -150,7 +150,7 @@ int vnet__relay_wt_make(vnet *v, const char *url, const char *cert_sha256, const
 // wake_arg whenever a frame is queued or the state changes, never after the
 // session was closed with vnet_wt_close.
 EM_JS_DEPS(vnet_wt_deps, "$getWasmTableEntry")
-EM_JS(int, vnet_wt_open, (const char *url, const uint8_t *hash, int hashlen, int inbox_frames, int max_frame, int ctl_max, int ctl_frames, int wake_fn, int wake_arg, int hwm), {
+EM_JS(int, vnet_wt_open, (const char *url, const uint8_t *hash, int hashlen, int inbox_frames, int max_frame, int ctl_max, int ctl_frames, int wake_fn, int wake_arg, int hwm, int members_type, int members_max), {
   var T = Module.vnetWT || (Module.vnetWT = { next: 1, s: {} });
   // Queue a frame for C. Datagrams: dropped when the queue is full or the
   // frame is not acceptable. Control frames: never dropped; too many waiting
@@ -159,6 +159,13 @@ EM_JS(int, vnet_wt_open, (const char *url, const uint8_t *hash, int hashlen, int
     T.enqueue = function (s, control, u8) {
       if (u8.length === 0 || u8.length > s.maxFrame) { s.drops++; return; }
       if (control) {
+        // A MEMBERS list says everything: the newest takes the place of one
+        // that is still waiting, so that a page that is not polled collects none.
+        if (u8[0] === s.membersType) {
+          for (var i = 0; i < s.qc.length; i++) {
+            if (s.qc[i][0] === s.membersType) { s.qc[i] = u8; s.wake(); return; }
+          }
+        }
         if (s.qc.length >= s.ctlFrames) { if (s.state !== 3) { s.state = 2; s.reason = "control queue overflow"; s.wake(); } return; }
         s.qc.push(u8);
       } else {
@@ -173,7 +180,7 @@ EM_JS(int, vnet_wt_open, (const char *url, const uint8_t *hash, int hashlen, int
   if (hashlen === 32) {
     opts.serverCertificateHashes = [{ algorithm: "sha-256", value: HEAPU8.slice(hash, hash + 32) }];
   }
-  var s = { id: T.next++, state: 0, q: [], qc: [], inbox: inbox_frames, maxFrame: max_frame, ctlFrames: ctl_frames,
+  var s = { id: T.next++, state: 0, q: [], qc: [], inbox: inbox_frames, maxFrame: max_frame, ctlFrames: ctl_frames, membersType: members_type,
             maxdg: 0, dgT: [], dgK: [], dgTurn: 0, dgTT: [], dgTB: 1, dgPing: null, dgPingOut: false, ctlInFlight: 0, wt: null, dw: null, cw: null, drops: 0, reason: "" };
   // Tell C there is something to poll for. Not once the session is closed or
   // gone (T.s no longer has it): C may have freed what the hook points at.
@@ -211,12 +218,16 @@ EM_JS(int, vnet_wt_open, (const char *url, const uint8_t *hash, int hashlen, int
         acc = joined;
         while (acc.length >= 2) {
           var n = (acc[0] << 8) | acc[1];
-          if (n === 0 || n > ctl_max) { fail("bad control frame length " + n); return; }
+          // Longer than ctl_max only for a MEMBERS list, which its type byte says.
+          if (n === 0 || n > members_max || (n > ctl_max && acc.length > 2 && acc[2] !== members_type)) {
+            fail("bad control frame length " + n);
+            return;
+          }
           if (acc.length < 2 + n) break;
           T.enqueue(s, true, acc.slice(2, 2 + n));
           acc = acc.subarray(2 + n);
         }
-        if (acc.length > 2 + ctl_max) { fail("control stream overrun"); return; }
+        if (acc.length > 2 + members_max) { fail("control stream overrun"); return; }
         pump();
       }, function (e) { fail(e); });
     })();
@@ -322,7 +333,16 @@ EM_JS(void, vnet_wt_close, (int id), {
   if (!s) return;
   s.state = 3;
   delete T.s[id];
-  try { s.wt.close({ closeCode: 0, reason: "" }); } catch (e) {}
+  var close = function () { try { s.wt.close({ closeCode: 0, reason: "" }); } catch (e) {} };
+  // A control frame that was just written (the LEAVE) is lost if the session
+  // closes under it (Firefox, more often than not, also if closed as soon as
+  // the stream has taken it): close a moment after that, or after 500 ms if it
+  // does not.
+  if (s.ctlInFlight > 0 && s.cw) {
+    var later = function () { setTimeout(close, 100); };
+    try { s.cw.close().then(later, close); } catch (e) { close(); }
+    setTimeout(close, 500);
+  } else close();
   // A MessageChannel port with a listener stays alive, with everything its
   // closure holds (s, the session, its writers), until it is closed.
   try { if (s.dgPing) s.dgPing.close(); } catch (e) {}
@@ -428,7 +448,8 @@ int vnet__relay_wt_make(vnet *v, const char *url, const char *cert_sha256, const
     t->v = v;
     snprintf(t->url, sizeof t->url, "%s", url);
     t->id = vnet_wt_open(url, hash, hashlen, JS_INBOX_FRAMES, RELAY_MAX_FRAME, RELAY_WT_CTL_MAX, JS_CONTROL_FRAMES,
-                         v->wake ? (int)(uintptr_t)&wt_wake : 0, (int)(uintptr_t)t, JS_DATAGRAM_HWM);
+                         v->wake ? (int)(uintptr_t)&wt_wake : 0, (int)(uintptr_t)t, JS_DATAGRAM_HWM,
+                         RELAY_T_MEMBERS, RELAY_MEMBERS_LEN_MAX);
     if (t->id <= 0) {
         free(t);
         return VNET_ENOTSUP;  // no WebTransport in this browser or page

@@ -47,6 +47,14 @@
  *                          "LISTING <state> refused=<bits>" is printed when the
  *                          state changes.
  *
+ * Who is in the room (a relay of vnet 0.9.0 or newer):
+ *   --members              print the notices, "JOINED 10.0.0.N id=I before=0|1" and
+ *                          "LEFT 10.0.0.N id=I why=bye|closed|timeout|unknown", and
+ *                          "MEMBERS <count>" (or "MEMBERS unsupported") when that
+ *                          changes. The program then stays in the room, printing
+ *                          them, until --timeout is over, also after its RESULT.
+ *   --leave-after MS       leave the room (vnet_destroy) MS after entering it
+ *
  * After entering the room it prints "ROOM <code> <virtual address>". The guest
  * sends HELLO to "room-host:5000" until the host answers WELCOME; then each
  * side sends N numbered datagrams of varying length and content to the other
@@ -99,6 +107,10 @@ typedef struct peer {
     uint64_t direct_by; /* when to stop waiting for the direct path */
     char error[160];
     int listing, listing_refused; /* as last printed */
+    int members;                  /* --members */
+    int member_count;             /* as last printed; 0 = nothing yet */
+    uint64_t leave_after, entered_at;
+    int over;                     /* nothing more to do */
 } peer;
 
 #define MAX_COUNT 100000
@@ -231,10 +243,28 @@ static void on_message(peer *p, const uint8_t *m, size_t n, const vnet_addr *fro
     }
 }
 
-/* One iteration of the program: call it once per frame. */
-static void step(peer *p) {
-    if (p->done) return;
-    vnet_poll(p->v);
+/* --members: what has changed in the room. */
+static void print_members(peer *p) {
+    static const char *const why[] = {"unknown", "bye", "closed", "timeout"};
+    vnet_member_event e;
+    while (vnet_next_member_event(p->v, &e)) {
+        char addr[40];
+        vnet_addr_to_string(&e.member.addr, addr, sizeof addr);
+        *strrchr(addr, ':') = 0; /* the port of a member's address is 0 */
+        if (e.type == VNET_MEMBER_JOINED) printf("JOINED %s id=%u before=%d\n", addr, (unsigned)e.member.id, e.before);
+        else printf("LEFT %s id=%u why=%s\n", addr, (unsigned)e.member.id, why[e.why]);
+    }
+    int n = vnet_members(p->v, NULL, 0);
+    if (n != p->member_count && n != VNET_EAGAIN) {
+        p->member_count = n;
+        if (n < 0) printf("MEMBERS unsupported\n");
+        else printf("MEMBERS %d\n", n);
+    }
+    fflush(stdout);
+}
+
+/* The two players' exchange. */
+static void exchange(peer *p) {
     uint64_t now = vnet_time(p->v);
     if (now - p->t0 > p->timeout_ms) {
         finish(p, 0, "timeout");
@@ -261,6 +291,7 @@ static void step(peer *p) {
 
     if (!p->entered) {
         p->entered = 1;
+        p->entered_at = now;
         snprintf(p->room, sizeof p->room, "%s", st.room);
         char self[40];
         vnet_addr_to_string(&st.self, self, sizeof self);
@@ -313,11 +344,43 @@ static void step(peer *p) {
     }
 }
 
+/* One iteration of the program: call it once per frame. */
+static void step(peer *p) {
+    if (p->over) return;
+    vnet_poll(p->v);
+    if (p->members) print_members(p);
+    uint64_t now = vnet_time(p->v);
+    if (p->leave_after && p->entered && now - p->entered_at >= p->leave_after) {
+        printf("LEAVING\n");
+        fflush(stdout);
+        vnet_destroy(p->v);
+        p->v = NULL;
+        p->over = 1;
+        return;
+    }
+    if (!p->done) exchange(p);
+    /* With --members it stays in the room, to print what happens in it. */
+    if (p->done && (!p->members || now - p->t0 > p->timeout_ms || vnet_status(p->v, NULL) == VNET_STATUS_FAILED))
+        p->over = 1;
+}
+
 #if defined(__EMSCRIPTEN__)
+/* What a game does in its page's "pagehide" handler (the page's ?bye=1): leave
+ * the room now, so that the others hear it at once. The loop must not use the
+ * context afterwards. */
+static peer *the_peer;
+
+EMSCRIPTEN_KEEPALIVE void relay_peer_bye(void) {
+    if (!the_peer || the_peer->over) return;
+    the_peer->over = 1;
+    vnet_destroy(the_peer->v);
+    the_peer->v = NULL;
+}
+
 static void loop(void *arg) {
     peer *p = arg;
     step(p);
-    if (p->done) emscripten_cancel_main_loop();
+    if (p->over) emscripten_cancel_main_loop();
 }
 #else
 static void sleep_ms(void) {
@@ -361,13 +424,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--info") && val) listing.info = argv[++i];
         else if (!strcmp(a, "--join-url") && val) listing.join_url = argv[++i];
         else if (!strcmp(a, "--max-players") && val) listing.max_players = atoi(argv[++i]);
+        else if (!strcmp(a, "--members")) p.members = 1;
+        else if (!strcmp(a, "--leave-after") && val) p.leave_after = (uint64_t)atoll(argv[++i]);
         else if (!strcmp(a, "--direct")) p.direct = 1;
         else if (!strcmp(a, "--verbose")) verbose = 1;
         else {
             fprintf(stderr,
                     "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--relay-udp HOST:PORT] [--room CODE] [--count N] [--port P] [--timeout MS]\n"
                     "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n"
-                    "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL]\n",
+                    "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL] [--members] [--leave-after MS]\n",
                     argv[0]);
             return 2;
         }
@@ -407,6 +472,7 @@ int main(int argc, char **argv) {
         cfg.ice_servers = &ice;
         cfg.ice_server_count = strcmp(stun, "none") != 0;
     }
+    cfg.members = p.members;
     if (verbose) cfg.log = log_line;
     cfg.room = room;
     if (!room) cfg.listing = &listing;  /* only the creator describes a room; unlisted unless --list */
@@ -427,12 +493,13 @@ int main(int argc, char **argv) {
     p.t0 = vnet_time(p.v);
 
 #if defined(__EMSCRIPTEN__)
+    the_peer = &p;
     emscripten_set_main_loop_arg(loop, &p, 0, 1);
 #else
-    while (!p.done) {
+    while (!p.over) {
         step(&p);
         /* Sleep until a frame arrives (or 2 ms: the program has timers of its own). */
-        if (!p.done && vnet_wait(p.v, 2) == VNET_ENOTSUP) sleep_ms();
+        if (!p.over && vnet_wait(p.v, 2) == VNET_ENOTSUP) sleep_ms();
     }
 #endif
     vnet_destroy(p.v);

@@ -175,11 +175,80 @@ While the two players still exchange datagrams, vnet tries again by itself: 2 s 
 
 **Keep polling.** A player whose game does not call `vnet_poll()` for over a second (a level loads, a debugger) looks dead to the others: they send through the relay meanwhile and return to the direct path about half a second after the game goes on; after 15 s they give the path up, and it is set up again later. A page in the background gets no animation frames, so with a main loop driven by those alone the same happens. With the wake callback ([above](#hidden-browser-tabs)) every ping wakes the page and the path stays in use. vnet does not take its own standstill for silence of the others. The price: a page that polls only about once a second needs several seconds, not one, to notice that a path has gone silent, and what it sends until then is lost.
 
-**A player who has left can linger.** The relay does not say when a member leaves. One who leaves the room with a modified client, but keeps its direct path to you, can still pass for the player who gets its address next, and receive what you send to that player, for a few short stretches. Each ends at about the new player's next datagram, but they can come much later, and if the new player sends you nothing there is no end to it. A game that cares should put its own session id or authentication inside its datagrams.
+**A player who has left can linger.** The direct paths are not told who has left (the game can be, [below](#who-is-in-the-room)). One who leaves the room with a modified client, but keeps its direct path to you, can still pass for the player who gets its address next, and receive what you send to that player, for a few short stretches. Each ends at about the new player's next datagram, but they can come much later, and if the new player sends you nothing there is no end to it. A game that cares should put its own session id or authentication inside its datagrams.
 
 For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up`, `direct_failed` and `direct_down`. `VNET_IMPAIR` applies to direct datagrams too. Native builds accept `VNET_DIRECT_AUTO` and stay on the relay, so one config serves every build; a backend without a relay refuses it (`VNET_EINVAL`).
 
 The relay's operator can forbid direct paths ([`-direct=off`](../relay/README.md#direct-paths-webrtc)); the game then simply stays on the relay.
+
+## Who is in the room
+
+Since 0.9.0, on a relay of 0.9.0 or newer, a game can be told who is in its room and when somebody comes, leaves or is lost, instead of working it out from silence. It asks for it:
+
+```c
+cfg.members = 1;                       /* at vnet_create(); relay backends */
+```
+
+and drains the notices each frame, after `vnet_poll()`:
+
+```c
+vnet_member_event e;
+vnet_poll(v);
+while (vnet_next_member_event(v, &e)) {
+    if (e.type == VNET_MEMBER_JOINED)
+        player_joined(e.member.addr, e.member.id, e.before);
+    else                               /* VNET_MEMBER_LEFT */
+        player_left(e.member.addr, e.member.id, e.why);
+}
+```
+
+| `why` | meaning |
+|---|---|
+| `VNET_LEFT_BYE` | it left the room (`vnet_destroy()`) |
+| `VNET_LEFT_CLOSED` | its connection closed: a closed or crashed page |
+| `VNET_LEFT_TIMED_OUT` | the relay gave it up: nothing was heard from it, or it stopped taking what was sent to it |
+| `VNET_LEFT_UNKNOWN` | too many came and went since you last looked to tell |
+
+For a lobby, `vnet_members(v, out, cap)` returns how many are in the room, this player included, and writes up to `cap` of them, by address. It returns `VNET_EAGAIN` while that is not known yet, and `VNET_ENOTSUP` if it never will be as things stand: no relay backend, `members` off, or the relay has not answered (it is too old, or its answers are being lost; vnet goes on asking every 30 s). The game then falls back on its own timeouts, as before.
+
+Keep your own timeouts in any case. A closed tab or a crashed page is reported within about a second. Where nothing tells the relay, it has only silence to go by:
+
+- a pulled cable, lost Wi-Fi or a killed native program takes up to about 15 s (over WebSocket sometimes less, if the room is sending a lot);
+- a silent WebTransport member takes 15 to 20 s, because QUIC counts its 15 s from the last exchange or keep-alive;
+- **closing or killing the whole browser** sends nothing over WebTransport, so the others hear `VNET_LEFT_TIMED_OUT` only after about 18 to 20 s. Closing one tab is not the same thing.
+
+### Leave when the page goes
+
+A browser game should call `vnet_destroy()` from its page's `pagehide` handler, so that the others are told at once that the player left (`VNET_LEFT_BYE`):
+
+```c
+EMSCRIPTEN_KEEPALIVE void game_leave(void) {
+    vnet_destroy(game.net);   /* NULL is allowed */
+    game.net = NULL;          /* the main loop must look at this and use it no more */
+}
+```
+
+```js
+// (the page can go before the game has loaded)
+addEventListener('pagehide', () => { if (Module._game_leave) Module._game_leave(); });
+addEventListener('pageshow', (e) => { if (e.persisted) Module._game_join_again(); });
+```
+
+What it brought in tests on one machine: a Firefox page reloaded over WebTransport, `CLOSED` after 7.7 s became `BYE` after 0.3 s; Firefox closed as a whole, `TIMED_OUT` after 18.5 s became 0.3 s (one run); a reloaded Chromium page was reported as `BYE` at once. Closing the whole of Chromium was not helped (one run). When a page is reloaded or left for another, Firefox has closed a WebSocket before `pagehide` runs, so there the others hear `CLOSED`, at once; closing the tab gives `BYE`. It is best effort, and your timeouts stay.
+
+`pagehide` also fires, with `event.persisted` true, for a page that the browser keeps and may show again (the back/forward cache). Leave then too: such a page does not run, and its connection is not one to count on. If it is shown again (`pageshow` with `persisted`), create a new context and join again; the player is a new one, with a new id.
+
+What a game has to know:
+
+- **A change of transport looks like a new player.** With `VNET_BACKEND_RELAY_AUTO`, a page that enters over WebTransport and then falls back to WebSocket is seen as `JOINED`, `LEFT`, `JOINED`.
+- **A stay is an address and an id.** A freed address goes to the next player who joins; the id tells them apart. A player who comes back (a reloaded page, say) is a new player, with a new id.
+- **It need not be the old address, nor in that order.** The old connection may close only after the new page is in the room: Firefox over WebTransport took 6 to 9 s to close a reloaded page's connection. You then hear of the new player first, at another address, and of the old one's leaving later.
+- **The notices are the difference** between the room now and what you have been told, so nothing queues up. Somebody who came and went between two looks is not reported, and every `LEFT` there is comes before any `JOINED`. `before` is 1 for those who were already there when you first heard.
+- **A datagram can still arrive shortly after its player's `LEFT`,** and one from a new player before its `JOINED`: notices and datagrams come by different ways.
+- **With direct paths, "lost" is the relay's view.** Two browsers may still hear each other for a while after the relay has lost one of them. That one's own context becomes `FAILED`, so it is out all the same.
+- **The host is `10.0.0.1`.** Its `LEFT` means the match has no host any more.
+- **Nothing else is learned** about a member: the address in the room, the id and how it left. No IP addresses, no names.
+- After `FAILED`, nothing is known: `VNET_EAGAIN` and no notices. `vnet_status()` has the reason.
 
 ## Showing your room on the relay's page
 
@@ -257,7 +326,7 @@ The relay checks only the form of the link and its site; the parameters are pass
 
 ## Vendoring without CMake
 
-For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 16 C files and one header with no dependencies:
+For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 17 C files and one header with no dependencies:
 
 - Add **all** of `src/*.c` to your build. Include paths: `-Ivnet/include -Ivnet/src`. Language: C11. (The browser-only files, `relay_ws.c`, `relay_wt.c` and `direct_rtc.c`, compile to `VNET_ENOTSUP` stubs natively, and `relay_udp.c` and `udp.c` to stubs under Emscripten, so the list does not change per platform.)
 - POSIX: define `_POSIX_C_SOURCE=200809L` for those files (`_DARWIN_C_SOURCE` on macOS). Windows: link `ws2_32` and define `_WIN32_WINNT=0x0601` and `WIN32_LEAN_AND_MEAN` for them. Emscripten: link `-lwebsocket.js` (no ports are needed).
@@ -271,6 +340,6 @@ A `pkg-config` file and a single-file amalgamation are not provided.
 
 - From **0.3.0** on, 0.x releases are **additive only**: new functions, error codes, backends and config/status/impairment fields. New fields go at the **end** of `vnet_config`, `vnet_impair`, `vnet_status_info` and `vnet_stats` (`tx_dropped` is the first addition to the last), so code written for an older version, with its structs zeroed or `vnet_config_init`ed, keeps its meaning **when rebuilt**. Nothing is removed, renamed or reinterpreted. This is *source* compatibility, not binary: vnet is a static library whose structs grow (an old object file would hand a new `vnet_create()` a config that is too short, and a `vnet_status()` a struct that is too small), so rebuild your code against the header of the vnet you link, and never mix a new library with objects built against an old header. Relay protocol version 1 is frozen (see [Versioning](relay-protocol.md#versioning)).
 - **1.0** comes after Bit Riot's native and browser netplay (briefs 07 and 12) have consumed the API.
-- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.8.0`) and bump it on purpose.
+- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.9.0`) and bump it on purpose.
 - A shared-library build, if one is ever offered, would add a `size` field to `vnet_status_info` first; as a static library it needs none.
-- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`), 0.7.0 the room list (adds `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`), 0.8.0 the relay's STUN server, for direct paths between subnets of one site (no API change).
+- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`), 0.7.0 the room list (adds `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`), 0.8.0 the relay's STUN server, for direct paths between subnets of one site (no API change), 0.9.0 join and leave notices (adds `vnet_config.members`, `vnet_members()`, `vnet_next_member_event()`).

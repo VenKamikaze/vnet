@@ -82,7 +82,7 @@ extern "C" {
 #endif
 
 #define VNET_VERSION_MAJOR 0
-#define VNET_VERSION_MINOR 8
+#define VNET_VERSION_MINOR 9
 #define VNET_VERSION_PATCH 0
 
 /* The version of the library that is linked in, e.g. "0.4.0": for logs and bug
@@ -570,6 +570,12 @@ typedef struct vnet_config {
                                      to join or a backend that is not a relay is
                                      VNET_EINVAL. It and its strings need to live
                                      only during vnet_create() */
+
+    /* Added in 0.9.0 (again at the end). */
+    int members;                  /* relay backends: 1 = ask the relay who is in
+                                     the room, for vnet_members() and
+                                     vnet_next_member_event(); 0 (the default) =
+                                     do not ask. Ignored by other backends */
 } vnet_config;
 
 /* Set `cfg` to defaults (equivalent to zeroing it). */
@@ -895,6 +901,74 @@ typedef struct vnet_stats {
 
 /* Copy the counters out. A NULL `v` gives zeros. */
 void vnet_get_stats(const vnet *v, vnet_stats *out);
+
+/* ------------------------------------------------------------------ */
+/* Who is in the room                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A relay knows who is in a room, and a context with vnet_config.members set is
+ * told (see "Who is in the room" in doco/integration.md). A member that leaves,
+ * or whose connection is closed (a closed tab, a crashed page), is known to the
+ * others at once. One of which nothing is heard any more is known only when the
+ * relay gives it up: a pulled cable, lost Wi-Fi, a killed program, and over
+ * WebTransport also a whole browser that is closed or killed. That takes up to
+ * about 15 s, over WebTransport 15 to 20 s.
+ *
+ * A browser game should call vnet_destroy() from its page's "pagehide" handler:
+ * see doco/integration.md.
+ */
+#define VNET_MEMBER_JOINED 1
+#define VNET_MEMBER_LEFT   2
+
+/* why, with VNET_MEMBER_LEFT */
+#define VNET_LEFT_UNKNOWN   0 /* too many came and went to tell */
+#define VNET_LEFT_BYE       1 /* it left the room */
+#define VNET_LEFT_CLOSED    2 /* its connection closed: a closed or crashed page */
+#define VNET_LEFT_TIMED_OUT 3 /* the relay gave it up: it heard nothing from it, or
+                                 it stopped taking what was sent to it */
+
+typedef struct vnet_member {
+    vnet_addr addr;           /* 10.0.0.N, port 0 */
+    uint32_t id;              /* with addr: this stay in the room. The same
+                                 address with another id is another player. The
+                                 relay counts ids up from 1 in each room, and
+                                 they wrap after 65535 */
+} vnet_member;
+
+typedef struct vnet_member_event {
+    int type;                 /* VNET_MEMBER_* */
+    vnet_member member;
+    int why;                  /* LEFT: VNET_LEFT_*; else 0 */
+    int before;               /* JOINED: 1 = was in the room when this context
+                                 first learnt who is; else 0 */
+} vnet_member_event;
+
+/*
+ * How many are in the room, this context included. Writes up to `cap` of them
+ * to `out` (which may be NULL if `cap` is 0), in order of address; id and
+ * address of each. As of the last vnet_poll().
+ *   VNET_EAGAIN   not known (yet): not in a room, no list has arrived, or the
+ *                 session has failed
+ *   VNET_ENOTSUP  not a relay backend, vnet_config.members is off, or the relay
+ *                 does not answer (a relay older than 0.9.0). The asking goes
+ *                 on, so a late answer still counts
+ *   VNET_EINVAL   v is NULL, cap < 0, or out is NULL with cap > 0
+ */
+int vnet_members(vnet *v, vnet_member *out, int cap);
+
+/*
+ * The next notice: returns 1 and fills `out`, or 0 (also for a NULL argument,
+ * without vnet_config.members, and once the session has failed). This context
+ * is never in one. Drain it each frame after vnet_poll():
+ *   while (vnet_next_member_event(v, &e)) { ... }
+ * A notice is the difference between the newest list and what you have been
+ * told, so nothing queues up and nothing can overflow. Every LEFT there is comes
+ * before any JOINED, so at one address with a new id you get LEFT for the old one
+ * and then JOINED for the new; somebody who came and went between two calls is
+ * not reported.
+ */
+int vnet_next_member_event(vnet *v, vnet_member_event *out);
 
 /* ------------------------------------------------------------------ */
 /* Loopback network                                                    */

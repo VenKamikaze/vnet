@@ -169,3 +169,33 @@ TEST_F(InboxCore, ControlFramesPilingUpMeansTheTransportFails) {
     EXPECT_EQ(vnet_status(v, &st), VNET_STATUS_FAILED);
     EXPECT_EQ(st.error, VNET_ECLOSED);
 }
+
+// A MEMBERS list is longer than any other control frame. Only the newest one
+// waits, so a page that is not polled cannot run out of room for them.
+TEST(RelayInbox, TheNewestMembersListWaitsInAPlaceOfItsOwn) {
+    relay_inbox *q = relay_inbox_create(1, 2);
+    Bytes list(RELAY_MEMBERS_LEN_MAX, 7);
+    list[0] = RELAY_T_MEMBERS;
+    for (int i = 0; i < 200; i++) {
+        list[1] = (uint8_t)i;
+        EXPECT_EQ(relay_inbox_push(q, list.data(), list.size()), RELAY_INBOX_CONTROL) << i;
+    }
+    Bytes ka = B({RELAY_T_KEEPALIVE}), data = Data(1);
+    EXPECT_EQ(relay_inbox_push(q, data.data(), data.size()), RELAY_INBOX_DATA);
+    EXPECT_EQ(relay_inbox_push(q, ka.data(), ka.size()), RELAY_INBOX_CONTROL);
+    EXPECT_EQ(relay_inbox_push(q, ka.data(), ka.size()), RELAY_INBOX_CONTROL) << "the control ring is all theirs";
+    uint8_t buf[RELAY_MAX_FRAME];
+    for (int i = 0; i < 2; i++) ASSERT_EQ(relay_inbox_pop(q, buf, sizeof buf), 1);
+    ASSERT_EQ(relay_inbox_pop(q, buf, sizeof buf), (int)RELAY_MEMBERS_LEN_MAX);
+    EXPECT_EQ(buf[1], 199) << "the newest";
+    ASSERT_EQ(relay_inbox_pop(q, buf, sizeof buf), (int)data.size()) << "before the datagrams";
+    EXPECT_EQ(relay_inbox_pop(q, buf, sizeof buf), VNET_EAGAIN);
+    // Too long is no vnet frame; other control frames stay at their limit.
+    Bytes over(RELAY_MEMBERS_LEN_MAX + 1, 0);
+    over[0] = RELAY_T_MEMBERS;
+    EXPECT_EQ(relay_inbox_push(q, over.data(), over.size()), RELAY_INBOX_DROPPED);
+    Bytes other(RELAY_WT_CTL_MAX + 1, 0);
+    other[0] = RELAY_T_ERROR;
+    EXPECT_EQ(relay_inbox_push(q, other.data(), other.size()), RELAY_INBOX_DROPPED);
+    relay_inbox_destroy(q);
+}

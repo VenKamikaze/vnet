@@ -12,12 +12,15 @@
 # loopback, and tests/browser/rooms_browser.test.js (the room list and its Join
 # link), which also runs the relay and the client of v0.5.0 and of v0.6.0 against
 # the new ones (and a v0.6.0 page on a direct path to a new one). The direct-path
-# test runs the relay and the direct_probe page of 0.7.0 against the new ones.
+# test runs the relay and the direct_probe page of 0.7.0 against the new ones,
+# and tests/browser/members_browser.test.js (join and leave notices), which also
+# runs the relays and clients of v0.5.0, v0.6.0, 0.7.0 and 0.8.0 against the new
+# ones, and the pages of v0.6.0 and 0.8.0.
 # Tags and commits that this clone does not have are fetched.
 # The direct-path test also has a member built from the tag v0.5.0, which knows
 # nothing about direct paths.
 #
-# The room list and the direct-path tests are then repeated with Firefox: in two Firefox pages, and
+# The room list, the notices and the direct-path tests are then repeated with Firefox: in two Firefox pages, and
 # between Firefox and Chromium with either of them first (the first page makes
 # the offer). That needs a Firefox: run scripts/setup-firefox.sh once, or set
 # VNET_FIREFOX to the program. Without one these runs are left out with a
@@ -77,6 +80,10 @@ done
 v070=fb0afd829745f3180e7147bd083a8bfde4d7ec82
 echo "== relay and native relay_peer of 0.7.0"
 old_build v0.7.0 "$v070"
+# 0.8.0 likewise: make it v0.8.0 once there is one.
+v080=df48f22a56195c530a2060f980ebeaeaab60e77b
+echo "== relay and native relay_peer of 0.8.0"
+old_build v0.8.0 "$v080"
 echo "== native direct_probe with vnet 0.5.0"
 "${CC:-cc}" -std=c11 -O2 -I "$out/old-v0.5.0/src/include" "$root/examples/direct_probe.c" \
     "$out/old-v0.5.0/build/libvnet.a" -o "$out/old-v0.5.0/direct_probe"
@@ -88,6 +95,10 @@ echo "== wasm direct_probe of 0.7.0"
 emcmake cmake -S "$out/old-v0.7.0/src" -B "$out/old-v0.7.0/wasm" -DCMAKE_BUILD_TYPE=Release \
     -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
 cmake --build "$out/old-v0.7.0/wasm" --target direct_probe -j 4
+echo "== wasm relay_peer of 0.8.0"
+emcmake cmake -S "$out/old-v0.8.0/src" -B "$out/old-v0.8.0/wasm" -DCMAKE_BUILD_TYPE=Release \
+    -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
+cmake --build "$out/old-v0.8.0/wasm" --target relay_peer -j 4
 
 echo "== wasm relay_peer"
 emcmake cmake -S "$root" -B "$out/wasm" -DCMAKE_BUILD_TYPE=Release \
@@ -117,8 +128,16 @@ rooms() {  # rooms BROWSER
         --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --web-dir "$out/wasm" \
         --old "v0.5.0=$out/old-v0.5.0,v0.6.0=$out/old-v0.6.0"
 }
+members() {  # members BROWSER
+    node "$root/tests/browser/members_browser.test.js" --browser "$1" --firefox-bin "$firefox" \
+        --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --web-dir "$out/wasm" \
+        --old "v0.5.0=$out/old-v0.5.0,v0.6.0=$out/old-v0.6.0,v0.7.0=$out/old-v0.7.0,v0.8.0=$out/old-v0.8.0"
+}
 echo "== Chromium: the room list"
 rooms chromium
+
+echo "== Chromium: join and leave notices"
+members chromium
 
 echo "== Chromium: direct peer paths"
 node "$root/tests/browser/direct_browser.test.js" \
@@ -143,6 +162,8 @@ idle=$!
 trap 'kill "$idle" 2>/dev/null || true' EXIT
 echo "== Firefox: the room list"
 rooms firefox
+echo "== Firefox: join and leave notices"
+members firefox
 echo "== Firefox: direct peer paths"
 direct firefox,firefox --skip idle
 echo "== Firefox and Chromium: direct peer paths"

@@ -40,6 +40,8 @@ const (
 	TypeRoomLink = 0x0a
 	// Direct paths (stun.go): a member asks which STUN servers the relay has.
 	TypeStunQuery = 0x0b
+	// Who is in the room (members.go).
+	TypeMembersQuery = 0x0c
 	// Frame types, relay to client.
 	TypePathChallenge = 0x05
 	TypeRetry         = 0x07 // UDP: "prove you receive at this address, then ask again"
@@ -47,6 +49,7 @@ const (
 	TypeError         = 0x82
 	TypeListingAck    = 0x83 // the answer to LISTING, ROOM_INFO and ROOM_LINK
 	TypeStunServers   = 0x84 // the answer to STUN_QUERY
+	TypeMembers       = 0x85 // the room's list: the answer to MEMBERS_QUERY, and sent on changes
 )
 
 // Error reasons carried in ERROR frames.
@@ -75,6 +78,7 @@ const (
 	retryLen     = 1 + 1 + NonceLen + CookieLen // RETRY: type ver nonce cookie
 	challengeLen = 1 + cookieLen                // PATH_CHALLENGE: type cookie
 	responseLen  = 1 + TokenLen + cookieLen     // PATH_RESPONSE: type token cookie (UDP only)
+	udpQueryLen  = 1 + TokenLen + 2             // MEMBERS_QUERY: type token rev
 	udpDataHdr   = 1 + TokenLen + 4 + 2 + 2     // type token addr dport sport
 	wsDataHdr    = 1 + 4 + 2 + 2                // type addr dport sport
 	maxUDPFrame  = udpDataHdr + MaxPayload      // largest valid datagram
