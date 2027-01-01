@@ -75,14 +75,14 @@ function startPeer(relayUdp, room, extraArgs = []) {
   const child = spawn(PEER_BIN, args, { stdio: ['ignore', 'pipe', 'inherit'] });
   const rl = readline.createInterface({ input: child.stdout });
   const peer = { child, code: null, roomLine: null, result: null };
-  peer.exited = new Promise((resolve) => child.on('exit', (c) => resolve(c)));
+  peer.exited = new Promise((resolve) => child.on('close', (c) => resolve(c)));  // not 'exit': all of the output has been read by then
   peer.entered = new Promise((resolve, reject) => {
     rl.on('line', (line) => {
       let m;
       if ((m = /^ROOM (\S+) (\S+) (\S+)/.exec(line))) { peer.code = m[1]; peer.roomLine = line; resolve(peer); }
       if ((m = /^RESULT (.*)/.exec(line))) { peer.result = JSON.parse(m[1]); resolve(peer); }
     });
-    child.on('exit', () => resolve(peer));
+    child.on('close', () => resolve(peer));
   });
   return peer;
 }
