@@ -23,7 +23,7 @@ docker build -t vnet-relay relay/
 docker run --rm -p 7777:7777/udp -p 8080:8080 vnet-relay -v
 ```
 
-On start it prints one line, `LISTEN udp=<addr> http=<addr> stats=<addr> wt=<addr> wt_cert_sha256=<hex>` (the bound addresses, `stats=` and `wt=` empty when off; `wt_cert_sha256=` only with `-dev-cert`; use `-udp 127.0.0.1:0` for a free port), which scripts and tests read.
+On start it prints one line, `LISTEN udp=<addr> http=<addr> stats=<addr> wt=<addr> wt_cert_sha256=<hex> stun=<addr>` (the bound addresses, `stats=`, `wt=` and `stun=` empty when off; `wt_cert_sha256=` only with `-dev-cert`; use `-udp 127.0.0.1:0` for a free port), which scripts and tests read.
 
 Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper case, `-` becomes `_`: `VNET_RELAY_MAX_MEMBERS=4`); the command line wins.
 
@@ -55,6 +55,9 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-max-wt-per-ip` | 128 | QUIC connections per source address, with or without a session. Counted from the moment the Initial packet is accepted; shared by everyone behind one NAT |
 | `-max-pending-wt-per-ip` | 32 | of those, the ones that have not entered a room yet (including connections that never send an HTTP/3 request) |
 | `-wt-queue-bytes` | 65536 | bytes of datagrams queued per WebTransport client before its datagrams are dropped (and at most 512 datagrams) |
+| `-stun` | off | UDP listen address of the relay's own STUN server, e.g. `:3478`; members with direct paths on are told about it. See [direct paths inside your network](#direct-paths-inside-your-network) |
+| `-stun-lan` | none | the relay's addresses on your network, at most two, comma separated: `192.168.1.10` or `192.168.1.10:3478`, `[fd00::10]:3478`. IP addresses only; without a port, the port of `-stun`. Needs `-stun` |
+| `-stun-lan-for` | `private` | who is told them: `private` (players seen under a loopback, link-local or private address: RFC 1918, `fc00::/7`), `all`, or a comma-separated list of prefixes in which `private` may stand too, e.g. `private,2001:db8:1::/48`. Needs `-stun-lan` |
 | `-rooms` | off | serve the [room list](#room-list) on the `-http` listener (`/rooms`, `/rooms.json`); needs `-http` |
 | `-rooms-info` | on | `-rooms-info=false`: show no line of text written by players |
 | `-rooms-link-sites` | none | sites that a room's Join link may lead to, comma separated, e.g. `https://play.example.org,http://localhost:8000` |
@@ -71,6 +74,28 @@ Two browser players who both have direct paths on (`vnet_config.direct`, vnet 0.
 The members set such a path up with messages to each other that the relay forwards like any other `DATA` (destination port 0; [`doco/relay-protocol.md`](../doco/relay-protocol.md#peer-control-messages)). With `-direct=off` (or `VNET_RELAY_DIRECT=off`) the relay drops those and counts them as `direct_blocked` in `/stats`; everyone then stays on the relay, and no game datagram is affected, because nothing can send one to port 0. A member's own port-0 frames, to its own address, still pass.
 
 **The limit of `-direct=off`:** it stops vnet's own signalling. It cannot stop a modified client from sending its address to others inside ordinary game datagrams.
+
+#### Direct paths inside your network
+
+Two PCs in one subnet find each other by themselves. Two in **different subnets of one site** usually do not: a browser does not tell a page its LAN address, and the address a STUN server out on the internet sees is your router's, which many routers do not turn around. A STUN server inside your network sees the LAN address, and the relay can be it. For a relay at home, on `192.168.1.10`, reached as `relay.example.org`:
+
+```sh
+./vnet-relay -wt :4433 -wt-cert fullchain.pem -wt-key privkey.pem \
+    -stun :3478 -stun-lan 192.168.1.10
+```
+
+Keep to port 3478 (443, 5349 and 19302 are fine too): browsers block some others, such as 53 and 5060, and players then do without the relay's server. The relay warns about those when it starts. Allow the port (UDP) to the relay from every subnet with players, and UDP between those subnets. To also serve players outside, forward UDP 3478 on the router as you forward the relay's other ports (without it they use the game's STUN server only, as before). Games and pages need no change (vnet 0.8.0 or later in the page).
+
+Members are told two things: a STUN server under the host name of the relay URL they use, and, if `-stun-lan-for` covers them, the addresses in `-stun-lan`. A player's browser then offers its LAN address to the other players of the room who have direct paths on, so **they learn it**, besides the public one.
+
+- The relay goes by the address it sees a player under. Players at home who use the public name may show up under your **public** address: many routers put it on what they turn around. They are then not told, and get no direct path. Add that address: `-stun-lan-for private,203.0.113.1/32`. If it changes, use `all`, which tells players from the internet the relay's LAN address too. (A router that puts its LAN address, or keeps the player's, needs nothing, and nor does a site whose own DNS gives the relay's LAN address for the name.) To check, open `chrome://webrtc-internals` in a second tab during a game: the servers listed for the connection should include the address from `-stun-lan`.
+- Behind a reverse proxy, use `-trust-forwarded-for`. If the relay cannot tell (a proxy without that header, Docker's port forwarding), everybody looks private and is told the LAN address. Players with public addresses on your own network, as with IPv6, need their prefixes in `-stun-lan-for`.
+- A relay elsewhere (a VPS) sees your public address like any STUN server, so this does not help. Run a STUN server of your own at home (another vnet-relay with `-udp "" -http "" -stun :3478` does) and have the game name it in `vnet_config.ice_servers`.
+- In Docker's default bridge network the STUN server may see Docker's address instead of the player's. Use `--network host`.
+- On a machine with several addresses an answer can leave from another one than was asked, and the browser drops it. Name the address: `-stun 192.168.1.10:3478`.
+- Chrome plans to ask the user before a page may use WebRTC on the local network.
+
+`/stats` has `stun_requests`, `stun_replies`, `stun_refused` (over 20 a second for one address, or 5000 in all) and `stun_malformed`. The server answers STUN Binding requests only; it is no TURN server.
 
 If `/stats` shows `panics` > 0, restart the relay soon: a recovered panic is not guaranteed to have left its state consistent.
 
@@ -229,8 +254,8 @@ Other notes:
 
 ```sh
 cd relay && go vet ./... && go test -race -count=1 ./...
-go test -run XXX -fuzz FuzzHandleUDP -fuzztime 30s .      # the fuzz targets: FuzzHandleUDP, FuzzHandleWS, FuzzHandleWT
+go test -run XXX -fuzz FuzzHandleUDP -fuzztime 30s .      # the fuzz targets: FuzzHandleUDP, FuzzHandleWS, FuzzHandleWT, FuzzSTUN
 scripts/loadtest.sh                                         # from the repo root: 50 rooms x 4 clients x 30 pps
 ```
 
-The hub is transport-agnostic (`hub.go`); the UDP loop is `server.go`, the WebSocket handler `ws.go`, WebTransport `wt.go` (certificates: `certs.go`; `conn.go` is the interface the hub sees a stream transport through). Tests use a fake clock for timeouts and rate limits (no sleeping) and real sockets for interoperability. The WebTransport tests have two layers: `wt_test.go` runs the relay against a fake session (a datagram queue that blocks, a control stream stuck in `Write`, overlapping writes, hostile bytes), `wt_e2e_test.go` uses real QUIC with webtransport-go clients that accept the development certificate by hash.
+The hub is transport-agnostic (`hub.go`); the UDP loop is `server.go`, the WebSocket handler `ws.go`, WebTransport `wt.go`, the STUN server `stun.go` (certificates: `certs.go`; `conn.go` is the interface the hub sees a stream transport through). Tests use a fake clock for timeouts and rate limits (no sleeping) and real sockets for interoperability. The WebTransport tests have two layers: `wt_test.go` runs the relay against a fake session (a datagram queue that blocks, a control stream stuck in `Write`, overlapping writes, hostile bytes), `wt_e2e_test.go` uses real QUIC with webtransport-go clients that accept the development certificate by hash.

@@ -43,14 +43,15 @@ const withTimeout = (p, ms, what) => Promise.race([
 
 // ---- child processes
 
-function startRelay(extraArgs = []) {
-  const child = spawn(RELAY_BIN, ['-udp', '127.0.0.1:0', '-http', '127.0.0.1:0', '-stats', '127.0.0.1:0', ...extraArgs],
+// (bin: another relay than the one under test, such as a released version.)
+function startRelay(extraArgs = [], bin = RELAY_BIN) {
+  const child = spawn(bin, ['-udp', '127.0.0.1:0', '-http', '127.0.0.1:0', '-stats', '127.0.0.1:0', ...extraArgs],
     { stdio: ['ignore', 'pipe', 'inherit'], env: { PATH: process.env.PATH } });
   const rl = readline.createInterface({ input: child.stdout });
   const ready = new Promise((resolve, reject) => {
     rl.on('line', (line) => {
-      const m = /^LISTEN udp=(\S+) http=(\S+) stats=(\S+)(?: wt=(\S*) wt_cert_sha256=(\S*))?/.exec(line);
-      if (m) resolve({ child, udp: m[1], http: m[2], stats: m[3], wt: m[4] || '', certHash: m[5] || '' });
+      const m = /^LISTEN udp=(\S+) http=(\S+) stats=(\S+)(?: wt=(\S*) wt_cert_sha256=(\S*))?(?: stun=(\S*))?/.exec(line);
+      if (m) resolve({ child, udp: m[1], http: m[2], stats: m[3], wt: m[4] || '', certHash: m[5] || '', stun: m[6] || '' });
     });
     child.on('exit', (c) => reject(new Error('relay exited early: ' + c)));
   });
@@ -125,15 +126,18 @@ async function openPeerPage(browser, webOrigin, wsUrl, room, extra = {}, initScr
   await page.goto(`${webOrigin}/relay_peer.html?${q}`);
   return { ctx, page, errors };
 }
-// name: 'chromium' or 'firefox'.
+// name: 'chromium' or 'firefox'. (Without this machine's proxy, if it has one: all
+// servers are on the machine itself, though not always on a loopback address.)
 function launchBrowser(name) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(all|https?|no)_proxy$/i.test(k)));
   const pw = require('playwright');
-  if (name === 'chromium') return pw.chromium.launch();
+  // (VNET_CHROMIUM: another Chromium than Playwright's own.)
+  if (name === 'chromium') return pw.chromium.launch({ env, executablePath: process.env.VNET_CHROMIUM || undefined });
   if (name !== 'firefox') throw new Error('unknown browser: ' + name);
   const bin = arg('firefox-bin', process.env.VNET_FIREFOX || path.join(__dirname, '../../.firefox/firefox/firefox'));
   if (!fs.existsSync(bin)) throw new Error(`no Firefox at ${bin}: run scripts/setup-firefox.sh`);
   // This channel drives an unmodified Firefox (over WebDriver BiDi).
-  return pw.firefox.launch({ channel: 'moz-firefox', executablePath: bin });
+  return pw.firefox.launch({ channel: 'moz-firefox', executablePath: bin, env });
 }
 const pageResult = (p) =>
   withTimeout(p.page.waitForFunction(() => window.vnetResult, null, { timeout: 45000, polling: 20 }).then((h) => h.jsonValue()), 50000, 'the page result');

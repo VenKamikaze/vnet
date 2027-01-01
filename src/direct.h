@@ -72,6 +72,10 @@
 #define DIRECT_CANDIDATE_MAX 400        // longer candidate lines are not sent
 #define DIRECT_MAX_ICE_SERVERS 8
 #define DIRECT_ICE_URL_MAX 255
+// The relay's STUN servers (doco/18-lan-stun.md)
+#define DIRECT_STUN_MAX 3          // entries of a STUN_SERVERS frame
+#define DIRECT_STUN_QUERIES 3      // STUN_QUERY is sent this often without an answer,
+#define DIRECT_STUN_AGAIN_MS 2000u // this long apart
 
 // ---- channel messages: dst_port[2] src_port[2] payload
 // Both ports 0: no datagram. Without payload: the proof, while PROBING. Else a
@@ -144,6 +148,11 @@ void vnet__direct_poll(vnet_direct *d, uint64_t now);
 int vnet__direct_next_due(const vnet_direct *d, uint64_t now, uint64_t *due);
 void vnet__direct_set(vnet_direct *d, int direct, uint64_t now);
 int vnet__direct_path(const vnet_direct *d, uint8_t octet);  // VNET_PATH_*
+// 1: send the relay a STUN_QUERY now (it is counted as sent).
+int vnet__direct_stun_query(vnet_direct *d, uint64_t now);
+// The relay's answer, a whole STUN_SERVERS frame; relay_url is the URL it was
+// reached by, or NULL. A frame with anything wrong in it changes nothing.
+void vnet__direct_stun_servers(vnet_direct *d, const char *relay_url, const uint8_t *p, size_t n, uint64_t now);
 // Test seam: use these connections instead of the browser's. Takes ownership
 // of `rtc` (ops->destroy). Call it before the room is entered.
 void vnet__direct_set_rtc(vnet_direct *d, const direct_rtc_ops *ops, void *rtc);

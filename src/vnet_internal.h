@@ -131,6 +131,9 @@ typedef struct relay_transport_ops {
     // Optional: sleep until a frame may be waiting or timeout_ms has passed
     // (1 / 0 / VNET_E*). NULL: vnet_wait() is VNET_ENOTSUP.
     int (*wait)(void *tp, int timeout_ms);
+    // Optional: the relay's URL as it was given, for the host in it (the relay's
+    // STUN server may be there). NULL: there is no URL.
+    const char *(*url)(void *tp);
 } relay_transport_ops;
 
 // A way to open the transport to fall back to. `arg` is the copy of the bytes

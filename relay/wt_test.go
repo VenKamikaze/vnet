@@ -659,9 +659,8 @@ func TestWTRecoveredPanicLeavesTheHubUsable(t *testing.T) {
 	}
 	host.dg(host.dataFrame(2, 1, 1, []byte("x")))
 	host.waitEnded() // the datagram reader recovered, and the connection was closed
-	if th.h.snapshot().Panics != 1 {
-		t.Fatalf("panics = %d", th.h.snapshot().Panics)
-	}
+	// (It is closed a moment before the panic is counted.)
+	waitFor(t, "the panic to be counted", func() bool { return th.h.snapshot().Panics == 1 })
 	if !lockable(th.h) {
 		t.Fatal("a recovered panic left the hub locked")
 	}
@@ -849,6 +848,7 @@ func FuzzHandleWT(f *testing.F) {
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeListing}, listingBody(1, listListed|listHasInfo|listHasLink, 4, "g")...))...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomInfo}, partBody(1, strings.Repeat("i", 100))...))...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomLink}, partBody(1, "https://a.example/{code}")...))...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeStunQuery})...))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		if len(in) == 0 {
 			return
@@ -901,6 +901,10 @@ func FuzzHandleWT(f *testing.F) {
 				case TypeKeepalive:
 					if len(b)-2 != 1 {
 						t.Fatalf("KEEPALIVE of %d bytes", len(b)-2)
+					}
+				case TypeStunServers:
+					if len(b)-2 != 2 { // this relay has no STUN server
+						t.Fatalf("STUN_SERVERS of %d bytes", len(b)-2)
 					}
 				default:
 					t.Fatalf("unexpected frame type %#x on the control stream", b[2])

@@ -38,12 +38,15 @@ const (
 	TypeListing  = 0x08
 	TypeRoomInfo = 0x09
 	TypeRoomLink = 0x0a
+	// Direct paths (stun.go): a member asks which STUN servers the relay has.
+	TypeStunQuery = 0x0b
 	// Frame types, relay to client.
 	TypePathChallenge = 0x05
 	TypeRetry         = 0x07 // UDP: "prove you receive at this address, then ask again"
 	TypeRoom          = 0x81
 	TypeError         = 0x82
 	TypeListingAck    = 0x83 // the answer to LISTING, ROOM_INFO and ROOM_LINK
+	TypeStunServers   = 0x84 // the answer to STUN_QUERY
 )
 
 // Error reasons carried in ERROR frames.
