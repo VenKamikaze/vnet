@@ -93,6 +93,23 @@ func one(t testing.TB, sent []sentPacket, c *vclient) (uint16, string) {
 	return rev, entries(es)
 }
 
+// joinRoundDone waits until the round for the last join has been dealt with. It
+// comes after the ROOM reply, on the connection's own goroutine, so a WebSocket
+// or WebTransport member can be in the room before it.
+func (th *testHub) joinRoundDone(code string) {
+	th.t.Helper()
+	waitFor(th.t, "the round after a join", func() bool {
+		th.h.mu.Lock()
+		defer th.h.mu.Unlock()
+		for _, rm := range th.h.rooms {
+			if rm.code == code {
+				return !rm.list.due
+			}
+		}
+		return false
+	})
+}
+
 // subscribe sends c's first query and acknowledges the answer.
 func (c *vclient) subscribe() (uint16, string) {
 	c.th.t.Helper()
@@ -683,6 +700,7 @@ func TestMembersWebTransportControlStreamThatStopsTimedOut(t *testing.T) {
 			th := newTestHub(t, func(c *Config) { c.WTWriteTimeout = tc.timeout })
 			host := th.mustCreate(ap("192.0.2.1", 1), 1)
 			c := th.wtClient("192.0.2.2").join(host.room.code)
+			th.joinRoundDone(host.room.code)
 			if _, s := host.subscribe(); s != "1#1 2#2" {
 				t.Fatalf("list: %s", s)
 			}
