@@ -4,7 +4,7 @@
 
 - **Depends on:** 16 (direct paths), 18 (the STUN server in the relay), 19 (built on its branch).
 - **Version:** 0.9.0, together with 19. New API (additive); protocol version 1; no new relay frames, two new peer control messages.
-- **Status:** approved by the user on 1 Jan 2027; in progress.
+- **Status:** implemented, awaiting review (see [Outcome](#outcome)).
 
 ## Why
 
@@ -117,3 +117,58 @@ Packet loss figures, bandwidth, TURN, changing when or how often direct paths ar
 - The three cases of the two-subnet test give the right reason in Chromium (153 and newer) and Firefox.
 - Nothing is sent that was not before unless the game asks for it, except answers to echoes and the reason in a `NOPE`.
 - All seven CI jobs green.
+
+## Outcome
+
+*Written by the implementer, 1 Jan 2027, before review.* Everything under Design, Tests and Docs is there, with the deviations below. Version 0.9.0.
+
+**What landed**
+
+- API in `include/vnet.h` and `src/vnet.c`; the reason read from candidates in `src/whynot.c`; the `NOPE` byte, the reasons and the echoes in `src/direct.c`; a member that is gone is forgotten in `src/relay_client.c`. No relay code changed.
+- `direct_probe --rtt` and `relay_peer --peer-info` print it.
+- Tests: `tests/test_whynot.cpp`, the `PeerInfo` cases in `tests/test_direct.cpp`, two in `tests/test_relay_integration.cpp`, `tests/browser/peer_info_browser.test.js`, and the reasons and round trips in `tests/browser/lan_direct.test.js` with two new cases (`blocked`, `noudp`).
+
+**Released clients.** v0.6.0, v0.7.0 (`fb0afd8`) and 0.8.0 (`df48f22`) do not read a `NOPE`'s body, ignore unknown control types and look at bit 0 of a ping only (read in their code). v0.6.0 and 0.8.0 pages were run against new ones, each side first, in Chromium: they go on as before, with nothing counted as unroutable. The new side shows: both on, `direct`, `NONE`, rtt -1; off there, `REFUSED`, -1; off here, `OFF_HERE`, -1; relay with `-direct=off`, `NO_ANSWER`, -1. The same runs passed in Firefox and in both mixed pairs.
+
+**What the browsers really offer** (the two-subnet test's network)
+
+- Host candidates are `.local` names in Chromium and Firefox; Firefox adds TCP ones, which say nothing.
+- Chromium gives one `srflx` for each distinct address its STUN servers saw, and gave it in every case here, the public player's included, whose `srflx` is its own address.
+- With UDP blocked Chromium did not say "no more candidates" and the attempt ran into its 15 s; Firefox failed after 5 to 11 s.
+
+| Case | A / B, the same in Chromium 159 and 153, Firefox 162 and both mixed pairs |
+|---|---|
+| `without`, `replaces`, `replacespublic` (no STUN server on the site in use) | `SAME_SITE` / `SAME_SITE` |
+| `blocked` (each sees its own site address, nothing passes between the subnets) | `BLOCKED` / `BLOCKED` |
+| `noudp` (no UDP at all for one player) | `NO_STUN_HERE` there / `NO_STUN_THERE` at the other |
+
+**Round trips** (everything on one machine): with 120 ms of added network through the relay, 132 to 151 ms in the browsers and 122 to 123 ms natively; on a direct path with no added delay, 16 to 35 ms, which is the two pages' frames.
+
+**Deviations**
+
+- **A `NOPE` has a third reason, 3 "not now"**, from a member that is on and able: the receiver then keeps what it knew, as §1 asks. Without it such a refusal could not be told from that of an old client.
+- **An address is missed only once the STUN server has had its time:** `NO_STUN_HERE` and `NO_STUN_THERE` need that side to have said "no more", or its description to be 4 s old. A connection that fails sooner is `FAILED`. Without this a slow answer would be reported as a blocked network.
+- **A channel that opened** and an attempt that then ran out is `FAILED`: the network let the two through.
+- **`NO_STUN_HERE`** also needs servers to have been configured and no plain address of our own (a host candidate that is not hidden works without one).
+- **`SAME_SITE`** compares all public `srflx` addresses, not the first. It gives way to `BLOCKED` only if **each** side has a private address the other has not: a router that puts its own address gives both the same private `srflx`, which leads nowhere. A plain private host address counts like a private `srflx`.
+- Of the candidates only UDP ones count; loopback, link-local, unspecified and multicast addresses count as none (§2 had link-local as private). 100.64.0.0/10 counts as public.
+- **`LOST` also while a direct path is silent** and datagrams take the relay (the path reads `PROBING`).
+- **A member the list does not have** (with notices on) is reported with nothing.
+- **`VNET_IMPAIR` does not delay echoes**, as it acts on the game's datagrams only, so the brief's native test could not be done that way: a forwarder in the test holds every datagram of one player for 60 ms instead. The browser test does the same to one page's WebSocket.
+- `src/whynot.c` and `.h` are new.
+
+**Limits of the guess**
+
+- A peer that stalls for longer than 4 s in the middle of an attempt, after its description and before its STUN answer reached us, and does not come back before the attempt ends, is reported as `NO_STUN_THERE`.
+- When the other side turns direct paths off while a path is up, this side says `LOST` until its next attempt is refused, and only then `OFF_THERE`.
+
+**Results (Linux)**
+
+- 490 ctest cases pass with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
+- `gofmt`, `go vet` and `go test -race` are clean.
+- MinGW and aarch64 cross builds without warnings (nothing run under Wine here).
+- The whole `scripts/test-browser.sh` passes with Chromium 159 and Firefox 162, and `scripts/test-lan-direct.sh` with Chromium 159, Chromium 153, Firefox and both mixed pairs.
+- Mutations, each caught by a test: no wait before a missing address is blamed, no server list asked about, the private addresses not compared or one side's enough, an opened channel judged by candidates, no `NOPE` byte, "not now" overwriting, the reason kept when direct paths are turned on again; any echo number or way taken, an echo answered twice, late or after our own stall, no clearing after a stall, no smoothing, never stale, kept across a change of path, no limit per peer or in all on answers, none on echoes sent, echoes without `peer_rtt`, no deadline in `vnet_wait()`, a gone member not forgotten. Three lines that no test could reach were removed as dead.
+
+**Not verified:** anything across a real network; real firewalls, routers and mobile carriers (the network namespaces stand in); a STUN server's `srflx` left out by a browser because it equals a host candidate (not seen here); Safari and phones; a hidden tab's round trip by hand.
+
