@@ -6,7 +6,7 @@
 <title>vnet relay_peer</title>
 </head>
 <body>
-<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX&amp;direct=1&amp;list=GAME&amp;info=TEXT&amp;maxplayers=N</pre>
+<pre id="log">relay_peer (vnet browser example). Query: ?relay=ws://HOST:PORT/vnet&amp;room=CODE&amp;count=100&amp;backend=auto&amp;wt=https://HOST:PORT/vnet&amp;cert=SHA256HEX&amp;direct=1&amp;list=GAME&amp;info=TEXT&amp;maxplayers=N&amp;members=1&amp;leaveafter=MS</pre>
 <script>
 // Arguments come from the page URL so that a test (or a person) can aim the
 // same wasm file at any relay and room.
@@ -24,6 +24,8 @@ if (q.get('direct')) args.push('--direct');
 if (q.get('stun')) args.push('--stun', q.get('stun'));
 if (q.get('verbose')) args.push('--verbose');
 if (q.get('mode')) args.push('--mode', q.get('mode'));
+if (q.get('members')) args.push('--members');
+if (q.get('leaveafter')) args.push('--leave-after', q.get('leaveafter'));
 // The room list: ?list=GAME puts the room this page creates on the relay's /rooms
 // page, with a link that opens this same page and joins. The link carries the
 // relay and the "file" parameters, which stand for whatever a game needs to start
