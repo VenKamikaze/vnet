@@ -21,6 +21,10 @@ struct relay_inbox {
     int ccap, chead, ccount;
     data_slot *d;
     ctl_slot *c;
+    // The newest MEMBERS list. Each one says everything, so one slot is enough:
+    // a page that is not polled keeps the latest and cannot run out of room.
+    size_t mlen;  // 0: none waiting
+    uint8_t m[RELAY_MEMBERS_LEN_MAX];
 };
 
 relay_inbox *relay_inbox_create(int data_frames, int ctl_frames) {
@@ -55,6 +59,12 @@ int relay_inbox_push(relay_inbox *q, const uint8_t *frame, size_t len) {
         memcpy(s->data, frame, len);
         return RELAY_INBOX_DATA;
     }
+    if (frame[0] == RELAY_T_MEMBERS) {
+        if (len > RELAY_MEMBERS_LEN_MAX) return RELAY_INBOX_DROPPED;
+        q->mlen = len;
+        memcpy(q->m, frame, len);
+        return RELAY_INBOX_CONTROL;
+    }
     if (len > RELAY_WT_CTL_MAX) return RELAY_INBOX_DROPPED;
     if (q->ccount == q->ccap) return RELAY_INBOX_OVERFLOW;
     ctl_slot *s = &q->c[(q->chead + q->ccount) % q->ccap];
@@ -73,6 +83,10 @@ int relay_inbox_pop(relay_inbox *q, uint8_t *buf, size_t cap) {
         q->ccount--;
         src = s->data;
         len = s->len;
+    } else if (q->mlen) {
+        src = q->m;
+        len = q->mlen;
+        q->mlen = 0;
     } else if (q->dcount > 0) {
         data_slot *s = &q->d[q->dhead];
         q->dhead = (q->dhead + 1) % q->dcap;

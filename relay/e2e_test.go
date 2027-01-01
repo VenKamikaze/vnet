@@ -1043,6 +1043,7 @@ func FuzzHandleWS(f *testing.F) {
 	f.Add(append(append([]byte{10}, handshakeFrame(2, "", 0)...), 8, TypeListing, 0, 1, listListed, 0, 2, 'h', 'i'))
 	f.Add(append(append([]byte{10}, handshakeFrame(3, "", 0)...), 6, TypeRoomInfo, 0, 1, 0, 1, 'x'))
 	f.Add(append(append([]byte{10}, handshakeFrame(4, "", 0)...), 1, TypeStunQuery))
+	f.Add(append(append([]byte{10}, handshakeFrame(5, "", 0)...), 3, TypeMembersQuery, 0, 0))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 		if err != nil {

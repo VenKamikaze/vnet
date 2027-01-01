@@ -291,7 +291,7 @@ async function oldClient(relay, old) {
     children.push(p);
     let out = '';
     p.stdout.on('data', (d) => (out += d));
-    return { out: () => out, exited: new Promise((resolve) => p.on('exit', resolve)) };
+    return { out: () => out, exited: new Promise((resolve) => p.on('close', resolve)) };
   };
   const host = run(null);
   const code = await withTimeout((async () => {

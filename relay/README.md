@@ -65,7 +65,7 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-stats` | off | serve `/stats` on this address, e.g. `127.0.0.1:8081` |
 | `-v` | off | log room creation and closure |
 
-The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
+The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations, and `members_sent`, the [lists of who is in a room](../doco/relay-protocol.md#members) sent to members that ask) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
 
 ### Direct paths (WebRTC)
 

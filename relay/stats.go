@@ -42,6 +42,8 @@ type stats struct {
 	listingRateLimited atomic.Uint64 // changes ignored because the room made too many
 	roomsPageRefused   atomic.Uint64 // requests for /rooms or /rooms.json answered 429
 
+	membersSent atomic.Uint64 // MEMBERS lists sent (rounds, answers and repeats)
+
 	stunRequests  atomic.Uint64 // Binding requests the STUN server received
 	stunReplies   atomic.Uint64 // and answered
 	stunRefused   atomic.Uint64 // not answered: over a limit
@@ -92,6 +94,8 @@ type Stats struct {
 	ListingRateLimited uint64 `json:"listing_rate_limited"`
 	RoomsPageRefused   uint64 `json:"rooms_page_refused"`
 
+	MembersSent uint64 `json:"members_sent"`
+
 	STUNRequests  uint64 `json:"stun_requests"`
 	STUNReplies   uint64 `json:"stun_replies"`
 	STUNRefused   uint64 `json:"stun_refused"`
@@ -136,6 +140,8 @@ func (h *Hub) snapshot() Stats {
 
 		RoomsListed: listed, ListingChanges: s.listingChanges.Load(), ListingRefused: s.listingRefused.Load(),
 		ListingRateLimited: s.listingRateLimited.Load(), RoomsPageRefused: s.roomsPageRefused.Load(),
+
+		MembersSent: s.membersSent.Load(),
 
 		STUNRequests: s.stunRequests.Load(), STUNReplies: s.stunReplies.Load(),
 		STUNRefused: s.stunRefused.Load(), STUNMalformed: s.stunMalformed.Load(),

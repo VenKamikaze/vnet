@@ -862,6 +862,94 @@ TEST_F(RelayIntegration, ARelayWithThePageOffIsUnsupportedAtOnce) {
     vnet_destroy(host);
 }
 
+// The next notice of `v`, polling every context meanwhile.
+bool NextMemberEvent(const std::vector<vnet *> &pumps, vnet *v, vnet_member_event *e, int timeout_ms) {
+    auto deadline = In(timeout_ms);
+    for (;;) {
+        for (vnet *p : pumps) vnet_poll(p);
+        if (vnet_next_member_event(v, e)) return true;
+        if (Clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+vnet *MemberClientFor(const std::string &relay, const char *room) {
+    vnet_config cfg;
+    vnet_config_init(&cfg);
+    cfg.backend = VNET_BACKEND_RELAY_UDP;
+    cfg.relay = relay.c_str();
+    cfg.room = room;
+    cfg.ignore_env = 1;
+    cfg.members = 1;
+    return vnet_create(&cfg, nullptr);
+}
+
+// Who is in the room, against the real relay: a member that joins, one that
+// leaves, and one whose process is killed, which the relay notices only by its
+// silence, after its 15 s.
+TEST_F(RelayIntegration, MembersAreToldWhoCameLeftAndWasKilled) {
+    RelayProc relay;
+    vnet *host = MemberClientFor(relay.udp(), nullptr);
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(Settle(host), VNET_STATUS_READY);
+    std::string code = RoomOf(host);
+
+    int ready[2];
+    ASSERT_EQ(pipe(ready), 0);
+    pid_t child = fork();
+    if (child == 0) {  // a member that will be killed
+        close(ready[0]);
+        vnet *v = MemberClientFor(relay.udp(), code.c_str());
+        while (v && vnet_status(v, nullptr) == VNET_STATUS_CONNECTING) {
+            vnet_wait(v, 100);
+            vnet_poll(v);
+        }
+        char ok = v && vnet_status(v, nullptr) == VNET_STATUS_READY;
+        if (write(ready[1], &ok, 1) != 1) _exit(1);
+        for (;;) {
+            vnet_wait(v, 1000);
+            vnet_poll(v);
+        }
+    }
+    close(ready[1]);
+    char ok = 0;
+    pollfd p{ready[0], POLLIN, 0};
+    bool entered = poll(&p, 1, 10000) == 1 && read(ready[0], &ok, 1) == 1 && ok;
+    close(ready[0]);
+
+    vnet_member_event e{};
+    bool joined = entered && NextMemberEvent({host}, host, &e, 5000);
+    kill(child, SIGKILL);
+    waitpid(child, nullptr, 0);
+    ASSERT_TRUE(joined);
+    EXPECT_EQ(e.type, VNET_MEMBER_JOINED);
+    EXPECT_EQ(Str(e.member.addr), "10.0.0.2:0");
+    EXPECT_EQ(e.member.id, 2u);
+
+    // Another joins and leaves of its own accord.
+    vnet *guest = MemberClientFor(relay.udp(), code.c_str());
+    ASSERT_NE(guest, nullptr);
+    ASSERT_EQ(Settle(guest), VNET_STATUS_READY);
+    ASSERT_TRUE(NextMemberEvent({host, guest}, host, &e, 5000));
+    EXPECT_EQ(e.member.id, 3u);
+    vnet_member who[8];
+    EXPECT_EQ(vnet_members(host, who, 8), 3);
+    ASSERT_TRUE(NextMemberEvent({host, guest}, guest, &e, 5000));
+    EXPECT_EQ(e.before, 1);
+    vnet_destroy(guest);
+    ASSERT_TRUE(NextMemberEvent({host}, host, &e, 5000));
+    EXPECT_EQ(e.type, VNET_MEMBER_LEFT);
+    EXPECT_EQ(e.member.id, 3u);
+    EXPECT_EQ(e.why, VNET_LEFT_BYE);
+
+    ASSERT_TRUE(NextMemberEvent({host}, host, &e, 25000));
+    EXPECT_EQ(e.type, VNET_MEMBER_LEFT);
+    EXPECT_EQ(e.member.id, 2u);
+    EXPECT_EQ(e.why, VNET_LEFT_TIMED_OUT);
+    EXPECT_EQ(vnet_members(host, who, 8), 1);
+    vnet_destroy(host);
+}
+
 // A forwarder that can be told to lose everything the relay sends.
 class DeafProxy {
 public:

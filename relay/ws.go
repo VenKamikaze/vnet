@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -28,6 +29,7 @@ type wsConn struct {
 	ip       netip.Addr // client address as seen (before ipKey)
 	accepted time.Time
 	sess     atomic.Pointer[session]
+	lost     atomic.Bool // the connection failed for want of the client, not because it was closed
 
 	out       chan []byte
 	qbytes    atomic.Int64 // bytes in out
@@ -49,7 +51,34 @@ func (c *wsConn) write(typ int, b []byte, d time.Duration) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	_ = c.c.SetWriteDeadline(time.Now().Add(d))
-	return c.c.WriteMessage(typ, b)
+	err := c.c.WriteMessage(typ, b)
+	c.noteError(err)
+	return err
+}
+
+// timedOut reports whether err says that something waited for the client in
+// vain: a deadline of the relay's own, TCP giving up, or QUIC's idle timeout.
+func timedOut(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// noteError looks at why a read or a write failed. A client that stopped taking
+// what was sent to it (its network died while the room went on sending) is cut
+// off by the relay itself, and that is a member that timed out, not one that
+// closed its connection.
+func (c *wsConn) noteError(err error) {
+	if timedOut(err) {
+		c.lost.Store(true)
+	}
+}
+
+// howGone is how the member of a finished connection went (leftBy*).
+func (c *wsConn) howGone() byte {
+	if c.lost.Load() {
+		return leftByTimeout
+	}
+	return leftByClose
 }
 
 // enqueue queues a frame for the writer. A client that cannot keep up loses
@@ -121,6 +150,7 @@ func (c *wsConn) readLoop() {
 	for {
 		typ, msg, err := c.c.ReadMessage()
 		if err != nil {
+			c.noteError(err)
 			return
 		}
 		now := h.now()
@@ -179,6 +209,8 @@ func (c *wsConn) handle(msg []byte, now time.Time, scratch *[]byte) bool {
 		h.listingFrame(s, msg[0], msg[1:], len(msg), now)
 	case TypeStunQuery:
 		h.stunQuery(s, len(msg), now)
+	case TypeMembersQuery:
+		h.membersQuery(s, msg[1:], len(msg), now)
 	default:
 		h.stats.malformed.Add(1)
 	}
@@ -231,6 +263,9 @@ func (h *Hub) connHandshake(c clientConn, msg []byte, now time.Time) bool {
 		h.connAuthenticated(c) // no longer "pending" for the per-address cap
 	}
 	send(reply)
+	if sess != nil {
+		h.membersRound(sess.room)
+	}
 	return true
 }
 
@@ -403,10 +438,10 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 				h.mu.Lock()
 				defer h.mu.Unlock()
 				delete(h.conns, c)
-				if sess := c.sess.Load(); sess != nil {
-					h.removeLocked(sess, h.now())
-				}
 			}()
+			if sess := c.sess.Load(); sess != nil {
+				h.remove(sess, c.howGone())
+			}
 			c.close()
 		}
 		h.releaseConn(kindWS, key, c.takePending())

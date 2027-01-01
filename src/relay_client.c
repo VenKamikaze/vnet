@@ -6,6 +6,7 @@
 // around the relay (direct.c) hang off the send, receive and poll functions.
 #include "direct.h"
 #include "listing.h"
+#include "members.h"
 #include "relay_proto.h"
 #include "vnet_internal.h"
 
@@ -95,6 +96,7 @@ typedef struct rc_state {
 
     vnet_direct *direct;  // path table and signalling; never NULL
     vnet_listing_state listing;  // the room list; only a creator's is ever set
+    vnet_members_state members;  // who is in the room
 } rc_state;
 
 // ---------------------------------------------------------------- helpers
@@ -296,10 +298,29 @@ static void send_stun_query(vnet *v, rc_state *st, uint64_t now) {
     if (vnet__direct_stun_query(st->direct, now)) send_simple(v, st, RELAY_T_STUN_QUERY);
 }
 
+// A query that asks who is in the room, or acknowledges the last list.
+static void send_members_query(vnet *v, rc_state *st, uint64_t now) {
+    uint8_t body[RELAY_MEMBERS_QUERY_LEN];
+    size_t len = vnet__members_poll(&st->members, now, body);
+    if (!len) return;
+    uint8_t frame[RELAY_TOKEN_LEN + RELAY_MEMBERS_QUERY_LEN];
+    size_t n = 0;
+    frame[n++] = body[0];
+    if (st->udp_style) {
+        memcpy(frame + n, st->token, RELAY_TOKEN_LEN);
+        n += RELAY_TOKEN_LEN;
+    }
+    memcpy(frame + n, body + 1, len - 1);
+    n += len - 1;
+    int rc = st->ops->send(st->tp, frame, n);
+    if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", body[0], rc);
+}
+
 static void enter_ready(vnet *v, rc_state *st, uint64_t now) {
     st->phase = RC_READY;
     vnet__direct_enter(st->direct, st->octet, now);
     send_stun_query(v, st, now);  // before the first HELLO, so that the answer is there in time
+    send_members_query(v, st, now);
     st->ka_next = now + st->keepalive_ms;
     st->ka_pending = 0;
 }
@@ -484,6 +505,9 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
                 st->last_rx = now;
                 vnet__listing_ack(&st->listing, get16(p + 1), p[3], p[4], now);
             }
+            break;
+        case RELAY_T_MEMBERS:
+            if (st->phase == RC_READY && vnet__members_frame(&st->members, st->octet, p, n)) st->last_rx = now;
             break;
         case RELAY_T_DATA:
             if (st->phase == RC_PROBE) {
@@ -743,6 +767,7 @@ static void rc_poll(vnet *v) {
         if (st->phase == RC_READY) {
             vnet__direct_poll(st->direct, now);
             send_listing(v, st, now);  // after the replies above
+            send_members_query(v, st, now);
         }
     }
 }
@@ -770,6 +795,7 @@ static int rc_wait(vnet *v, int timeout_ms) {
             uint64_t due;
             if (vnet__direct_next_due(st->direct, now, &due) && due < next) next = due ? due : 1;
             if (vnet__listing_next_due(&st->listing, &due) && due < next) next = due ? due : 1;
+            if (vnet__members_next_due(&st->members, &due) && due < next) next = due ? due : 1;
             break;
         }
         default:
@@ -868,6 +894,20 @@ int vnet__relay_set_listing(vnet *v, const vnet_listing *listing) {
     return VNET_OK;
 }
 
+int vnet__relay_members(vnet *v, vnet_member *out, int cap) {
+    if (v->be != &rc_backend) return VNET_ENOTSUP;
+    rc_state *st = v->bs;
+    if (!st->members.on) return VNET_ENOTSUP;
+    if (st->phase != RC_READY) return VNET_EAGAIN;  // not in a room: not known
+    return vnet__members_list(&st->members, out, cap);
+}
+
+int vnet__relay_next_member_event(vnet *v, vnet_member_event *out) {
+    if (v->be != &rc_backend) return 0;
+    rc_state *st = v->bs;
+    return st->phase == RC_READY ? vnet__members_event(&st->members, out) : 0;
+}
+
 int vnet__relay_init_fallback(vnet *v, const vnet_config *cfg, const relay_transport_ops *ops, void *tp,
                               unsigned primary_timeout_ms, relay_fallback_fn fb, const void *fb_arg,
                               size_t fb_arg_len) {
@@ -937,6 +977,7 @@ int vnet__relay_init_fallback(vnet *v, const vnet_config *cfg, const relay_trans
     st->last_poll = st->t_start;
     st->rtt_ms = -1;
     vnet__listing_set(&st->listing, cfg->listing);  // checked by vnet_create()
+    st->members.on = cfg->members != 0;
     // First poll sends the handshake once the transport is open. Do it now
     // too, so that a UDP relay is asked immediately.
     rc_poll(v);

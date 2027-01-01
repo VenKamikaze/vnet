@@ -343,6 +343,16 @@ int vnet_set_listing(vnet *v, const vnet_listing *listing) {
     return vnet__relay_set_listing(v, listing);
 }
 
+int vnet_members(vnet *v, vnet_member *out, int cap) {
+    if (!v || cap < 0 || (!out && cap > 0)) return VNET_EINVAL;
+    return vnet__relay_members(v, out, cap);
+}
+
+int vnet_next_member_event(vnet *v, vnet_member_event *out) {
+    if (!v || !out) return 0;
+    return vnet__relay_next_member_event(v, out);
+}
+
 void vnet_get_stats(const vnet *v, vnet_stats *out) {
     if (!out) return;
     if (v) *out = v->stats;
