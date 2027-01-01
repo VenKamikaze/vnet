@@ -167,20 +167,22 @@ The game goes on through the relay, and `vnet_peer_path()` says `VNET_PATH_RELAY
 | `VNET_WHY_` | What happened | What can be done |
 |---|---|---|
 | `NONE` | the path is direct, or no attempt has ended yet (none is made before the two exchange datagrams) | nothing |
-| `OFF_HERE` | this context has direct paths off | turn them on (`vnet_config.direct`) |
-| `NO_WEBRTC_HERE` | this build or page cannot make one | a browser build, in a browser with WebRTC not blocked by a setting or an extension |
-| `OFF_THERE` | the other player has them off | that player turns them on |
+| `OFF_HERE` | this context has direct paths off | turn them on (`vnet_config.direct`). In a native build that changes nothing: it then reads `NO_WEBRTC_HERE` |
+| `NO_WEBRTC_HERE` | this build or page cannot make one: a native build, or a browser that has not let the page make a single connection | a browser build, in a browser with WebRTC not blocked by a setting or an extension |
+| `OFF_THERE` | the other player has them off | that player turns them on, unless theirs is a native build with `direct` off: there turning it on changes nothing |
 | `NO_WEBRTC_THERE` | the other player's build or page cannot | as `NO_WEBRTC_HERE`, there |
 | `REFUSED` | the other side said no and not why: vnet 0.6.0 to 0.8.0 | turn direct paths on there, or update its page to see the reason |
 | `NO_ANSWER` | nothing came back: a vnet before 0.6.0, a relay with `-direct=off`, or a game that is not polling | update that page; the relay's operator allows direct paths |
 | `NO_STUN_HERE` | no STUN server answered this browser | allow UDP out from this network; name a server that answers (`ice_servers`) |
 | `NO_STUN_THERE` | the other browser offers no address that works outside its own network | the same, there |
-| `SAME_SITE` | both are behind one public address and found no way to each other: probably different subnets of one site | a STUN server inside the site: the relay's [`-stun` and `-stun-lan`](../relay/README.md#direct-paths-inside-your-network). UDP between the subnets allowed |
+| `SAME_SITE` | both are behind one public address and found no way to each other: often different subnets of one site | a STUN server inside the site may help: the relay's [`-stun` and `-stun-lan`](../relay/README.md#direct-paths-inside-your-network), with UDP allowed between the subnets. It does not when the shared address is a carrier's or a VPN's and the two are not on one network, nor when one subnet keeps its players apart (guest Wi-Fi, a firewall on one of the machines): there the network or the firewall has to change, or they stay on the relay |
 | `BLOCKED` | both offered usable addresses and nothing got through | a firewall that blocks UDP between them, or routers that do not allow it (below). Often nothing: the relay does the job |
 | `LOST` | it was direct and broke; it is tried again | nothing; if it stays, the next attempt says more |
-| `FAILED` | something else: no resources, an unusable description, an attempt that ended before it could tell | nothing; see the log |
+| `FAILED` | something else: no resources, an unusable description, an attempt that ended before it could tell, one player with IPv4 addresses only and the other with IPv6 only | nothing; see the log |
 
 The reason is a **best guess**, made from the addresses the two browsers offered each other: a failed connection does not say why it failed. Show it; do not decide anything by it. It is that of the latest attempt that ended, stays while the next one runs, and goes when a path is up. No IP address is in it, nor in the log.
+
+`attempts` counts the attempts that failed in a row, paths that broke soon after they came up included. It stops at 5, after which vnet no longer tries by itself, and is 0 while there is a direct path.
 
 The usual causes in more detail:
 

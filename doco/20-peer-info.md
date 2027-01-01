@@ -4,7 +4,7 @@
 
 - **Depends on:** 16 (direct paths), 18 (the STUN server in the relay), 19 (built on its branch).
 - **Version:** 0.9.0, together with 19. New API (additive); protocol version 1; no new relay frames, two new peer control messages.
-- **Status:** implemented, awaiting review (see [Outcome](#outcome)).
+- **Status:** reviewed, fixed (see [Outcome](#outcome) and [After the review](#after-the-review)).
 
 ## Why
 
@@ -150,7 +150,7 @@ Packet loss figures, bandwidth, TURN, changing when or how often direct paths ar
 - **An address is missed only once the STUN server has had its time:** `NO_STUN_HERE` and `NO_STUN_THERE` need that side to have said "no more", or its description to be 4 s old. A connection that fails sooner is `FAILED`. Without this a slow answer would be reported as a blocked network.
 - **A channel that opened** and an attempt that then ran out is `FAILED`: the network let the two through.
 - **`NO_STUN_HERE`** also needs servers to have been configured and no plain address of our own (a host candidate that is not hidden works without one).
-- **`SAME_SITE`** compares all public `srflx` addresses, not the first. It gives way to `BLOCKED` only if **each** side has a private address the other has not: a router that puts its own address gives both the same private `srflx`, which leads nowhere. A plain private host address counts like a private `srflx`.
+- **`SAME_SITE`** compares all public `srflx` addresses, not the first. It gives way to `BLOCKED` only if **each** side has a private address the other has not: a router that puts its own address gives both the same private `srflx`, which leads nowhere. A plain private host address counts like a private `srflx`, and since the review a public `srflx` address the other has not counts too.
 - Of the candidates only UDP ones count; loopback, link-local, unspecified and multicast addresses count as none (§2 had link-local as private). 100.64.0.0/10 counts as public.
 - **`LOST` also while a direct path is silent** and datagrams take the relay (the path reads `PROBING`).
 - **A member the list does not have** (with notices on) is reported with nothing.
@@ -159,16 +159,33 @@ Packet loss figures, bandwidth, TURN, changing when or how often direct paths ar
 
 **Limits of the guess**
 
+- With UDP blocked and a plain private host address to offer (a page with camera permission, Electron), a player is `BLOCKED`, not `NO_STUN_HERE`: a plain host candidate counts as a usable address.
 - A peer that stalls for longer than 4 s in the middle of an attempt, after its description and before its STUN answer reached us, and does not come back before the attempt ends, is reported as `NO_STUN_THERE`.
-- When the other side turns direct paths off while a path is up, this side says `LOST` until its next attempt is refused, and only then `OFF_THERE`.
+- When a side of up to 0.8.0 turns direct paths off while a path is up, the other says `LOST` until its next attempt is refused (`REFUSED`).
 
 **Results (Linux)**
 
-- 490 ctest cases pass with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
+- Before the review, 490 ctest cases passed with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
 - `gofmt`, `go vet` and `go test -race` are clean.
 - MinGW and aarch64 cross builds without warnings (nothing run under Wine here).
 - The whole `scripts/test-browser.sh` passes with Chromium 159 and Firefox 162, and `scripts/test-lan-direct.sh` with Chromium 159, Chromium 153, Firefox and both mixed pairs.
 - Mutations, each caught by a test: no wait before a missing address is blamed, no server list asked about, the private addresses not compared or one side's enough, an opened channel judged by candidates, no `NOPE` byte, "not now" overwriting, the reason kept when direct paths are turned on again; any echo number or way taken, an echo answered twice, late or after our own stall, no clearing after a stall, no smoothing, never stale, kept across a change of path, no limit per peer or in all on answers, none on echoes sent, echoes without `peer_rtt`, no deadline in `vnet_wait()`, a gone member not forgotten. Three lines that no test could reach were removed as dead.
 
+(Results of the final code are under "After the review".)
+
 **Not verified:** anything across a real network; real firewalls, routers and mobile carriers (the network namespaces stand in); a STUN server's `srflx` left out by a browser because it equals a host candidate (not seen here); Safari and phones; a hidden tab's round trip by hand.
+
+## After the review
+
+An independent review of `e7215e4`, 1 Jan 2027: nothing that blocked, five things to fix and some smaller ones. Each was found to hold.
+
+- **Turning direct paths off and on erased a refusal that still stands:** the reason was gone and nothing would ask again. It is kept while the peer stays refused.
+- **A side that could not make a connection left the other with no reason.** Both said "not now". A page that has never made one now says "no peer connections here" (`NO_WEBRTC_THERE` there, `NO_WEBRTC_HERE` here); one that has, or a description it cannot take, says so with a new byte, 4, shown as `FAILED`. A `HELLO` with the capability now clears `OFF_THERE`, `NO_WEBRTC_THERE`, `REFUSED` and `NO_ANSWER`. *Limit:* a page whose very first connection fails for want of resources is taken for one without WebRTC until its next `HELLO`.
+- **One member could stop all round-trip measuring** by changing its path again and again. Turns go to whoever was asked longest ago, and a change of path brings the next echo forward to 1 s after the last at the earliest.
+- **`SAME_SITE` where a STUN server on the site cannot help:** dual stack in two subnets, and distinct 100.64/10 addresses, are `BLOCKED` now. The sentence and the docs say "may help", and the docs name the cases where it does not. The two-subnet test has a new case, `guests`: one subnet whose two players are kept apart, behind a router that puts its own address: `SAME_SITE` without `-stun-lan`, `BLOCKED` with it. (With a router that keeps the source it is `BLOCKED` both times, rightly: each then sees its own address.)
+- **`LOST` when the other side turned direct paths off.** The `DOWN` carries 1, and the receiver says `OFF_THERE`, also when its browser saw the connection close first. Releases 0.6.0 to 0.8.0 do not read the body (their code), and their pages go back to the relay as before (run with 0.6.0 and 0.8.0).
+- **Smaller:** `attempts` is 0 while there is a direct path and is cleared with the member; with notices on, nothing of the former member's path is shown for the address's next owner (no `LOST`, no round trip over the old channel, no count) until the next attempt; IPv4 on one side only and IPv6 on the other is `FAILED`; the docs cover native builds with `direct` off and the plain host address with UDP blocked; a test covers a relay that sends no member list.
+- **Not changed:** a peer that stalls for 4 s and more can still be reported as `NO_STUN_THERE`; a stricter rule would cost the right answer with Chromium, which never says it has no more candidates when UDP is blocked. If the path with a former member breaks after its address has a new owner, that owner is asked only after the backoff, unless it asks itself first, as it does once the game sends to us.
+
+Run after that, on Linux: 501 ctest cases (gcc with warnings as errors, under ASan and UBSan, and clang; the IPv6 loopback one skipped), MinGW and aarch64 cross builds without warnings, the whole `scripts/test-browser.sh` with Chromium 159 and Firefox, `peer_info_browser.test.js` also with Chromium 153, and `scripts/test-lan-direct.sh` with Chromium 159, 153, Firefox and both mixed pairs. No Go file changed in the fixes. The new scripted cases were each seen to fail with their change taken out again.
 
