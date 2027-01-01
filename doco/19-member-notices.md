@@ -4,7 +4,7 @@
 
 - **Depends on:** 10 (the relay), 17 and 18 (the way new frame types are added).
 - **Version:** 0.9.0. New API (additive); protocol version 1, two new frame types.
-- **Status:** approved by the user on 1 Jan 2027; in progress.
+- **Status:** approved by the user on 1 Jan 2027; implemented, awaiting review.
 
 ## Why
 
@@ -127,3 +127,48 @@ Rejoin, host migration, kicking, names of players, telling games that do not ask
 - A closed tab is known to the other players within 2 s in the browser tests, over both transports and in both browsers.
 - Nothing changes on the wire for a client that does not ask.
 - All seven CI jobs green.
+
+## Outcome
+
+*Written by the implementer, 1 Jan 2027, before review.* Everything under Design, Tests and Docs is there. Version 0.9.0.
+
+**What landed**
+
+- Relay: `relay/members.go` (the ids, the departures, the rounds and repeats, the query), the two frame types, how each member went in `hub.go`, `ws.go` and `wt.go`, `members_sent`.
+- Client: `src/members.c`, the query and the answer in `src/relay_client.c`, the API in `include/vnet.h`. A slot of its own for the list in the WebSocket's inbox, and over WebTransport a waiting list that is replaced by the newer one.
+- Tests: `relay/members_test.go`, `tests/test_members.cpp`, one case each in `tests/test_inbox.cpp` and `tests/test_relay_integration.cpp`, `tests/browser/members_browser.test.js`; `relay_peer --members` and `--leave-after`.
+
+**How long until the others are told** (browser tests and experiments, everything on one machine)
+
+| | Chromium, WebSocket | Chromium, WebTransport | Firefox, WebSocket | Firefox, WebTransport |
+|---|---|---|---|---|
+| closed tab, room quiet for over a second | 13 to 31 ms | 13 to 29 ms | 45 to 56 ms | 42 to 68 ms |
+| closed tab, right after another change | about 1 s | about 1 s | about 1 s | about 1 s |
+| reloaded page: the old one leaves | 24 ms | 20 ms | 71 ms | **6 to 9 s** |
+| the whole browser closed | 25 ms | **18 to 20 s** | 0.4 s | **18 to 20 s** |
+
+The second row is the one round a second. The last was tried by closing the browser from the test harness: over WebTransport neither browser said anything, so the relay had only silence to go by, and reported it as timed out.
+
+**Deviations and choices the design left open**
+
+- **A reloaded page does not always get its old address.** Firefox closes a reloaded page's WebTransport session seconds later, so the new page is in the room first, at another address: the others get JOINED, then later LEFT. The browser test expects that there, and the docs say so. In the other three combinations it is LEFT, then JOINED with another id at the old address.
+- All departures are reported before any arrival, not only those at the same address, so that a game never counts more players than there are.
+- With a list in hand the client still asks every 30 s. The relay repeats a change only five times, and without this a change whose every copy was lost would stay unknown until the next one.
+- A WebTransport connection that QUIC gave up as idle counts as timed out, not closed.
+- A query with a member's token from another address is treated like `DATA`: the stranger gets a path challenge, and the list goes to the member's address.
+- The sweep does not repeat a list sent less than 500 ms before.
+- `vnet_next_member_event()` returns 0, never an error, also on a backend without a relay.
+- **Over WebTransport, `vnet_destroy()` now closes the session about 100 ms after the `LEAVE` has been written** (at most 500 ms), instead of at once. Firefox lost the `LEAVE` otherwise, in about half of the tries (then 20 of 20 arrived, in Chromium too), and the others would have been told `CLOSED`. It stays best effort: a page that goes away at once takes the timer with it.
+- The type numbers kept free for `*_EXT` handshakes are now `0x0D` and `0x86` upward.
+- 0.8.0 has no tag yet: `scripts/test-browser.sh` builds commit `df48f22` for it (one line to change).
+- Changes to existing tests: the three fuzz targets got a seed for the new frame, and the WebTransport one allows it. Nothing else.
+
+**Results (Linux)**
+
+- 454 ctest cases pass with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
+- `gofmt`, `go vet` and `go test -race` are clean; the four fuzz targets ran 30 s each.
+- MinGW and aarch64 cross builds without warnings. (No Wine here, so nothing was run under it.)
+- `scripts/test-browser.sh` passes with Chromium 159 and Firefox, and `scripts/test-lan-direct.sh` with both and mixed. `members_browser.test.js` also passes with Chromium 153. One run of `test-browser.sh` failed in an existing case of `rooms_browser.test.js` ("UDP: and the room works", the relay of 0.5.0): no result from the native guest, while the host had all 150 datagrams. The harness takes the guest's exit, which can be seen before its last line of output has been read. It passed in the other runs.
+- Mutations, each caught by the tests named for it: in the relay, a round however recent the last, no limit on repeats, a revision or id of 0, every query answered, lists to members that did not ask, departures not shifted, a closed WebSocket reported as a `LEAVE`, an idle QUIC connection as closed, no gap before a repeat; in the client, an older list taken, own address not required, an address twice or an unknown `how` accepted, `why` matched by address alone, never "not supported", no acknowledgement of a repeat, `before` lost, asking with `members` off, no deadline in `vnet_wait()`, lists in the WebSocket's control queue.
+
+**Not verified:** anything across a real network (the timings above are on one machine); a pulled cable or lost Wi-Fi with a browser (the timeout is tested with a killed native program and, in Go, a dead QUIC connection); a browser or phone closed or suspended by its user, as opposed to by the test harness; Safari.
