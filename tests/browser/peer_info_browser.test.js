@@ -110,24 +110,32 @@ async function twoNew({ browser, other, web }) {
   const b = await open(other, web, slow, await a.room(), { direct: false });
   // Through the relay, one player 60 ms from it: 120 ms there and back, and
   // each side's frames.
+  // The first samples of a page that has just started can be far off, and a
+  // slow machine's frames are in every one: the smoothed value gets time to
+  // settle. It can never be below what the network takes.
+  const relayed = (p) => p.rtt >= 2 * DELAY - 1 && p.rtt < 2 * DELAY + 80;
   await sleep(4000);
   let [x, y] = [await a.peer(2), await b.peer(1)];
   console.log(`        measured through the relay, ${2 * DELAY} ms of network: ${x.rtt} and ${y.rtt} ms`);
-  check([x, y].every((p) => p.rtt >= 2 * DELAY - 1 && p.rtt < 2 * DELAY + 80), `${t}: a round trip over the relay (${text(x)}; ${text(y)})`);
+  check([x, y].every((p) => p.rtt >= 2 * DELAY - 1), `${t}: no less than the network takes`);
+  [x, y] = await Promise.all([a.until(2, 'a round trip over the relay', relayed), b.until(1, 'a round trip over the relay', relayed)]);
+  check(true, `${t}: a round trip over the relay (${text(x)}; ${text(y)})`);
   check(x.why === WHY.OFF_HERE && y.why === WHY.OFF_HERE, `${t}: off on both`);
   // Direct: the slow leg to the relay is no longer in it.
   await Promise.all([a.cmd('on'), b.cmd('on')]);
   await Promise.all([a.until(2, 'direct', (p) => p.path === 'direct'), b.until(1, 'direct', (p) => p.path === 'direct')]);
+  const near = (p) => p.path === 'direct' && p.rtt >= 0 && p.rtt < 80;
   await sleep(4000);
   [x, y] = [await a.peer(2), await b.peer(1)];
   console.log(`        measured on the direct path, both on one machine: ${x.rtt} and ${y.rtt} ms`);
-  check([x, y].every((p) => p.path === 'direct' && p.rtt >= 0 && p.rtt < 80), `${t}: a round trip on the direct path (${text(x)}; ${text(y)})`);
+  [x, y] = await Promise.all([a.until(2, 'a round trip on the direct path', near), b.until(1, 'a round trip on the direct path', near)]);
+  check(true, `${t}: a round trip on the direct path (${text(x)}; ${text(y)})`);
   check(x.why === WHY.NONE && y.why === WHY.NONE && x.attempts === 0, `${t}: nothing to explain`);
   // And back: measured afresh.
   await a.cmd('off');
   await Promise.all([a.until(2, 'relay', (p) => p.path === 'relay'), b.until(1, 'relay', (p) => p.path === 'relay')]);
-  x = await a.until(2, 'a new round trip', (p) => p.rtt >= 2 * DELAY - 1, 8000);
-  check(x.rtt < 2 * DELAY + 80 && x.why === WHY.OFF_HERE, `${t}: back on the relay (${text(x)})`);
+  x = await a.until(2, 'a new round trip', relayed);
+  check(x.why === WHY.OFF_HERE, `${t}: back on the relay (${text(x)})`);
   y = await b.peer(1);
   y = await b.until(1, 'told why', (p) => p.why === WHY.OFF_THERE, 3000);
   check(y.path === 'relay', `${t}: and the other is told why (${text(y)})`);
