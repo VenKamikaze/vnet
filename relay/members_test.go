@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -636,5 +637,66 @@ func TestMembersConcurrently(t *testing.T) {
 	}
 	if st := e.srv.Stats(); st.Panics != 0 {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// When the relay itself cuts off a client that stopped taking what was sent to
+// it (its network died while the room went on sending), the others hear that it
+// timed out: it closed nothing.
+func TestMembersWebSocketThatStopsTakingFramesTimedOut(t *testing.T) {
+	srv, err := New(Config{PingInterval: time.Hour, WSWriteTimeout: 300 * time.Millisecond,
+		MaxSessionsPerIP: 1e6, MaxRoomsPerIP: 1e6, MaxWSPerIP: 1e6, MaxPendingWSPerIP: 1e6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := srv.ListenUDP("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(srv.Handler())
+	gl := &gatedListener{Listener: ts.Listener}
+	ts.Listener = gl
+	ts.Start()
+	t.Cleanup(func() { gl.setBlocked(false); ts.Close(); srv.Close() })
+
+	host := dialUDP(t, udp.(*net.UDPAddr)).create()
+	ws := dialWS(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/vnet").join(host.room.code)
+	host.write(host.queryFrame(0))
+	listOf(t, host, "1#1 2#2")
+	gl.setBlocked(true)
+	host.write(host.dataFrame(ws.vaddr(), 1, 2, []byte("are you there")))
+	listOf(t, host, "1#1 | 2#2:timeout")
+}
+
+// The same for a WebTransport control stream that takes no more: a write that
+// passes its deadline, and a queue that overflows.
+func TestMembersWebTransportControlStreamThatStopsTimedOut(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		frames  int
+	}{
+		{"a write that takes too long", 300 * time.Millisecond, 1},
+		{"more frames than the queue holds", 30 * time.Second, wtCtlQueue + 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			th := newTestHub(t, func(c *Config) { c.WTWriteTimeout = tc.timeout })
+			host := th.mustCreate(ap("192.0.2.1", 1), 1)
+			c := th.wtClient("192.0.2.2").join(host.room.code)
+			if _, s := host.subscribe(); s != "1#1 2#2" {
+				t.Fatalf("list: %s", s)
+			}
+			th.clock.Advance(time.Second)
+			gate := make(chan struct{})
+			defer close(gate)
+			c.ctl.gate.Store(&gate)
+			for i := 0; i < tc.frames; i++ {
+				c.ctlSend([]byte{TypeKeepalive}) // each draws an answer
+			}
+			c.waitEnded()
+			if _, s := one(t, th.drain(), host); s != "1#1 | 2#2:timeout" {
+				t.Fatalf("list: %s", s)
+			}
+		})
 	}
 }

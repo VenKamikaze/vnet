@@ -152,7 +152,7 @@ type wtConn struct {
 	rxq    atomic.Int64 // bytes waiting for datagramForwarder (bounded by wtRxQueueBytes)
 	done   chan struct{}
 
-	idle      atomic.Bool // the QUIC connection died because nothing came from the client
+	lost      atomic.Bool // the connection failed for want of the client, not because it was closed
 	closeOnce sync.Once
 	goneOnce  sync.Once
 	badStream atomic.Int32
@@ -302,6 +302,7 @@ func (c *wtConn) enqueue(b []byte) {
 	case c.ctl <- b:
 	default:
 		h.stats.wtCtlOverflow.Add(1)
+		c.lost.Store(true) // it has stopped reading: as with a write that takes too long
 		c.close()
 	}
 }
@@ -320,22 +321,23 @@ func (c *wtConn) writeCtl(b []byte) error {
 	defer c.wmu.Unlock()
 	_ = st.SetWriteDeadline(time.Now().Add(c.hub.cfg.WTWriteTimeout))
 	_, err := st.Write(buf)
+	c.noteError(err)
 	return err
 }
 
-// noteError looks at why the session or its connection failed: a connection
-// that QUIC gave up for want of anything from the client is a member that timed
-// out, not one that closed.
+// noteError looks at why the session, its connection or a write to it failed: a
+// connection that QUIC gave up for want of anything from the client, or a
+// control stream that the client stopped taking, is a member that timed out, not
+// one that closed.
 func (c *wtConn) noteError(err error) {
-	var idle *quic.IdleTimeoutError
-	if errors.As(err, &idle) {
-		c.idle.Store(true)
+	if timedOut(err) {
+		c.lost.Store(true)
 	}
 }
 
 // howGone is how the member of a finished connection went (leftBy*).
 func (c *wtConn) howGone() byte {
-	if c.idle.Load() {
+	if c.lost.Load() {
 		return leftByTimeout
 	}
 	return leftByClose
@@ -370,6 +372,7 @@ func (c *wtConn) datagramWriter(ws wtSession) {
 		case b := <-c.out:
 			c.qbytes.Add(-int64(len(b)))
 			if err := ws.SendDatagram(b); err != nil {
+				c.noteError(err)
 				if errors.Is(err, errWTDatagramTooLarge) {
 					c.hub.stats.wtDatagramDrops.Add(1)
 					continue
