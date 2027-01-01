@@ -265,7 +265,7 @@ At most 1100 bytes, all integers big-endian:
 | 3 | `ANSWER` | the SDP as the browser made it | higher member only |
 | 4 | `CANDIDATE` | one ICE candidate line; empty: no more | |
 | 5 | `ACK` | empty | acknowledges one `seq`, all its fragments |
-| 6 | `NOPE` | why (1 byte, since 0.9.0; none up to 0.8.0): 1 direct paths are off here, 2 no peer connections here, 3 not now; 4 an attempt broke down here, do not wait for another; 0, absent or unknown: not said | "no": off here, no capability in common, no resources, not yet (see below), or a message of a session nobody agreed to |
+| 6 | `NOPE` | why (1 byte, since 0.9.0; none up to 0.8.0): 1 direct paths are off here, 2 no peer connections here, 3 not now; 4 this attempt broke down here (the sender asks again after its own backoff, if it has reason to); 0, absent or unknown: not said | "no": off here, no capability in common, no resources, not yet (see below), or a message of a session nobody agreed to |
 | 7 | `DOWN` | empty, or 1 byte (since 0.9.0): 1 because direct paths are now off here | "I have stopped using this session's path" |
 | 8 | `ECHO` | empty | "send this back" (0.9.0) |
 | 9 | `ECHO_REPLY` | empty | the answer, with the echo's `seq` |

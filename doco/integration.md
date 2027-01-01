@@ -180,7 +180,7 @@ The game goes on through the relay, and `vnet_peer_path()` says `VNET_PATH_RELAY
 | `LOST` | it was direct and broke; it is tried again | nothing; if it stays, the next attempt says more |
 | `FAILED` | something else: no resources, an unusable description, an attempt that ended before it could tell, one player with IPv4 addresses only and the other with IPv6 only | nothing; see the log |
 
-The reason is a **best guess**, made from the addresses the two browsers offered each other: a failed connection does not say why it failed. Show it; do not decide anything by it. It is that of the latest attempt that ended, stays while the next one runs, and goes when a path is up. No IP address is in it, nor in the log.
+The reason is a **best guess**, made from the addresses the two browsers offered each other: a failed connection does not say why it failed. Show it; do not decide anything by it. It is that of the latest attempt that ended, stays while the next one runs, and goes when a path is up; `OFF_THERE`, `NO_WEBRTC_THERE`, `REFUSED` and `NO_ANSWER` go as soon as the other side offers a path itself. No IP address is in it, nor in the log.
 
 `attempts` counts the attempts that failed in a row, paths that broke soon after they came up included. It stops at 5, after which vnet no longer tries by itself, and is 0 while there is a direct path.
 
