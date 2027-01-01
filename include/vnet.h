@@ -864,7 +864,9 @@ typedef struct vnet_peer_info {
     int rtt_ms;     /* round trip to the player's game on that path, in ms;
                        -1: not known (vnet_config.peer_rtt) */
     int why;        /* VNET_WHY_*: why the path is not direct, by the latest
-                       attempt that ended; it stays while the next one runs */
+                       attempt that ended; it stays while the next one runs,
+                       but for a refusal or no answer once the other side
+                       offers a path itself */
     int attempts;   /* attempts that failed in a row, paths that broke soon after
                        they came up included; at most 5, then vnet stops trying
                        by itself. 0 while there is a direct path */

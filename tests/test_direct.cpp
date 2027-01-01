@@ -4522,6 +4522,7 @@ TEST_F(PeerInfo, TheNextOwnerOfAnAddressInheritsNothing) {
         rtc.Event(rtc.created(), DIRECT_EV_MESSAGE, EchoPing(DIRECT_PING_HEARING | DIRECT_PING_REPLY, seq));
         Poll();
         ASSERT_EQ(Info(2).rtt_ms, 30);
+        Run(DIRECT_LATE_LIST_MS);  // (a path this old is the former member's)
         tp.in.push_back(Members::Frame(2, {{1, 1}, {2, 7}}));
         Poll();
         EXPECT_EQ(Why(2), VNET_WHY_NONE);
@@ -4567,6 +4568,174 @@ TEST_F(PeerInfo, WithoutAListFromTheRelayEverythingStillShows) {
     Rx(2, DIRECT_T_ECHO_REPLY, 0, seq);
     EXPECT_EQ(Info(2).rtt_ms, 40);
     EXPECT_EQ(Why(2), VNET_WHY_OFF_HERE);
+}
+
+// ---- the address changes hands: what is the former member's and what is not
+
+class Handover : public PeerInfo {
+protected:
+    uint16_t rev = 0;
+    // Start with a list on which 1, 2 (id `id`) are in the room.
+    void Room(int octet = 1, int id = 2) {
+        cfg.peer_rtt = 1;
+        cfg.members = 1;
+        Start(octet);
+        rev = 0;
+        List({{1, 1}, {2, id}});
+    }
+    void List(const std::vector<std::pair<int, int>> &who) {
+        tp.in.push_back(Members::Frame(++rev, who));
+        Poll();
+    }
+    // The round trip on the direct path to 2, as measured now.
+    void ExpectMeasuredOnTheChannel() {
+        ChanEchoes();  // (what went out before)
+        int seq = ChanEcho(30);
+        rtc.Event(rtc.created(), DIRECT_EV_MESSAGE, EchoPing(DIRECT_PING_HEARING | DIRECT_PING_REPLY, seq));
+        Poll();
+        ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
+        EXPECT_EQ(Info(2).rtt_ms, 30);
+    }
+};
+
+// Our HELLO to the former member is unanswered; the new one answers it.
+TEST_F(Handover, AWaitingHelloAnsweredByTheNewMemberIsItsOwn) {
+    // (A program that polls once a second takes 8 s over its 8 HELLOs.)
+    for (int polls : {0, 5}) {
+        SCOPED_TRACE(polls);
+        Room();
+        SendTo(2);
+        Poll();
+        for (int i = 0; i < polls; i++) {
+            clk.now += 1000;
+            tp.in.push_back(B({RELAY_T_KEEPALIVE}));
+            Poll();
+        }
+        ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+        if (polls) {  // the next of them, for Up() to answer
+            tp.out.clear();
+            clk.now += 1000;
+            Poll();
+        }
+        List({{1, 1}, {2, 7}});
+        Up(2);
+        ExpectMeasuredOnTheChannel();
+    }
+}
+
+// The list is late: the new member has connected before it arrives.
+TEST_F(Handover, APathMadeBeforeALateListIsTheNewMembers) {
+    for (int after : {0, 1000}) {
+        SCOPED_TRACE(after);
+        Room();
+        Up(2);
+        Run(after, 2);
+        List({{1, 1}, {2, 7}});
+        ExpectMeasuredOnTheChannel();
+        peers_ping = false;
+        Run(DIRECT_SILENT_MS + 100);
+        EXPECT_EQ(Why(2), VNET_WHY_LOST) << "its own";
+        peers_ping = true;
+    }
+}
+
+TEST_F(Handover, ARefusalByTheNewMemberToAWaitingHelloShows) {
+    Room();
+    SendTo(2);
+    Poll();
+    uint32_t s = Sent(DIRECT_T_HELLO).at(0).session;
+    List({{1, 1}, {2, 7}});
+    Rx(2, DIRECT_T_NOPE, s, 0, {DIRECT_NO_OFF});
+    EXPECT_EQ(Why(2), VNET_WHY_OFF_THERE);
+}
+
+// Somebody leaves while the game still sends to them for a moment; the next
+// one inherits nothing of the attempt to nobody, and is asked.
+TEST_F(Handover, AnAttemptAtAVacantAddressIsNotTheNextOnes) {
+    Room();
+    Up(2);
+    Run(DIRECT_ATTEMPT_MS, 2);
+    rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+    Poll();
+    List({{1, 1}});
+    Run(4000, 2);  // traffic counts for a while yet
+    List({{1, 1}, {2, 7}});
+    EXPECT_EQ(Why(2), VNET_WHY_NONE);
+    EXPECT_EQ(Info(2).attempts, 0);
+    tp.out.clear();
+    Run(DIRECT_HELLO_START_MS, 2);
+    EXPECT_FALSE(Sent(DIRECT_T_HELLO).empty()) << "no backoff of the former's";
+}
+
+// Turned down by the former member: that says nothing of the next.
+TEST_F(Handover, ARefusalEndsWithTheMemberWhoRefused) {
+    for (bool left_first : {false, true}) {
+        Room();
+        SendTo(2);
+        Poll();
+        Rx(2, DIRECT_T_NOPE, Sent(DIRECT_T_HELLO).at(0).session, 0, {DIRECT_NO_OFF});
+        ASSERT_EQ(Why(2), VNET_WHY_OFF_THERE);
+        if (left_first) List({{1, 1}});
+        List({{1, 1}, {2, 7}});
+        EXPECT_EQ(Why(2), VNET_WHY_NONE);
+        tp.out.clear();
+        Run(DIRECT_HELLO_START_MS + 100, 2);
+        EXPECT_FALSE(Sent(DIRECT_T_HELLO).empty()) << left_first;
+    }
+}
+
+// Whoever leaves and rejoins at will gets no more attempts for it.
+TEST_F(Handover, LeavingAndRejoiningDoesNotRemoveTheBackoff) {
+    Room();
+    int id = 2;
+    for (int i = 0; i < 200; i++) {  // 20 s, ten times a second
+        List({{1, 1}});
+        List({{1, 1}, {2, ++id}});
+        SendTo(2);
+        Run(50, 2);
+        for (auto &h : Sent(DIRECT_T_HELLO)) {
+            // It agrees, and sends a description that we refuse.
+            Rx(2, DIRECT_T_HELLO, h.session, 0, kCaps);
+            rtc.Event(rtc.created(), DIRECT_EV_DESCRIPTION, Str2Bytes("our offer"));
+            Poll();
+            Rx(2, DIRECT_T_ANSWER, h.session, 1, Str2Bytes("v=0\r\nm=audio 9 RTP/AVP 0\r\n"));
+        }
+        Run(50, 2);
+    }
+    EXPECT_GE(rtc.created(), 1);
+    EXPECT_LE(rtc.created(), 3);
+}
+
+// The first list says who is here, not that anybody is new.
+TEST_F(Handover, TheFirstListForgetsNothing) {
+    cfg.members = 1;
+    Start(1);
+    rev = 0;
+    ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
+    List({{1, 1}, {2, 2}});
+    EXPECT_EQ(Why(2), VNET_WHY_SAME_SITE);
+    EXPECT_EQ(Info(2).attempts, 1);
+}
+
+// A list that is late about a member who has already refused us costs one more
+// question, not one after another.
+TEST_F(Handover, ALateListAfterARefusalIsOneMoreQuestion) {
+    Room();
+    List({{1, 1}});
+    SendTo(2);
+    Poll();
+    Rx(2, DIRECT_T_NOPE, Sent(DIRECT_T_HELLO).at(0).session, 0, {DIRECT_NO_OFF});
+    List({{1, 1}, {2, 7}});
+    int asked = 0;
+    for (int i = 0; i < 600; i++) {  // a minute
+        Run(100, 2);
+        for (auto &h : Sent(DIRECT_T_HELLO)) {
+            asked++;
+            Rx(2, DIRECT_T_NOPE, h.session, 0, {DIRECT_NO_OFF});
+        }
+    }
+    EXPECT_EQ(asked, 1);
+    EXPECT_EQ(Why(2), VNET_WHY_OFF_THERE);
 }
 
 // ---- one member against the others' round trips

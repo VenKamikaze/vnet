@@ -1244,8 +1244,15 @@ void vnet__direct_forget(vnet_direct *d, uint8_t octet) {
     path *p = &d->paths[octet];
     p->why = VNET_WHY_NONE;
     p->fails = 0;
-    p->retry_at = 0;
-    p->former = p->state == D_PROBING || p->state == D_DIRECT;
+    // No backoff of the former member's, but no more attempts for leaving and
+    // coming back than one in DIRECT_HELLO_START_MS.
+    p->retry_at = p->started ? p->started + DIRECT_HELLO_START_MS : 0;
+    // Who refused has gone: ask again.
+    if (p->state == D_REFUSED) p->state = D_FAILED;
+    // A HELLO still unanswered is for whoever has the address, and what was
+    // agreed just now may be the new member's (DIRECT_LATE_LIST_MS).
+    p->former = (p->state == D_PROBING || p->state == D_DIRECT) && p->agreed &&
+                d->last_poll - p->started > DIRECT_LATE_LIST_MS;
     forget_rtt(p);
 }
 

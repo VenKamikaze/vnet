@@ -510,11 +510,13 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
             if (st->phase == RC_READY) {
                 uint16_t before[256];
                 memcpy(before, st->members.here, sizeof before);
+                int had = st->members.rev != 0;  // (the first list changes nothing)
                 if (!vnet__members_frame(&st->members, st->octet, p, n)) break;
                 st->last_rx = now;
-                // What was found out about a member who is gone says nothing any more.
+                // What was found out about an address says nothing any more once
+                // the member there has gone, or another has come.
                 for (int o = 0; o < 256; o++)
-                    if (before[o] && st->members.here[o] != before[o]) vnet__direct_forget(st->direct, (uint8_t)o);
+                    if (had && st->members.here[o] != before[o]) vnet__direct_forget(st->direct, (uint8_t)o);
             }
             break;
         case RELAY_T_DATA:

@@ -134,9 +134,12 @@ async function twoNew({ browser, other, web }) {
   // And back: measured afresh.
   await a.cmd('off');
   await Promise.all([a.until(2, 'relay', (p) => p.path === 'relay'), b.until(1, 'relay', (p) => p.path === 'relay')]);
-  x = await a.until(2, 'a new round trip', relayed);
+  // The first value seen over the relay tells: measured afresh, it is all of
+  // the way round. One smoothed on from the direct path's would be far below.
+  x = await a.until(2, 'a new round trip', (p) => p.path === 'relay' && p.rtt !== -1);
+  check(x.rtt >= 2 * DELAY - 1, `${t}: measured afresh, not on from the direct path's (${x.rtt} ms)`);
+  x = await a.until(2, 'a round trip over the relay again', relayed);
   check(x.why === WHY.OFF_HERE, `${t}: back on the relay (${text(x)})`);
-  y = await b.peer(1);
   y = await b.until(1, 'told why', (p) => p.why === WHY.OFF_THERE, 3000);
   check(y.path === 'relay', `${t}: and the other is told why (${text(y)})`);
   await flows(t, a, b);

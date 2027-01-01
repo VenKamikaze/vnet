@@ -67,6 +67,10 @@
 #define DIRECT_TAIL_MS 1000u            // none this soon after switching to the path,
 #define DIRECT_TAILS 4                  // but only the first few times
 // The round trip to each player (doco/20-peer-info.md)
+// The list of who is in the room can come after a new member's first messages
+// (the relay may hold it back for a second): what began within this time of it
+// is taken to be with whoever has the address now.
+#define DIRECT_LATE_LIST_MS 3000u
 #define DIRECT_ECHO_MS 2000u         // between two echoes to one player,
 #define DIRECT_ECHO_EARLY_MS 1000u   // after a change of path: not sooner than this after the last
 #define DIRECT_ECHO_GAP_MS 100u      // and between any two: with many players the turns are longer
@@ -171,7 +175,8 @@ int vnet__direct_path(const vnet_direct *d, uint8_t octet);  // VNET_PATH_*
 // Fill in rtt_ms, why and attempts for 10.0.0.<octet> (which keeps rtt_ms -1
 // and why NONE as given when it is no peer).
 void vnet__direct_info(const vnet_direct *d, uint8_t octet, uint64_t now, vnet_peer_info *out);
-// The member who had 10.0.0.<octet> is gone: forget its round trip and reason.
+// The member at 10.0.0.<octet> has gone, or a new one has come: forget what was
+// found out about the address.
 void vnet__direct_forget(vnet_direct *d, uint8_t octet);
 // 1: send the relay a STUN_QUERY now (it is counted as sent).
 int vnet__direct_stun_query(vnet_direct *d, uint64_t now);
