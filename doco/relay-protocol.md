@@ -229,7 +229,7 @@ An attacker who has stolen a token can send as that member, and can cause one 9-
 
 ## Peer control messages
 
-Since vnet 0.6.0 two members can agree to exchange datagrams **directly** (WebRTC data channels between browsers; [brief 16](16-direct-peer-paths.md)). They arrange that with messages to each other. These are a convention between clients inside protocol version 1, not relay frames: the relay sees ordinary `DATA` with **both ports 0**, addressed to the other member, and forwards it unchanged, with the sender's address filled in as always. No relay needs an upgrade for it.
+Since vnet 0.6.0 two members can agree to exchange datagrams **directly** (WebRTC data channels between browsers; [brief 16](16-direct-peer-paths.md)). They arrange that with messages to each other. These are a convention between clients inside protocol version 1, not relay frames: the relay sees ordinary `DATA` with **both ports 0**, addressed to the other member, and forwards it unchanged, with the sender's address filled in as always. No relay needs an upgrade for it. Since vnet 0.9.0 they also say why there is no direct path and measure the [round trip](#the-round-trip) ([brief 20](20-peer-info.md)).
 
 **Port 0.** No socket has port 0, so `DATA` with both ports 0 never carries game data. It means:
 
@@ -253,9 +253,9 @@ At most 1100 bytes, all integers big-endian:
 'V' 'D'  ver(1)  type(1)  session(4)  seq(2)  frag(1)  nfrags(1)  body
 ```
 
-- `ver` is 1. Unknown versions and types are ignored.
-- `session` names one attempt. The member with the **lower** address draws it at random (never 0); it is 0 only in a `HELLO` with which the higher member asks for an attempt, and in the `NOPE` to such a `HELLO`.
-- `seq` counts the `OFFER`/`ANSWER`, `CANDIDATE` and `DOWN` messages one member sends in one session, from 1. vnet takes no more than 63 in a session. It is 0 in `HELLO` and `NOPE`, and in an `ACK` it is the number acknowledged.
+- `ver` is 1. Unknown versions and types are ignored. Further bytes of a body are, where the table gives it a length.
+- `session` names one attempt. The member with the **lower** address draws it at random (never 0); it is 0 in a `HELLO` with which the higher member asks for an attempt, in the `NOPE` to such a `HELLO`, and in `ECHO` and `ECHO_REPLY`.
+- `seq` counts the `OFFER`/`ANSWER`, `CANDIDATE` and `DOWN` messages one member sends in one session, from 1. vnet takes no more than 63 in a session. It is 0 in `HELLO` and `NOPE`, in an `ACK` it is the number acknowledged, and in `ECHO` and `ECHO_REPLY` the number of the echo.
 - `frag` and `nfrags`: an `OFFER` or `ANSWER` longer than 1088 bytes is cut into up to 8 fragments of 1088 bytes (the last may be shorter) with the same `seq`. Everything else has `frag` 0 and `nfrags` 1.
 
 | Type | | Body | |
@@ -265,8 +265,12 @@ At most 1100 bytes, all integers big-endian:
 | 3 | `ANSWER` | the SDP as the browser made it | higher member only |
 | 4 | `CANDIDATE` | one ICE candidate line; empty: no more | |
 | 5 | `ACK` | empty | acknowledges one `seq`, all its fragments |
-| 6 | `NOPE` | empty | "no": off here, no capability in common, no resources, not yet (see below), or a message of a session nobody agreed to |
+| 6 | `NOPE` | why (1 byte, since 0.9.0; none up to 0.8.0): 1 direct paths are off here, 2 no peer connections here, 3 not now; 0, absent or unknown: not said | "no": off here, no capability in common, no resources, not yet (see below), or a message of a session nobody agreed to |
 | 7 | `DOWN` | empty | "I have stopped using this session's path" |
+| 8 | `ECHO` | empty | "send this back" (0.9.0) |
+| 9 | `ECHO_REPLY` | empty | the answer, with the echo's `seq` |
+
+A receiver of a `NOPE` shows 1 and 2 to its game; 3 (too early, or no resources) tells it nothing new about the path. Clients up to 0.8.0 do not read the body and ignore types 8 and 9.
 
 ### Exchange
 
@@ -295,11 +299,20 @@ One negotiated data channel (id 0, unordered, no retransmissions). A message is 
 Messages with both ports 0 are not datagrams:
 
 - **Proof:** no payload. Sent when the channel opens and every 250 ms until something arrives. A member uses the channel once it is open **and** something has arrived on it.
-- **Ping:** at least one byte of payload. Bit 0 of the first byte: "I hear you on this channel" (something has arrived in the last 1.1 s); ignore other bits and further bytes. From then on a member sends one whenever it has sent nothing on the channel for 200 ms, and at once when bit 0 changes. Nothing answers a ping.
+- **Ping:** at least one byte of payload. Bit 0 of the first byte: "I hear you on this channel" (something has arrived in the last 1.1 s). From then on a member sends one whenever it has sent nothing on the channel for 200 ms, and at once when bit 0 changes. Since 0.9.0 a ping can be an echo (bit 1) or the answer to one (bit 2), with the echo's number in the next two bytes; see [the round trip](#the-round-trip). Ignore other bits and further bytes. Nothing else answers a ping.
 
 A datagram on the channel says "I hear you" too, so **a member may send datagrams on the channel only while it hears the other side and the last message from there said that it is heard** (in the first 1.1 s the second half is taken for granted). Otherwise it sends them through the relay, and keeps the channel and the pings. It goes back when both are true again; vnet waits until it has heard the other side for 0.5 s, longer after repeated silences. After 15 s of silence it gives the session up with a `DOWN`.
 
 The direct paths are not told when a member leaves ([`MEMBERS`](#members) is for the game), so the other end of a channel can be a former member whose address has a new owner. Such a member may say anything on the channel, "I don't hear you" included, so its word proves nothing. The sign is: datagrams from that address through the relay, and after them a datagram on the channel, or this side's own return to the channel, whatever brought it about (an "I hear you", or a timer that has run out since). An honest peer gives that sign too, when it comes back after a silence, and one outage can make it do so more than once. vnet closes the channel at the third such case, counts at most two a second, and leaves out the first four times it starts to use the channel, with the second that follows. The path is then set up anew, which only the owner of the address can do, because signalling goes through the relay.
+
+### The round trip
+
+A client that wants to know how far another member's program is (vnet: `vnet_config.peer_rtt`) sends it an echo by the way its datagrams take at that moment: an `ECHO` through the relay, or a ping with bit 1 on the channel. The answer is an `ECHO_REPLY`, or a ping with bit 2, with the same number.
+
+- **Every member that knows them answers**, whether it measures itself or has direct paths on or not, by the way the echo came: at most once in 250 ms per peer, and 20 a second in all with a burst of 32, apart from the other budgets. An answer counts against the answerer's rate limit at the relay, which is what these limits protect.
+- vnet sends one every 2 s for each member the game has exchanged datagrams with in the last 5 s, and at most 10 a second in all. With no game traffic none is sent, so they do not keep an idle room open.
+- Only the newest echo to a member counts, only if answered by the way it went, once, and within 2 s. vnet drops the sample if it did not run for more than 250 ms while the echo was out, since that would measure its own standstill.
+- With `-direct=off` the relay drops `ECHO` and `ECHO_REPLY` with the rest.
 
 ## Limits
 
@@ -410,7 +423,7 @@ The vnet backends implement this; another client should:
 - [STUN servers](#stun-servers) (vnet 0.8.0) added `0x0B` and `0x84` in the same way. An older relay ignores the question; an older client never asks, so it never gets the answer.
 - [Members](#members) (vnet 0.9.0) added `0x0C` and `0x85` in the same way. An older relay ignores the question; an older client never asks, so it never gets a list.
 - The WebTransport carriage (control stream with 2-byte lengths, `DATA` in datagrams) is part of version 1; it adds no frame types.
-- [Peer control messages](#peer-control-messages) (vnet 0.6.0) are a convention between clients inside version 1; they have a version byte of their own and change no frame.
+- [Peer control messages](#peer-control-messages) (vnet 0.6.0) are a convention between clients inside version 1; they have a version byte of their own and change no frame. vnet 0.9.0 added the body of `NOPE`, the types 8 and 9 and two bits of the channel's ping, all of which older clients ignore.
 - Not in version 1, and left to later briefs: broadcast addresses, host migration, rejoin after a drop (Bit Riot brief 13), encryption of the UDP path, and the items under Future extensions.
 
 ## Future extensions

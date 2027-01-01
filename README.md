@@ -42,7 +42,7 @@ FetchContent_MakeAvailable(vnet)
 target_link_libraries(mygame PRIVATE vnet::vnet)
 ```
 
-Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17), `v0.8.0` (a STUN server in the relay, for direct paths inside a LAN, brief 18), `v0.9.0` (join and leave notices, brief 19). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
+Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17), `v0.8.0` (a STUN server in the relay, for direct paths inside a LAN, brief 18), `v0.9.0` (join and leave notices, brief 19; each player's round trip and why a path is not direct, brief 20). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
 
 Or install it and use `find_package`:
 
@@ -144,7 +144,7 @@ The two steps are separate, and so are their fallbacks:
 - **WebRTC never replaces the relay connection.** The players set up their direct paths through the relay and fall back to it, so a player who loses the relay loses the session, direct paths included.
 - **There is no TURN server and no fallback to one.** The relay already does that job.
 
-`vnet_status()` names the transport to the relay (`st.transport`: `"relay-wt"`, `"relay-ws"` or `"relay-udp"`). `vnet_peer_path(v, &peer)` tells whether one player is reached directly or through the relay.
+`vnet_status()` names the transport to the relay (`st.transport`: `"relay-wt"`, `"relay-ws"` or `"relay-udp"`). `vnet_peer_path(v, &peer)` tells whether one player is reached directly or through the relay, and `vnet_get_peer_info()` the round trip to that player (with `vnet_config.peer_rtt`) and, if the path is not direct, [the likely reason](doco/integration.md#when-there-is-no-direct-path).
 
 ### Compared
 
