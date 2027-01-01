@@ -21,6 +21,7 @@ Each brief (`NN-*.md`) is one implement → review → merge cycle. Brief number
 | 16 | [Direct peer paths: WebRTC data channels between browsers](16-direct-peer-paths.md) | 15 | done |
 | 17 | [Room list: a page of the games on a relay](17-room-list.md) | 16 | done |
 | 18 | [Direct paths inside a LAN: a STUN server in the relay](18-lan-stun.md) | 16, 17 | done |
+| 19 | [Who is in the room: join and leave notices](19-member-notices.md) | 10, 17, 18 | in progress |
 
 **State (27 Dec 2026): brief 17 is done, reviewed twice and merged into `claude` (CMake version 0.7.0, branch `vnet/17-room-list`) and, with 0.6.0, into `main` (30 Dec 2026); not tagged yet.** **State (24 Dec 2026): brief 16 is done and merged into `claude` (CMake version 0.6.0, branch `vnet/16-direct-peer-paths`); `v0.6.0` tags the merge (27 Dec 2026, after a test of doomlegacy-browser with direct paths).** **State (14 Nov 2026): brief 15 is done and merged into `claude` (CMake version 0.5.0, branch `vnet/15-wt-datagram-bursts`); `v0.5.0` tags the merge.** **State (29 Oct 2026):** 06, 10, 11 and 14 are done and merged into `claude` (14: merge eb1feeb, CMake version 0.4.0). Releases are tagged: `v0.1.0` (06), `v0.2.0` (10), `v0.3.0` (11), `v0.4.0` (14). Consumers pin a tag. CI (GitHub Actions) runs on pushes to `main`, `claude`, `vnet/**` and `fix/**`, and is green on all seven jobs; it never ran before 29 Oct because the workflow file was invalid YAML.
 
