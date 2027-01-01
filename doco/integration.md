@@ -233,7 +233,7 @@ addEventListener('pagehide', () => Module._game_leave());
 addEventListener('pageshow', (e) => { if (e.persisted) Module._game_join_again(); });
 ```
 
-What it brought in tests on one machine: a Firefox page reloaded over WebTransport, `CLOSED` after 7.7 s became `BYE` after 0.3 s; Firefox closed as a whole, `TIMED_OUT` after 18.5 s became 0.3 s (one run); a reloaded Chromium page was reported as `BYE` at once. Closing the whole of Chromium was not helped (one run). It is best effort, and your timeouts stay.
+What it brought in tests on one machine: a Firefox page reloaded over WebTransport, `CLOSED` after 7.7 s became `BYE` after 0.3 s; Firefox closed as a whole, `TIMED_OUT` after 18.5 s became 0.3 s (one run); a reloaded Chromium page was reported as `BYE` at once. Closing the whole of Chromium was not helped (one run). Over a WebSocket Firefox has closed the socket before `pagehide` runs, so there the others hear `CLOSED`, at once, handler or not. It is best effort, and your timeouts stay.
 
 `pagehide` also fires, with `event.persisted` true, for a page that the browser keeps and may show again (the back/forward cache). Leave then too: such a page does not run, and its connection is not one to count on. If it is shown again (`pageshow` with `persisted`), create a new context and join again; the player is a new one, with a new id.
 

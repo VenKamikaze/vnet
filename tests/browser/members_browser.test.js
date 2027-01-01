@@ -6,7 +6,7 @@
 // others within 2 s. Also, for each released version given: a new page on its
 // relay, which knows nothing of this, and its clients on the new relay.
 //
-//   node members_browser.test.js --relay-bin PATH --web-dir DIR
+//   node members_browser.test.js --relay-bin PATH --web-dir DIR --peer-bin PATH
 //        [--old NAME=DIR[,NAME=DIR]] [--browser chromium|firefox]
 //
 // Each DIR holds that version's vnet-relay and relay_peer, and maybe wasm/.
@@ -22,6 +22,7 @@ const OLD = arg('old', '').split(',').filter(Boolean).map((s) => {
   const [name, dir] = s.split('=');
   return { name, relayBin: `${dir}/vnet-relay`, peerBin: `${dir}/relay_peer`, webDir: `${dir}/wasm` };
 });
+const PEER_BIN = arg('peer-bin');
 const WITHIN_MS = 2000;  // a closed tab is known to the others
 
 const children = [];
@@ -139,6 +140,111 @@ async function closedTab(browser, webOrigin, relay, transport, url, extra) {
   await host.ctx.close();
 }
 
+// A page that leaves in its "pagehide" handler (?bye=1), reloaded: the others
+// hear BYE at once. Except from Firefox over a WebSocket, which has closed the
+// socket before "pagehide" runs: they hear of it at once all the same.
+async function reloadWithGoodbye(browser, webOrigin, transport, url, extra) {
+  console.log(`${BROWSER}: a reload with the pagehide handler, over ${transport}`);
+  const open = (room, more = {}) => openPeerPage(browser, webOrigin, url, room,
+    { members: '1', count: '5', timeout: '60000', ...extra, ...more });
+  const host = await open(null);
+  const { code } = await pageRoom(host);
+  await logged(host, /^MEMBERS 1$/);
+  const a = await open(code, { bye: '1' });
+  await pageRoom(a);
+  await logged(host, /^JOINED 10\.0\.0\.2 id=2 /);
+  await logged(a, /^MEMBERS 2$/);
+  await new Promise((r) => setTimeout(r, 1200));  // (past the room's last round)
+  const t0 = Date.now();
+  await a.page.reload();
+  await logged(host, /^LEFT 10\.0\.0\.2 id=2 why=/);
+  const took = Date.now() - t0;
+  await logged(host, /^JOINED 10\.0\.0\.\d id=3 /);
+  const seen = (await notices(host)).slice(1);
+  const why = BROWSER === 'firefox' && transport === 'relay-ws' ? '(bye|closed)' : 'bye';
+  check(new RegExp(`^LEFT 10\\.0\\.0\\.2 id=2 why=${why}$`).test(seen[0]) && took <= WITHIN_MS && host.errors.length + a.errors.length === 0,
+    `${transport}: a reloaded page that says goodbye is reported as leaving after ${took} ms: ` + JSON.stringify(seen));
+  await a.ctx.close();
+  await host.ctx.close();
+}
+
+// A native member of `code`, which stays until it is killed.
+function nativeMember(udp, code) {
+  const child = spawn(PEER_BIN, ['--relay', udp, '--room', code, '--members', '--timeout', '120000'], { stdio: 'ignore' });
+  children.push(child);
+  return child;
+}
+
+// WebTransport: a list far longer than any other frame on the control stream.
+async function fullRoom(browser, webOrigin) {
+  console.log(`${BROWSER}: a room of 21 over relay-wt`);
+  const relay = await relayWith(['-wt', '127.0.0.1:0', '-dev-cert', '-max-members', '32']);
+  const host = await openPeerPage(browser, webOrigin, `https://${relay.wt}/vnet`, null,
+    { backend: 'wt', cert: relay.certHash, members: '1', timeout: '120000' });
+  const { code } = await pageRoom(host);
+  await logged(host, /^MEMBERS 1$/);
+  const guests = Array.from({ length: 20 }, () => nativeMember(relay.udp, code));
+  await logged(host, /^MEMBERS 21$/);
+  check(await count(host, /^JOINED /) === 20 && host.errors.length === 0, 'the page is told of all 20, in lists of up to 89 bytes');
+  guests.forEach((g) => g.kill('SIGTERM'));
+  await host.ctx.close();
+}
+
+// Runs in the page: once window.__flood is set, the next MEMBERS list arrives
+// 400 times in one piece, so more of them than the control queue holds are
+// queued before C can take any.
+function floodScript() {
+  if (typeof WebTransport === 'undefined') return;  // (Firefox: about:blank)
+  const make = WebTransport.prototype.createBidirectionalStream;
+  WebTransport.prototype.createBidirectionalStream = async function (...args) {
+    const bs = await make.apply(this, args);
+    const reader = bs.readable.getReader();
+    let acc = new Uint8Array(0);
+    const join = (parts) => {
+      const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      let at = 0;
+      for (const p of parts) { out.set(p, at); at += p.length; }
+      return out;
+    };
+    const read = async () => {
+      for (;;) {
+        const out = [];
+        while (acc.length >= 2 && acc.length >= 2 + (acc[0] << 8 | acc[1])) {
+          const frame = acc.slice(0, 2 + (acc[0] << 8 | acc[1]));
+          acc = acc.slice(frame.length);
+          let times = 1;
+          if (window.__flood && frame[2] === 0x85) { window.__flood = false; times = window.__flooded = 400; }
+          for (let i = 0; i < times; i++) out.push(frame);
+        }
+        if (out.length) return { done: false, value: join(out) };
+        const r = await reader.read();
+        if (r.done) return r;
+        acc = join([acc, r.value]);
+      }
+    };
+    return { writable: bs.writable, readable: { getReader: () => ({ read }) } };
+  };
+}
+
+async function unpolledLists(browser, webOrigin, relay) {
+  console.log(`${BROWSER}: more lists than the control queue holds, over relay-wt`);
+  const host = await openPeerPage(browser, webOrigin, `https://${relay.wt}/vnet`, null,
+    { backend: 'wt', cert: relay.certHash, members: '1', timeout: '120000' }, floodScript);
+  const { code } = await pageRoom(host);
+  await logged(host, /^MEMBERS 1$/);
+  await host.page.evaluate(() => { window.__flood = true; });
+  const a = nativeMember(relay.udp, code);
+  await logged(host, /^MEMBERS 2$/);
+  const b = nativeMember(relay.udp, code);
+  await logged(host, /^MEMBERS 3$/);
+  check(await host.page.evaluate(() => window.__flooded) === 400 && await count(host, /^RESULT .*"ok":false/) === 0 &&
+    host.errors.length === 0,
+    'the session holds, and the next member is reported: ' + JSON.stringify(await notices(host)));
+  a.kill('SIGTERM');
+  b.kill('SIGTERM');
+  await host.ctx.close();
+}
+
 // Two pages that exchange their datagrams as they always have; --members on
 // each if `members`.
 async function pair(browser, webOrigin, relay, members) {
@@ -205,6 +311,11 @@ async function main() {
     await closedTab(browser, webOrigin, relay, 'relay-ws', `ws://${relay.http}/vnet`, { backend: 'ws' });
     await closedTab(browser, webOrigin, relay, 'relay-wt', `https://${relay.wt}/vnet`,
       { backend: 'wt', cert: relay.certHash });
+    await reloadWithGoodbye(browser, webOrigin, 'relay-ws', `ws://${relay.http}/vnet`, { backend: 'ws' });
+    await reloadWithGoodbye(browser, webOrigin, 'relay-wt', `https://${relay.wt}/vnet`,
+      { backend: 'wt', cert: relay.certHash });
+    await fullRoom(browser, webOrigin);
+    await unpolledLists(browser, webOrigin, relay);
     for (const old of OLD) await oldClient(browser, webOrigin, relay, old);
     for (const old of OLD) await oldRelay(browser, webOrigin, old);
   } finally {
@@ -214,7 +325,7 @@ async function main() {
   }
 }
 
-if (!arg('relay-bin') || !arg('web-dir')) { console.error('--relay-bin and --web-dir are required'); process.exit(2); }
+if (!arg('relay-bin') || !arg('web-dir') || !PEER_BIN) { console.error('--relay-bin, --web-dir and --peer-bin are required'); process.exit(2); }
 main().then(() => {
   const n = failureCount();
   console.log(n ? `${n} FAILED` : 'all passed');

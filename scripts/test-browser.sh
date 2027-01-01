@@ -130,7 +130,7 @@ rooms() {  # rooms BROWSER
 }
 members() {  # members BROWSER
     node "$root/tests/browser/members_browser.test.js" --browser "$1" --firefox-bin "$firefox" \
-        --relay-bin "$out/vnet-relay" --web-dir "$out/wasm" \
+        --relay-bin "$out/vnet-relay" --peer-bin "$out/native/relay_peer" --web-dir "$out/wasm" \
         --old "v0.5.0=$out/old-v0.5.0,v0.6.0=$out/old-v0.6.0,v0.7.0=$out/old-v0.7.0,v0.8.0=$out/old-v0.8.0"
 }
 echo "== Chromium: the room list"
