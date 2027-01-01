@@ -28,6 +28,6 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/vnet-relay ./cmd/v
 
 FROM scratch
 COPY --from=build /out/vnet-relay /vnet-relay
-EXPOSE 7777/udp 8080/tcp 4433/udp
+EXPOSE 7777/udp 8080/tcp 4433/udp 3478/udp
 USER 65534:65534
 ENTRYPOINT ["/vnet-relay"]

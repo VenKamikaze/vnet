@@ -18,7 +18,9 @@
 // through may_answer(); the messages of a session it has with us through ack_new()
 // and ack_again(); and new sessions are limited by start_for_peer().
 #include "direct.h"
+#include "relay_proto.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -114,7 +116,11 @@ struct vnet_direct {
     const direct_rtc_ops *ops;  // NULL: no path type in this build or page
     void *rtc;
     int own_rtc_tried;
-    char *ice;  // ICE server URLs, one per line
+    char *ice;       // ICE server URLs, one per line: the game's, then the relay's
+    size_t ice_game;  // the length of the game's part
+    uint8_t stun_sent;  // STUN_QUERY frames so far
+    uint8_t stun_done;  // answered
+    uint64_t stun_next;
     uint8_t self;  // 0: not in a room
     int probing;   // how many entries are PROBING
     int scan;      // where the next search for a peer to try begins, so that all get their turn
@@ -493,6 +499,21 @@ static void promote(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
 
 // ------------------------------------------------------- control messages in
 
+// A new peer connection, 0 if there can be none. A browser may refuse the whole
+// list of servers for one of them (Firefox does for a port it blocks), and the
+// relay's are only an addition: without them, then. (A net for what
+// blocked_port() does not know.)
+static int make_pc(vnet_direct *d, int offerer) {
+    int pc = d->ops->create(d->rtc, offerer, d->ice);
+    char *relays = d->ice + d->ice_game, first = *relays;
+    if (pc || !first) return pc;
+    *relays = 0;
+    pc = d->ops->create(d->rtc, offerer, d->ice);
+    if (pc) vnet__logf(d->v, VNET_LOG_WARN, "the browser refuses the relay's STUN servers (a blocked port?): not using them");
+    else *relays = first;  // it was not them
+    return pc;
+}
+
 static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, const uint8_t *body, size_t len,
                      uint64_t now) {
     int lower = we_offer(d, octet);
@@ -509,7 +530,7 @@ static void on_hello(vnet_direct *d, uint8_t octet, path *p, uint32_t session, c
         // The answer to our HELLO (only we choose sessions).
         if (p->state != D_PROBING || p->agreed || session != p->session) return;
         p->agreed = 1;
-        p->pc = d->ops->create(d->rtc, 1, d->ice);
+        p->pc = make_pc(d, 1);
         if (!p->pc) {
             send_nope(d, octet, session);
             fail_attempt(d, octet, p, "no peer connection", 0, now);
@@ -625,7 +646,7 @@ static void on_description(vnet_direct *d, uint8_t octet, path *p, uint8_t type,
         return;
     }
     if (!lower) {
-        p->pc = d->ops->create(d->rtc, 0, d->ice);
+        p->pc = make_pc(d, 0);
         if (!p->pc) {
             send_nope(d, octet, session);
             fail_attempt(d, octet, p, "no peer connection", 0, now);
@@ -1006,6 +1027,132 @@ int vnet__direct_path(const vnet_direct *d, uint8_t octet) {
     }
 }
 
+// -------------------------------------------------- the relay's STUN servers
+//
+// The repeats of STUN_QUERY have no part in vnet__direct_next_due(): only
+// browser builds ask, and their transports cannot be slept on (vnet_wait).
+
+int vnet__direct_stun_query(vnet_direct *d, uint64_t now) {
+    if (!d->self || !our_caps(d) || d->stun_done || d->stun_sent >= DIRECT_STUN_QUERIES || now < d->stun_next) return 0;
+    d->stun_sent++;
+    d->stun_next = now + DIRECT_STUN_AGAIN_MS;
+    return 1;
+}
+
+// The host of a ws://, wss:// or https:// URL as it goes into a stun: URL (an
+// IPv6 literal keeps its brackets). 0 if there is none that can.
+static int url_host(const char *url, char *out, size_t cap) {
+    const char *p = url ? strstr(url, "://") : NULL;
+    if (!p) return 0;
+    p += 3;
+    const char *end = p + strcspn(p, "/?#");
+    for (const char *c = p; c < end; c++)
+        if (*c == '@') p = c + 1;
+    int six = p < end && *p == '[';
+    const char *q = p + six;
+    static const char name[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
+    static const char address[] = "0123456789abcdefABCDEF:.";
+    while (q < end && *q && strchr(six ? address : name, *q)) q++;
+    if (six) {
+        if (q >= end || *q != ']' || q == p + 1) return 0;
+        q++;
+    }
+    size_t n = (size_t)(q - p);
+    if (n == 0 || n >= cap || (q < end && *q != ':')) return 0;
+    memcpy(out, p, n);
+    out[n] = 0;
+    return 1;
+}
+
+// Add a URL to the list, unless it is there already. 1 if it was added.
+static int add_ice(vnet_direct *d, const char *url) {
+    size_t n = strlen(url), at = strlen(d->ice);
+    for (const char *line = d->ice; *line;) {
+        size_t len = strcspn(line, "\n");
+        if (len == n && memcmp(line, url, n) == 0) return 0;
+        line += len + (line[len] != 0);
+    }
+    if (at) d->ice[at++] = '\n';
+    memcpy(d->ice + at, url, n + 1);
+    return 1;
+}
+
+// The ports browsers block (the "bad ports" of the Fetch standard; also in
+// relay/stun.go). One such server spoils the whole list: Firefox refuses to make
+// the connection, and Chromium 153 makes one that never finds a path.
+static int blocked_port(unsigned port) {
+    static const uint16_t bad[] = {
+        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104,
+        109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
+        526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+        3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        if (bad[i] == port) return 1;
+    return 0;
+}
+
+void vnet__direct_stun_servers(vnet_direct *d, const char *relay_url, const uint8_t *p, size_t n, uint64_t now) {
+    if (!d->self || !d->stun_sent || d->stun_done) return;
+    if (n < 2 || p[0] != RELAY_T_STUN_SERVERS || p[1] > DIRECT_STUN_MAX) return;
+    // The whole frame first: nothing is taken from one that is wrong anywhere.
+    struct {
+        uint8_t kind;
+        uint16_t port;
+        const uint8_t *addr;
+    } e[DIRECT_STUN_MAX];
+    size_t at = 2;
+    for (int i = 0; i < p[1]; i++) {
+        if (n - at < 3) return;
+        e[i].kind = p[at];
+        e[i].port = get16(p + at + 1);
+        at += 3;
+        size_t len;
+        switch (e[i].kind) {
+            case RELAY_STUN_HOST: len = 0; break;
+            case RELAY_STUN_IPV4: len = 4; break;
+            case RELAY_STUN_IPV6: len = 16; break;
+            default: return;
+        }
+        if (e[i].port == 0 || n - at < len) return;
+        e[i].addr = p + at;
+        at += len;
+    }
+    if (at != n) return;
+    d->stun_done = 1;
+    // The URLs are written here from numbers (and our own relay URL): nothing
+    // the relay sends is used as text.
+    int added = 0;
+    for (int i = 0; i < p[1]; i++) {
+        char url[DIRECT_ICE_URL_MAX + 1], host[DIRECT_ICE_URL_MAX - 10];
+        const uint8_t *a = e[i].addr;
+        if (blocked_port(e[i].port)) {
+            vnet__logf(d->v, VNET_LOG_WARN, "not using the relay's STUN server on port %u: browsers block it", (unsigned)e[i].port);
+            continue;
+        }
+        if (e[i].kind == RELAY_STUN_HOST) {
+            if (!url_host(relay_url, host, sizeof host)) continue;
+        } else if (e[i].kind == RELAY_STUN_IPV4) {
+            snprintf(host, sizeof host, "%u.%u.%u.%u", (unsigned)a[0], (unsigned)a[1], (unsigned)a[2], (unsigned)a[3]);
+        } else {
+            snprintf(host, sizeof host, "[%x:%x:%x:%x:%x:%x:%x:%x]", (unsigned)get16(a), (unsigned)get16(a + 2),
+                     (unsigned)get16(a + 4), (unsigned)get16(a + 6), (unsigned)get16(a + 8), (unsigned)get16(a + 10),
+                     (unsigned)get16(a + 12), (unsigned)get16(a + 14));
+        }
+        snprintf(url, sizeof url, "stun:%s:%u", host, (unsigned)e[i].port);
+        added |= add_ice(d, url);
+    }
+    if (!added) return;
+    // With another server to ask, earlier failures say less: try those again.
+    // (An attempt under way is left alone.)
+    for (int o = FIRST_OCTET; o <= LAST_OCTET; o++) {
+        path *q = &d->paths[o];
+        if (q->state != D_FAILED) continue;
+        q->fails = 0;
+        q->retry_at = now;
+    }
+}
+
 // --------------------------------------------------------- on, off, lifetime
 
 static void close_rtc(vnet_direct *d) {
@@ -1073,6 +1220,9 @@ void vnet__direct_leave(vnet_direct *d) {
     }
     d->self = 0;
     d->idle_activity = 0;
+    d->stun_sent = d->stun_done = 0;
+    d->stun_next = 0;
+    d->ice[d->ice_game] = 0;  // the relay's servers go with its session
 }
 
 static int bad_ice_url(const char *url) {
@@ -1104,7 +1254,8 @@ vnet_direct *vnet__direct_create(vnet *v, const vnet_config *cfg, const direct_h
     int count = cfg->ice_servers ? cfg->ice_server_count : 1;
     size_t total = 1;
     for (int i = 0; i < count; i++) total += strlen(ice[i].url) + 1;
-    d->ice = calloc(total, 1);
+    // Room for the relay's servers too, so that nothing is allocated later.
+    d->ice = calloc(total + DIRECT_STUN_MAX * (DIRECT_ICE_URL_MAX + 1), 1);
     if (!d->ice) {
         free(d);
         return NULL;
@@ -1116,6 +1267,7 @@ vnet_direct *vnet__direct_create(vnet *v, const vnet_config *cfg, const direct_h
         memcpy(d->ice + at, ice[i].url, n);
         at += n;
     }
+    d->ice_game = at;
     d->on = cfg->direct == VNET_DIRECT_AUTO;
     if (d->on) open_rtc(d);
     return d;

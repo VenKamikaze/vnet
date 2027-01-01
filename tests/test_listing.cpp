@@ -41,9 +41,9 @@ int TpRecv(void *p, uint8_t *buf, size_t cap) {
 }
 void TpDestroy(void *) {}
 
-const relay_transport_ops kWs = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, nullptr};
+const relay_transport_ops kWs = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, nullptr, nullptr};
 const relay_transport_ops kUdpStyle = {"relay-udp", RELAY_TPF_UDP_STYLE, TpState, TpSend, TpRecv, TpDestroy,
-                                       nullptr, nullptr};
+                                       nullptr, nullptr, nullptr};
 
 vnet_listing Listing(const char *game, const char *info = nullptr, const char *url = nullptr, int max = 0,
                      int host_away = 0) {

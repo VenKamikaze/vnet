@@ -41,6 +41,11 @@ type stats struct {
 	listingRefused     atomic.Uint64 // room descriptions refused: bad, turned off, or not from the creator
 	listingRateLimited atomic.Uint64 // changes ignored because the room made too many
 	roomsPageRefused   atomic.Uint64 // requests for /rooms or /rooms.json answered 429
+
+	stunRequests  atomic.Uint64 // Binding requests the STUN server received
+	stunReplies   atomic.Uint64 // and answered
+	stunRefused   atomic.Uint64 // not answered: over a limit
+	stunMalformed atomic.Uint64 // datagrams on the STUN socket that are not a Binding request
 }
 
 // Stats is a snapshot of the relay's counters and gauges.
@@ -86,6 +91,11 @@ type Stats struct {
 	ListingRefused     uint64 `json:"listing_refused"`
 	ListingRateLimited uint64 `json:"listing_rate_limited"`
 	RoomsPageRefused   uint64 `json:"rooms_page_refused"`
+
+	STUNRequests  uint64 `json:"stun_requests"`
+	STUNReplies   uint64 `json:"stun_replies"`
+	STUNRefused   uint64 `json:"stun_refused"`
+	STUNMalformed uint64 `json:"stun_malformed"`
 }
 
 func (h *Hub) snapshot() Stats {
@@ -126,5 +136,8 @@ func (h *Hub) snapshot() Stats {
 
 		RoomsListed: listed, ListingChanges: s.listingChanges.Load(), ListingRefused: s.listingRefused.Load(),
 		ListingRateLimited: s.listingRateLimited.Load(), RoomsPageRefused: s.roomsPageRefused.Load(),
+
+		STUNRequests: s.stunRequests.Load(), STUNReplies: s.stunReplies.Load(),
+		STUNRefused: s.stunRefused.Load(), STUNMalformed: s.stunMalformed.Load(),
 	}
 }

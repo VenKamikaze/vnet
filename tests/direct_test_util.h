@@ -26,6 +26,7 @@ struct DirectTp {
     int state = RELAY_TP_OPEN;
     int send_rc = 0;  // what send() returns; when not 0 nothing is sent
     int waited = -1;  // the timeout vnet_wait() passed down
+    const char *url = nullptr;  // the relay's URL, for its host
 };
 inline int DtState(void *p) { return static_cast<DirectTp *>(p)->state; }
 inline int DtSend(void *p, const uint8_t *f, size_t n) {
@@ -49,7 +50,8 @@ inline int DtWait(void *p, int ms) {
     static_cast<DirectTp *>(p)->waited = ms;
     return 0;
 }
-inline const relay_transport_ops kDirectTpOps = {"relay-ws", 0, DtState, DtSend, DtRecv, DtDestroy, nullptr, DtWait};
+inline const char *DtUrl(void *p) { return static_cast<DirectTp *>(p)->url; }
+inline const relay_transport_ops kDirectTpOps = {"relay-ws", 0, DtState, DtSend, DtRecv, DtDestroy, nullptr, DtWait, DtUrl};
 
 // ---- fake peer connections. On their own they only record what they are told
 // and hand over the events the test queues; an RtcNet joins two of them.
@@ -70,6 +72,7 @@ struct FakeRtc {
     std::deque<RtcEvent> events;
     int next = 1;
     int refuse = 0;    // create() fails
+    std::string refuse_url;  // create() fails with this among the servers
     int send_rc = 0;   // what send() returns
     bool destroyed = false;
     bool count_only = false;  // send() keeps nothing (allocation test)
@@ -92,6 +95,7 @@ inline const direct_rtc_ops kFakeRtcOps = {
     [](void *r, int offerer, const char *ice) {
         auto *f = static_cast<FakeRtc *>(r);
         if (f->refuse) return 0;
+        if (!f->refuse_url.empty() && std::string(ice).find(f->refuse_url) != std::string::npos) return 0;
         int id = f->next++;
         f->pcs[id].offerer = offerer != 0;
         f->pcs[id].ice = ice;

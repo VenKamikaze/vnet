@@ -27,9 +27,11 @@
 #define RELAY_T_LISTING 0x08      /* the room list, from the room's creator */
 #define RELAY_T_ROOM_INFO 0x09
 #define RELAY_T_ROOM_LINK 0x0A
+#define RELAY_T_STUN_QUERY 0x0B   /* which STUN servers does the relay have? (direct paths) */
 #define RELAY_T_ROOM 0x81
 #define RELAY_T_ERROR 0x82
 #define RELAY_T_LISTING_ACK 0x83  /* relay to client: rev[2] which result */
+#define RELAY_T_STUN_SERVERS 0x84 /* relay to client: n (kind port[2] addr)*n */
 
 // LISTING's flags, and the results of a LISTING_ACK (any but 0 is a refusal).
 #define RELAY_LIST_LISTED 0x01
@@ -39,6 +41,11 @@
 #define RELAY_LIST_DONE 0
 #define RELAY_LIST_REFUSED 1
 #define RELAY_LIST_OFF 2
+// The kinds of a STUN_SERVERS entry. HOST has no address: it is the host in the
+// URL the relay was reached by.
+#define RELAY_STUN_HOST 0
+#define RELAY_STUN_IPV4 4
+#define RELAY_STUN_IPV6 6
 #define RELAY_LISTING_ACK_LEN (1 + 2 + 1 + 1)
 // ROOM_INFO and ROOM_LINK at their longest: type rev[2] len[2] bytes.
 #define RELAY_ROOM_INFO_MAX (5 + VNET_MAX_ROOM_INFO * 4)

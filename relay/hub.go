@@ -123,6 +123,9 @@ type Hub struct {
 	stats stats
 	list  listCache // the room page's snapshot
 
+	stunPort atomic.Uint32 // where the STUN server listens; 0: there is none
+	stun     stunLimiter
+
 	sendUDP func(netip.AddrPort, []byte) // set by the Server once it listens
 }
 
@@ -424,7 +427,7 @@ func (h *Hub) HandleUDP(p []byte, src netip.AddrPort, scratch *[]byte) {
 	switch p[0] {
 	case TypeCreate, TypeJoin:
 		h.udpHandshake(p, src, now)
-	case TypeKeepalive, TypeLeave, TypeData, TypePathResponse, TypeListing, TypeRoomInfo, TypeRoomLink:
+	case TypeKeepalive, TypeLeave, TypeData, TypePathResponse, TypeListing, TypeRoomInfo, TypeRoomLink, TypeStunQuery:
 		h.udpAuthenticated(p, src, now, scratch)
 	default:
 		h.stats.malformed.Add(1)
@@ -576,6 +579,8 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 		h.forwardLocked(s, &d, len(p), now, scratch)
 	case TypeListing, TypeRoomInfo, TypeRoomLink:
 		h.listingFrame(s, p[0], p[1+TokenLen:], len(p), now)
+	case TypeStunQuery:
+		h.stunQuery(s, len(p), now)
 	}
 }
 
@@ -752,4 +757,5 @@ func (h *Hub) Sweep() {
 		c.close()
 	}
 	h.ips.gc(now)
+	h.stun.gc(&h.cfg, now)
 }

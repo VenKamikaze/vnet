@@ -177,7 +177,9 @@ static void tp_destroy(void *p) {
     free(t);
 }
 
-static const relay_transport_ops ws_ops = {"relay-ws", 0, tp_state, tp_send, tp_recv, tp_destroy, NULL, NULL};
+static const char *tp_url(void *p) { return ((ws_tp *)p)->url; }
+
+static const relay_transport_ops ws_ops = {"relay-ws", 0, tp_state, tp_send, tp_recv, tp_destroy, NULL, NULL, tp_url};
 
 // Open a WebSocket to `url` (ws:// or wss://). On success *ops and *tp are
 // set; the caller owns the transport.

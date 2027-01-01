@@ -4,6 +4,7 @@ package relay
 
 import (
 	"fmt"
+	"net/netip"
 	"time"
 )
 
@@ -37,6 +38,20 @@ type Config struct {
 	RoomsPerSec   float64  // requests for the page per source address; default 5
 	RoomsBurst    float64  // default 20
 	linkSites     map[string]bool
+
+	// The STUN server for direct paths (doco/18-lan-stun.md). It listens where
+	// Server.ListenSTUN is told to; these only say what members learn about it
+	// beyond that.
+	STUNLAN    []string // the relay's addresses on the operator's network, at most two: "192.168.1.10", "[fd00::10]:3478"; without a port, the STUN server's
+	STUNLANFor string   // who is told them: "private" (the default), "all", or a list of prefixes and "private": "private,2001:db8:1::/48"
+	stunLAN    []netip.AddrPort
+	stunFor    stunAudience
+	// Binding requests answered per source address (IPv6: per /64) and in all,
+	// with allowances apart from every other limit.
+	STUNPerSec       float64 // default 20
+	STUNBurst        float64 // default 60
+	GlobalSTUNPerSec float64 // default 5000
+	GlobalSTUNBurst  float64 // default 5000
 
 	// Liveness.
 	KeepaliveInterval     time.Duration // advertised to clients in ROOM; default 5 s
@@ -137,6 +152,10 @@ func (c Config) withDefaults() (Config, error) {
 	defF(&c.HandshakeBurst, 50)
 	defF(&c.RoomsPerSec, 5)
 	defF(&c.RoomsBurst, 20)
+	defF(&c.STUNPerSec, 20)
+	defF(&c.STUNBurst, 60)
+	defF(&c.GlobalSTUNPerSec, 5000)
+	defF(&c.GlobalSTUNBurst, 5000)
 	defF(&c.ReplyPerSec, 40)
 	defF(&c.ReplyBurst, 100)
 	defF(&c.GlobalReplyPerSec, 5000)
@@ -159,6 +178,22 @@ func (c Config) withDefaults() (Config, error) {
 		}
 		c.linkSites[origin] = true
 	}
+	if len(c.STUNLAN) > maxSTUNLAN {
+		return c, fmt.Errorf("relay: stun-lan takes at most %d addresses", maxSTUNLAN)
+	}
+	c.stunLAN = nil
+	for _, s := range c.STUNLAN {
+		ap, err := parseSTUNLAN(s)
+		if err != nil {
+			return c, err
+		}
+		c.stunLAN = append(c.stunLAN, ap)
+	}
+	stunFor, err := parseSTUNFor(c.STUNLANFor)
+	if err != nil {
+		return c, err
+	}
+	c.stunFor = stunFor
 	if c.MaxMembers < 2 || c.MaxMembers > 253 {
 		return c, fmt.Errorf("MaxMembers must be 2..253 (10.0.0.254 and 10.0.0.255 are reserved), got %d", c.MaxMembers)
 	}

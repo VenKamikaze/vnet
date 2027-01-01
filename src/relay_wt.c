@@ -74,6 +74,7 @@ int vnet__relay_wt_make(vnet *v, const char *url, const char *cert_sha256, const
 #else
 
 #include <emscripten.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 // Datagrams waiting in JavaScript for C; more are dropped (a lossy network).
@@ -342,6 +343,7 @@ typedef struct wt_tp {
   int logged;  // the open event has been logged
   int failed_logged;
   size_t max_dgram;  // browser-reported maxDatagramSize, once open
+    char url[512];     // the start of it: the host is all that is wanted
 } wt_tp;
 
 // Called by JavaScript (see vnet_wt_open) from a promise handler.
@@ -410,7 +412,10 @@ static void tp_destroy(void *p) {
     free(t);
 }
 
-static const relay_transport_ops wt_ops = {"relay-wt", 0, tp_state, tp_send, tp_recv, tp_destroy, tp_max_data_frame, NULL};
+static const char *tp_url(void *p) { return ((wt_tp *)p)->url; }
+
+static const relay_transport_ops wt_ops = {"relay-wt", 0, tp_state, tp_send, tp_recv, tp_destroy, tp_max_data_frame, NULL,
+                                          tp_url};
 
 int vnet__relay_wt_make(vnet *v, const char *url, const char *cert_sha256, const relay_transport_ops **ops,
                         void **tp) {
@@ -421,6 +426,7 @@ int vnet__relay_wt_make(vnet *v, const char *url, const char *cert_sha256, const
     wt_tp *t = calloc(1, sizeof *t);
     if (!t) return VNET_ENOMEM;
     t->v = v;
+    snprintf(t->url, sizeof t->url, "%s", url);
     t->id = vnet_wt_open(url, hash, hashlen, JS_INBOX_FRAMES, RELAY_MAX_FRAME, RELAY_WT_CTL_MAX, JS_CONTROL_FRAMES,
                          v->wake ? (int)(uintptr_t)&wt_wake : 0, (int)(uintptr_t)t, JS_DATAGRAM_HWM);
     if (t->id <= 0) {

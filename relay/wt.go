@@ -25,9 +25,9 @@ import (
 //
 //   - the client opens ONE bidirectional stream and sends every control frame
 //     (CREATE_ROOM, JOIN_ROOM, LEAVE, KEEPALIVE, LISTING, ROOM_INFO,
-//     ROOM_LINK) on it, each preceded by a 2-byte big-endian length; the
-//     relay answers on the same stream (ROOM, ERROR, KEEPALIVE, LISTING_ACK)
-//     in the same way;
+//     ROOM_LINK, STUN_QUERY) on it, each preceded by a 2-byte big-endian
+//     length; the relay answers on the same stream (ROOM, ERROR, KEEPALIVE,
+//     LISTING_ACK, STUN_SERVERS) in the same way;
 //   - DATA travels in datagrams, one frame per datagram, in the WebSocket
 //     layout (no token: the QUIC connection is the identity).
 //
@@ -38,8 +38,8 @@ const (
 	wtPath = "/vnet"
 
 	// maxCtlFrame is the longest control frame accepted on the control stream
-	// (the longest real one is 38 bytes, a LISTING; the relay's own longest
-	// is 38 too), except for the two that carry a room's text and join link:
+	// (the longest real one is 38 bytes, a LISTING; the relay's own longest is
+	// a STUN_SERVERS of 43, and clients take no more than 64), except for the two that carry a room's text and join link:
 	// see maxCtlFrameFor.
 	maxCtlFrame     = 64
 	maxInfoCtlFrame = 512                    // ROOM_INFO
@@ -562,6 +562,10 @@ func (h *Hub) wtControl(c *wtConn, msg []byte, now time.Time) bool {
 	}
 	if msg[0] == TypeKeepalive {
 		h.keepalive(s, len(msg), now)
+		return true
+	}
+	if msg[0] == TypeStunQuery {
+		h.stunQuery(s, len(msg), now)
 		return true
 	}
 	if isListingFrame(msg[0]) {

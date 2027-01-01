@@ -88,6 +88,9 @@ func main() {
 		rooms      = fs.Bool("rooms", false, "show the rooms that ask to be listed on the HTTP listener, at /rooms and /rooms.json")
 		roomsInfo  = fs.Bool("rooms-info", true, "with -rooms: show the free text of a listed room")
 		linkSites  = fs.String("rooms-link-sites", "", "with -rooms: comma-separated sites that a room's join link may lead to, each http://host[:port] or https://host[:port]; empty means no links")
+		stunAddr   = fs.String("stun", "", "UDP listen address of a STUN server for direct paths, e.g. :3478; members are told to use it; empty disables")
+		stunLAN    = fs.String("stun-lan", "", "with -stun: the relay's own addresses on your network, at most two, comma separated, e.g. 192.168.1.10 or [fd00::10]:3478; none by default")
+		stunLANFor = fs.String("stun-lan-for", "private", "who is told the -stun-lan addresses: private (members seen with a private address), all, or a list of prefixes in which private may stand too, such as private,2001:db8:1::/48")
 	)
 	direct := onOff(true)
 	fs.Var(&direct, "direct", "let members set up direct paths with each other, which shows them each other's IP address: on or off (off drops the signalling, DATA to port 0 of another member)")
@@ -129,6 +132,21 @@ func main() {
 		BlockDirect:       !bool(direct),
 		Rooms:             *rooms,
 		HideRoomInfo:      !*roomsInfo,
+		STUNLANFor:        *stunLANFor,
+	}
+	if *stunLAN != "" {
+		if *stunAddr == "" {
+			log.Fatal("-stun-lan needs -stun")
+		}
+		for _, s := range strings.Split(*stunLAN, ",") {
+			cfg.STUNLAN = append(cfg.STUNLAN, strings.TrimSpace(s))
+		}
+	}
+	if *stunLAN == "" && strings.TrimSpace(*stunLANFor) != "" && strings.TrimSpace(*stunLANFor) != "private" {
+		log.Fatal("-stun-lan-for needs -stun-lan")
+	}
+	if *stunAddr != "" && !bool(direct) {
+		log.Fatal("-stun is for direct paths: it serves nobody with -direct=off")
 	}
 	if *linkSites != "" {
 		for _, s := range strings.Split(*linkSites, ",") {
@@ -159,6 +177,17 @@ func main() {
 			log.Fatalf("udp: %v", err)
 		}
 		udpBound = a.String()
+	}
+	var stunBound string
+	if *stunAddr != "" {
+		a, err := srv.ListenSTUN(*stunAddr)
+		if err != nil {
+			log.Fatalf("stun: %v", err)
+		}
+		stunBound = a.String()
+		for _, p := range srv.BlockedSTUNPorts() {
+			log.Printf("WARNING: browsers block port %d, so players will not use a STUN server there; 3478 is the usual port", p)
+		}
 	}
 	var httpSrv *http.Server
 	if *httpAddr != "" {
@@ -231,9 +260,9 @@ func main() {
 		log.Fatal("-dev-cert, -wt-cert and -wt-key need -wt")
 	}
 	// One machine-readable line for scripts and tests: the bound addresses
-	// (useful with port 0), then the WebTransport address and, in -dev-cert
-	// mode, the hash of the certificate.
-	fmt.Printf("LISTEN udp=%s http=%s stats=%s wt=%s wt_cert_sha256=%s\n", udpBound, httpBound, statsBound, wtBound, wtCertHash)
+	// (useful with port 0), then the WebTransport address, in -dev-cert mode the
+	// hash of the certificate, and the STUN server's address.
+	fmt.Printf("LISTEN udp=%s http=%s stats=%s wt=%s wt_cert_sha256=%s stun=%s\n", udpBound, httpBound, statsBound, wtBound, wtCertHash, stunBound)
 	_ = os.Stdout.Sync()
 
 	srv.Run(ctx) // returns on SIGINT/SIGTERM after closing the server

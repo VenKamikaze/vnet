@@ -82,7 +82,7 @@ extern "C" {
 #endif
 
 #define VNET_VERSION_MAJOR 0
-#define VNET_VERSION_MINOR 7
+#define VNET_VERSION_MINOR 8
 #define VNET_VERSION_PATCH 0
 
 /* The version of the library that is linked in, e.g. "0.4.0": for logs and bug
@@ -346,6 +346,11 @@ typedef void (*vnet_wake_fn)(void *user);
  * It also contacts a STUN server (by default VNET_DEFAULT_STUN, a third party),
  * which learns the player's IP address and nothing about the game, but only
  * once a member that also has direct paths on has agreed to one.
+ *
+ * A relay with a STUN server of its own (relay flag -stun, since 0.8.0) is
+ * asked for it, and it is used in addition to the game's. A relay on the
+ * players' network can thereby get players in different subnets a direct path,
+ * on their LAN addresses, which the other players then see too.
  */
 #define VNET_DIRECT_OFF  0
 #define VNET_DIRECT_AUTO 1        /* try a direct path to every member this
@@ -550,8 +555,11 @@ typedef struct vnet_config {
                                      changed later with vnet_set_direct() */
     const vnet_ice_server *ice_servers; /* the STUN servers for direct paths, at
                                      most 8. NULL: VNET_DEFAULT_STUN only. Needs
-                                     to live only during vnet_create() */
-    int ice_server_count;         /* with ice_servers != NULL; 0 = none, so only
+                                     to live only during vnet_create(). The
+                                     relay's own STUN servers, if it has any,
+                                     are used besides these */
+    int ice_server_count;         /* with ice_servers != NULL; 0 = none of the
+                                     game's: unless the relay names one, only
                                      players on one network, or with public
                                      addresses, find each other */
 

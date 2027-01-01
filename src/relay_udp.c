@@ -59,7 +59,7 @@ static int tp_wait(void *p, int timeout_ms) {
     return t->inner->be->wait(t->inner, timeout_ms);
 }
 
-static const relay_transport_ops udp_ops = {"relay-udp", RELAY_TPF_UDP_STYLE, tp_state, tp_send, tp_recv, tp_destroy, NULL, tp_wait};
+static const relay_transport_ops udp_ops = {"relay-udp", RELAY_TPF_UDP_STYLE, tp_state, tp_send, tp_recv, tp_destroy, NULL, tp_wait, NULL};
 
 int vnet__relay_udp_init(vnet *v, const vnet_config *cfg) {
     if (!cfg->relay || !cfg->relay[0]) return VNET_EINVAL;
