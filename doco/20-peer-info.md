@@ -1,0 +1,119 @@
+# 20 — Connection details: each player's ping, path, and why it is not direct
+
+**Goal.** A game can show, for each player, the round-trip time and whether datagrams go straight or through the relay, and when they do not go straight, the likely reason in words a player or the relay's operator can act on.
+
+- **Depends on:** 16 (direct paths), 18 (the STUN server in the relay), 19 (built on its branch).
+- **Version:** 0.9.0, together with 19. New API (additive); protocol version 1; no new relay frames, two new peer control messages.
+- **Status:** approved by the user on 1 Jan 2027; in progress.
+
+## Why
+
+`vnet_peer_path()` says relay or direct, and no more. When two players stay on the relay nobody can tell why: direct paths off on one side, an old page, two subnets without a STUN server on the site, a firewall. Each needs something else done. The browser knows little more than "failed", but vnet carries both sides' candidates, and those tell most of it.
+
+The only round-trip time vnet has is a client's own leg to the relay. Each game that wants a player's ping has to build one.
+
+## Decisions
+
+Settled with the user, 1 Jan 2027:
+
+1. **Part of 0.9.0**, which goes to `main` only when its list of features is settled.
+2. **The reason is a best guess and is called one.** A failed attempt cannot be explained with certainty.
+3. **No IP addresses.** The game gets kinds of reasons, never an address of its own or another player.
+4. **Measuring is off unless the game asks.** The reasons are always there, since they cost nothing.
+
+## Design
+
+### 1. The API
+
+```c
+/* vnet_config, at the end */
+int peer_rtt;                 /* 1: measure the round trip to each player */
+
+typedef struct vnet_peer_info {
+    int path;                 /* VNET_PATH_*, as vnet_peer_path() */
+    int rtt_ms;               /* round trip to the player's game on that path; -1: not known */
+    int why;                  /* VNET_WHY_*: why the path is not direct; NONE when it is,
+                                 or when nothing has been tried yet */
+    int attempts;             /* failed in a row */
+} vnet_peer_info;
+
+int vnet_get_peer_info(vnet *v, const vnet_addr *peer, vnet_peer_info *out);
+const char *vnet_why_string(int why);   /* a short English sentence; never NULL */
+```
+
+| `VNET_WHY_` | Meaning | How vnet knows |
+|---|---|---|
+| `NONE` | direct, or not tried yet | |
+| `OFF_HERE` | direct paths are off in this context | configuration |
+| `NO_WEBRTC_HERE` | this build or page cannot make one | no peer connections |
+| `OFF_THERE` | the other player has them off | `NOPE` with that reason |
+| `NO_WEBRTC_THERE` | the other player's build or page cannot | `NOPE` with that reason |
+| `REFUSED` | the other side said no, without a reason (vnet 0.6 to 0.8) | bare `NOPE` |
+| `NO_ANSWER` | no answer: an older vnet, or a relay with `-direct=off` | every `HELLO` unanswered |
+| `NO_STUN_HERE` | no STUN server answered this browser: UDP to the internet may be blocked | servers in the list, no `srflx` candidate of ours |
+| `NO_STUN_THERE` | the other browser offers no address that works outside its own subnet | no `srflx` and no plain host candidate from there |
+| `SAME_SITE` | both are behind one public address but found no way to each other: probably different subnets, and the relay has no STUN server on that network | the same public address in both sides' `srflx`, and not a private `srflx` address on both |
+| `BLOCKED` | both offered usable addresses and nothing got through: a firewall, or routers that do not allow it | everything else |
+| `LOST` | it was direct and broke; it is tried again | |
+| `FAILED` | something else went wrong (no resources, an unusable description) | |
+
+- `why` is that of the **latest** attempt that ended. It stays during the next attempt and goes when a path is up.
+- Order of the tests after a failed connection: `NO_STUN_HERE`, `NO_STUN_THERE`, `SAME_SITE`, `BLOCKED`. They apply when the connection failed or timed out after both descriptions were exchanged. Any other end of an attempt is `FAILED`.
+- An attempt refused only because it came too early, or for want of resources there, is no reason to show: the old `why` stays.
+- `VNET_EINVAL` and `VNET_ENOTSUP` as for `vnet_peer_path()`.
+
+### 2. Reading candidates
+
+In plain C, from the candidate lines that pass through `direct.c` anyway (and any in the descriptions). Of each line: the type (`host`, `srflx`, `prflx`), and the class of its address: a `.local` name, private (RFC 1918, link-local, `fc00::/7`), or public. Per attempt and side a few bits are kept, and for the comparison the first public `srflx` address. A line that cannot be read counts as nothing. The lines come from a peer: no length, number or character in them is trusted. They go to the browser unchanged, as before.
+
+Nothing of this is logged with addresses.
+
+### 3. Why it said no
+
+A `NOPE` gets one byte of body: **1** off here, **2** no peer connections here, **0** or none: no reason given. Clients up to 0.8.0 do not look at the body (to be verified in the code of each release, and tested). The byte tells nothing that the answer did not.
+
+### 4. The round trip
+
+With `peer_rtt` on, once every 2 s for each player the game exchanges datagrams with (traffic within the last 5 s, as for direct paths), by the way the game's datagrams take at that moment:
+
+- **Through the relay:** peer control messages `ECHO` (type 8) and `ECHO_REPLY` (type 9), `session` 0, `seq` the number of the echo. Members up to 0.8.0 ignore unknown types. With `-direct=off` the relay drops them, and `rtt_ms` stays -1.
+- **On the channel:** the ping message, with bit 1 (echo) or bit 2 (reply) set in its first byte and the number in the next two. Older members ignore both, and take it for a ping, which it is too.
+
+Rules:
+
+- **Everybody answers**, whether its own `peer_rtt` or direct paths are on or not, by the way the echo came. At most one answer per peer in 250 ms, and 20 a second in all with a burst of 32, apart from the other budgets. At most 10 echoes a second are sent; with more players the turns are longer.
+- Only the newest echo of a player counts, only on the path it went, once, and within 2 s.
+- **A sample is dropped if this program did not poll for more than 250 ms while it was out**: that would measure a hidden tab. One that the other side's slow polling stretched cannot be told apart and is part of the truth: the game there answers that slowly.
+- `rtt_ms` is the first sample, then moved a quarter of the way to each new one. It starts afresh when the path changes or the player's entry is given up, and is -1 after 10 s without an answer.
+- Echoes are sent only while there is game traffic, so they do not keep an idle room open. They are not counted as datagrams, like the other control messages.
+- With brief 19's notices on, a member that is gone loses its RTT and `why` at once.
+
+### 5. What a game has to know (docs)
+
+- RTT is measured from poll to poll, so a frame of each side's loop is in it.
+- The reasons are for showing. A game should not decide anything by them.
+- `vnet_why_string()` is English; translate by the number.
+
+## Tests
+
+- **C, native, with the scripted connections:** each `why` from the candidates and answers that lead to it, in both roles; it stays and goes as described; hostile candidate lines (every truncation of good ones, in memory of just their size; very long; odd characters); no address in the log or the info.
+- **Echo:** both ways; over the relay, over the channel, across a change of path; old, repeated and forged replies; our own stall; the limits; off: none is sent, but answered; no echo without traffic; rtt forgotten.
+- **Real relay, native over UDP:** two contexts with impairment of a known delay show it; `-direct=off` gives -1.
+- **Browser:** with 0.8.0 (and 0.6.0) pages both ways round: as before, `REFUSED` or `NO_ANSWER`, and an RTT of -1; two new pages: an RTT over the relay and on a direct path, Chromium and Firefox.
+- **`scripts/test-lan-direct.sh`:** its cases without a path check `why`: two subnets without a STUN server on the site `SAME_SITE`; one player firewalled and the LAN address known only to one side in the way that fails `BLOCKED`; UDP blocked altogether for one player `NO_STUN_HERE` there and `NO_STUN_THERE` at the other.
+- `examples/direct_probe` and `relay_peer` print it.
+- Each test fails without the change. No existing test is loosened.
+
+## Docs
+
+`include/vnet.h`, `doco/integration.md` ("When there is no direct path": a table from reason to remedy), `doco/relay-protocol.md`, `relay/README.md` (the check for LAN players now has an easier way), `README.md`, `doco/README.md`.
+
+## Out of scope
+
+Packet loss figures, bandwidth, TURN, changing when or how often direct paths are tried.
+
+## Acceptance
+
+- The three cases of the two-subnet test give the right reason in Chromium (153 and newer) and Firefox.
+- Nothing is sent that was not before unless the game asks for it, except answers to echoes and the reason in a `NOPE`.
+- All seven CI jobs green.
