@@ -30,12 +30,14 @@ typedef struct relay_inbox relay_inbox;
 relay_inbox *relay_inbox_create(int data_frames, int ctl_frames);
 void relay_inbox_destroy(relay_inbox *q);
 // Queue one frame (copied). Frames over RELAY_MAX_FRAME, or control frames over
-// RELAY_WT_CTL_MAX bytes, are not vnet frames and are dropped.
+// RELAY_WT_CTL_MAX bytes, are not vnet frames and are dropped. A MEMBERS list
+// may be up to RELAY_MEMBERS_LEN_MAX; only the newest one waits, in a place of
+// its own, and it comes out after the other control frames.
 int relay_inbox_push(relay_inbox *q, const uint8_t *frame, size_t len);
 // The next frame, control before data: its length, VNET_EAGAIN if none, or
 // VNET_EMSGSIZE if it did not fit in `cap` (it is consumed, never truncated).
 int relay_inbox_pop(relay_inbox *q, uint8_t *buf, size_t cap);
-// Frames waiting.
+// Frames waiting (the MEMBERS list is in neither count).
 int relay_inbox_data_count(const relay_inbox *q);
 int relay_inbox_control_count(const relay_inbox *q);
 

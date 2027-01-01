@@ -28,10 +28,20 @@
 #define RELAY_T_ROOM_INFO 0x09
 #define RELAY_T_ROOM_LINK 0x0A
 #define RELAY_T_STUN_QUERY 0x0B   /* which STUN servers does the relay have? (direct paths) */
+#define RELAY_T_MEMBERS_QUERY 0x0C /* who is in the room? rev[2] */
 #define RELAY_T_ROOM 0x81
 #define RELAY_T_ERROR 0x82
 #define RELAY_T_LISTING_ACK 0x83  /* relay to client: rev[2] which result */
 #define RELAY_T_STUN_SERVERS 0x84 /* relay to client: n (kind port[2] addr)*n */
+#define RELAY_T_MEMBERS 0x85      /* relay to client: rev[2] n[2] (octet how id[2])*n */
+
+// MEMBERS_QUERY is type rev[2]; MEMBERS has at most an entry for each of 253
+// members and the latest 8 departures.
+#define RELAY_MEMBERS_QUERY_LEN 3
+#define RELAY_MEMBERS_HDR 5
+#define RELAY_MEMBER_ENTRY_LEN 4
+#define RELAY_MEMBERS_MAX (253 + 8)
+#define RELAY_MEMBERS_LEN_MAX (RELAY_MEMBERS_HDR + RELAY_MEMBERS_MAX * RELAY_MEMBER_ENTRY_LEN)
 
 // LISTING's flags, and the results of a LISTING_ACK (any but 0 is a refusal).
 #define RELAY_LIST_LISTED 0x01
@@ -83,7 +93,9 @@
 // big-endian length of at most RELAY_WT_CTL_MAX; DATA is a datagram in the
 // WebSocket layout (no token). The datagram has to hold a whole DATA frame.
 // ROOM_INFO and ROOM_LINK, which a client only sends to a relay that has
-// answered a LISTING, may be longer: up to 512 and RELAY_ROOM_LINK_MAX.
+// answered a LISTING, may be longer: up to 512 and RELAY_ROOM_LINK_MAX. Of
+// what the relay sends only MEMBERS, which is asked for, is longer than
+// RELAY_WT_CTL_MAX: up to RELAY_MEMBERS_LEN_MAX.
 #define RELAY_WT_CTL_MAX 64
 #define RELAY_WT_INFO_CTL_MAX 512
 #define RELAY_WT_DATA_MAX (RELAY_DATA_HDR_WS + VNET_MAX_DATAGRAM)
