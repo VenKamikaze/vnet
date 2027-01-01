@@ -25,9 +25,9 @@ import (
 //
 //   - the client opens ONE bidirectional stream and sends every control frame
 //     (CREATE_ROOM, JOIN_ROOM, LEAVE, KEEPALIVE, LISTING, ROOM_INFO,
-//     ROOM_LINK, STUN_QUERY) on it, each preceded by a 2-byte big-endian
-//     length; the relay answers on the same stream (ROOM, ERROR, KEEPALIVE,
-//     LISTING_ACK, STUN_SERVERS) in the same way;
+//     ROOM_LINK, STUN_QUERY, MEMBERS_QUERY) on it, each preceded by a 2-byte
+//     big-endian length; the relay answers on the same stream (ROOM, ERROR,
+//     KEEPALIVE, LISTING_ACK, STUN_SERVERS, MEMBERS) in the same way;
 //   - DATA travels in datagrams, one frame per datagram, in the WebSocket
 //     layout (no token: the QUIC connection is the identity).
 //
@@ -39,7 +39,8 @@ const (
 
 	// maxCtlFrame is the longest control frame accepted on the control stream
 	// (the longest real one is 38 bytes, a LISTING; the relay's own longest is
-	// a STUN_SERVERS of 43, and clients take no more than 64), except for the two that carry a room's text and join link:
+	// a STUN_SERVERS of 43, and clients take no more than 64 but for MEMBERS,
+	// up to 1049), except for the two that carry a room's text and join link:
 	// see maxCtlFrameFor.
 	maxCtlFrame     = 64
 	maxInfoCtlFrame = 512                    // ROOM_INFO
@@ -151,6 +152,7 @@ type wtConn struct {
 	rxq    atomic.Int64 // bytes waiting for datagramForwarder (bounded by wtRxQueueBytes)
 	done   chan struct{}
 
+	idle      atomic.Bool // the QUIC connection died because nothing came from the client
 	closeOnce sync.Once
 	goneOnce  sync.Once
 	badStream atomic.Int32
@@ -321,6 +323,24 @@ func (c *wtConn) writeCtl(b []byte) error {
 	return err
 }
 
+// noteError looks at why the session or its connection failed: a connection
+// that QUIC gave up for want of anything from the client is a member that timed
+// out, not one that closed.
+func (c *wtConn) noteError(err error) {
+	var idle *quic.IdleTimeoutError
+	if errors.As(err, &idle) {
+		c.idle.Store(true)
+	}
+}
+
+// howGone is how the member of a finished connection went (leftBy*).
+func (c *wtConn) howGone() byte {
+	if c.idle.Load() {
+		return leftByTimeout
+	}
+	return leftByClose
+}
+
 // reject sends an ERROR and closes the session.
 func (c *wtConn) reject(reason byte) {
 	var zero [NonceLen]byte
@@ -394,6 +414,7 @@ func (c *wtConn) datagramReader(ws wtSession, in chan<- wtRx) {
 	for {
 		msg, err := ws.ReceiveDatagram(ctx)
 		if err != nil {
+			c.noteError(err)
 			return
 		}
 		h.stats.rxFrames.Add(1)
@@ -510,6 +531,7 @@ func (c *wtConn) controlReader(st wtStream) {
 			}
 		}
 		if _, err := io.ReadFull(st, hdr[:]); err != nil {
+			c.noteError(err)
 			return
 		}
 		n := int(binary.BigEndian.Uint16(hdr[:]))
@@ -568,6 +590,10 @@ func (h *Hub) wtControl(c *wtConn, msg []byte, now time.Time) bool {
 		h.stunQuery(s, len(msg), now)
 		return true
 	}
+	if msg[0] == TypeMembersQuery {
+		h.membersQuery(s, msg[1:], len(msg), now)
+		return true
+	}
 	if isListingFrame(msg[0]) {
 		h.listingFrame(s, msg[0], msg[1:], len(msg), now)
 		return true
@@ -583,13 +609,9 @@ func (h *Hub) serveWTSession(c *wtConn, ws wtSession) {
 	defer h.recoverPanic("webtransport session")
 	defer func() {
 		c.close()
-		func() {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			if s := c.sess.Load(); s != nil {
-				h.removeLocked(s, h.now())
-			}
-		}()
+		if s := c.sess.Load(); s != nil {
+			h.remove(s, c.howGone())
+		}
 	}()
 	c.attachSession(ws)
 
@@ -634,10 +656,10 @@ func (h *Hub) wtGone(c *wtConn) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			delete(h.conns, c)
-			if s := c.sess.Load(); s != nil {
-				h.removeLocked(s, h.now())
-			}
 		}()
+		if s := c.sess.Load(); s != nil {
+			h.remove(s, c.howGone())
+		}
 		c.close()
 		h.releaseConn(kindWT, ipKey(c.ip), c.takePending())
 	})
@@ -747,7 +769,10 @@ func (s *Server) wtConnContext(ctx context.Context, ci *quic.ClientInfo) (contex
 		return nil, errors.New("connection limit reached")
 	}
 	ctx = context.WithValue(ctx, wtConnKey{}, c)
-	context.AfterFunc(ctx, func() { h.wtGone(c) })
+	context.AfterFunc(ctx, func() {
+		c.noteError(context.Cause(ctx))
+		h.wtGone(c)
+	})
 	return ctx, nil
 }
 

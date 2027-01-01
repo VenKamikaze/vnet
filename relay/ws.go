@@ -179,6 +179,8 @@ func (c *wsConn) handle(msg []byte, now time.Time, scratch *[]byte) bool {
 		h.listingFrame(s, msg[0], msg[1:], len(msg), now)
 	case TypeStunQuery:
 		h.stunQuery(s, len(msg), now)
+	case TypeMembersQuery:
+		h.membersQuery(s, msg[1:], len(msg), now)
 	default:
 		h.stats.malformed.Add(1)
 	}
@@ -231,6 +233,9 @@ func (h *Hub) connHandshake(c clientConn, msg []byte, now time.Time) bool {
 		h.connAuthenticated(c) // no longer "pending" for the per-address cap
 	}
 	send(reply)
+	if sess != nil {
+		h.membersRound(sess.room)
+	}
 	return true
 }
 
@@ -403,10 +408,10 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 				h.mu.Lock()
 				defer h.mu.Unlock()
 				delete(h.conns, c)
-				if sess := c.sess.Load(); sess != nil {
-					h.removeLocked(sess, h.now())
-				}
 			}()
+			if sess := c.sess.Load(); sess != nil {
+				h.remove(sess, leftByClose)
+			}
 			c.close()
 		}
 		h.releaseConn(kindWS, key, c.takePending())

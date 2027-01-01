@@ -43,6 +43,8 @@ type session struct {
 	// so the buckets are used under rateMu.
 	rateMu   sync.Mutex
 	pps, bps bucket
+
+	list memberSub // its place in the room's list (members.go); under the hub's lock
 }
 
 func (s *session) touch(now time.Time) { s.lastSeen.Store(now.UnixNano()) }
@@ -65,6 +67,7 @@ type room struct {
 	lastData  atomic.Int64 // unix nanos of the last DATA sent into the room
 	created   time.Time
 	listing   *roomListing // nil until the creator describes the room
+	list      roomMembers  // who is in it, and who has gone (members.go); under the hub's lock
 }
 
 // freeOctet returns the lowest free joiner address, or 0 if the room is full.
@@ -319,15 +322,17 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 	s.room = rm
 	rm.members[octet] = s
 	rm.n++
+	rm.joinedLocked(s)
 	h.byToken[s.token] = s
 	h.byNonce[s.nonce] = &nonceEntry{sess: s}
 	h.stats.sessionsJoined.Add(1)
 	return h.roomReply(s), s
 }
 
-// removeLocked takes s out of its room and the lookup tables. It reports
-// whether s was still registered. The caller holds h.mu for writing.
-func (h *Hub) removeLocked(s *session, now time.Time) bool {
+// removeLocked takes s out of its room and the lookup tables; how says why, for
+// the room's list (leftBy*). It reports whether s was still registered. The
+// caller holds h.mu for writing, and calls membersRound once it has let go.
+func (h *Hub) removeLocked(s *session, now time.Time, how byte) bool {
 	if h.byToken[s.token] != s {
 		return false
 	}
@@ -341,6 +346,7 @@ func (h *Hub) removeLocked(s *session, now time.Time) bool {
 	if rm.members[s.octet] == s {
 		rm.members[s.octet] = nil
 		rm.n--
+		rm.departedLocked(s, how)
 		if s.octet == 1 {
 			rm.listing = nil // nobody can host it any more, or describe it
 		}
@@ -354,11 +360,22 @@ func (h *Hub) removeLocked(s *session, now time.Time) bool {
 	return true
 }
 
-// leave removes a member at its own request (LEAVE, or its WebSocket closing).
+// leave removes a member at its own request (LEAVE).
 func (h *Hub) leave(s *session) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.removeLocked(s, h.now())
+	h.remove(s, leftByLeave)
+}
+
+// remove is removeLocked followed by the room's round.
+func (h *Hub) remove(s *session, how byte) {
+	removed := false
+	func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		removed = h.removeLocked(s, h.now(), how)
+	}()
+	if removed {
+		h.membersRound(s.room)
+	}
 }
 
 // replyUnauth sends a reply to a source that has not proved it holds a
@@ -427,7 +444,8 @@ func (h *Hub) HandleUDP(p []byte, src netip.AddrPort, scratch *[]byte) {
 	switch p[0] {
 	case TypeCreate, TypeJoin:
 		h.udpHandshake(p, src, now)
-	case TypeKeepalive, TypeLeave, TypeData, TypePathResponse, TypeListing, TypeRoomInfo, TypeRoomLink, TypeStunQuery:
+	case TypeKeepalive, TypeLeave, TypeData, TypePathResponse, TypeListing, TypeRoomInfo, TypeRoomLink, TypeStunQuery,
+		TypeMembersQuery:
 		h.udpAuthenticated(p, src, now, scratch)
 	default:
 		h.stats.malformed.Add(1)
@@ -522,8 +540,11 @@ func (h *Hub) udpHandshake(p []byte, src netip.AddrPort, now time.Time) {
 		req.code = code
 	}
 	req.udp = &src
-	reply, _ := h.handshake(req, now)
+	reply, sess := h.handshake(req, now)
 	h.replyProven(src, len(p), reply)
+	if sess != nil {
+		h.membersRound(sess.room)
+	}
 }
 
 func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scratch *[]byte) {
@@ -533,6 +554,8 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 		minLen = udpDataHdr
 	case TypePathResponse:
 		minLen = responseLen
+	case TypeMembersQuery:
+		minLen = udpQueryLen
 	}
 	if len(p) < minLen {
 		h.stats.malformed.Add(1)
@@ -581,6 +604,8 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 		h.listingFrame(s, p[0], p[1+TokenLen:], len(p), now)
 	case TypeStunQuery:
 		h.stunQuery(s, len(p), now)
+	case TypeMembersQuery:
+		h.membersQuery(s, p[1+TokenLen:], len(p), now)
 	}
 }
 
@@ -702,9 +727,11 @@ func (h *Hub) Sweep() {
 	}
 	var notes []note
 	var closeConns []clientConn
+	var lists []memberList
 
 	drop := func(s *session, reason byte) {
-		if !h.removeLocked(s, now) {
+		// (ErrClosed is a room closing: nobody is left to read its list.)
+		if !h.removeLocked(s, now, leftByTimeout) {
 			return
 		}
 		if s.conn != nil {
@@ -738,6 +765,9 @@ func (h *Hub) Sweep() {
 				}
 			}
 		}
+		for _, rm := range h.rooms { // after the departures above
+			lists = rm.sweepMembersLocked(lists, now)
+		}
 		for n, e := range h.byNonce {
 			if e.sess == nil && now.After(e.until) {
 				delete(h.byNonce, n)
@@ -753,6 +783,7 @@ func (h *Hub) Sweep() {
 	for _, n := range notes {
 		h.send(n.addr, n.frame)
 	}
+	h.sendMembers(lists)
 	for _, c := range closeConns {
 		c.close()
 	}
