@@ -4,7 +4,7 @@
 
 - **Depends on:** 10 (the relay), 17 and 18 (the way new frame types are added).
 - **Version:** 0.9.0. New API (additive); protocol version 1, two new frame types.
-- **Status:** approved by the user on 1 Jan 2027; implemented, awaiting review.
+- **Status:** approved by the user on 1 Jan 2027; reviewed, fixed.
 
 ## Why
 
@@ -147,6 +147,8 @@ Rejoin, host migration, kicking, names of players, telling games that do not ask
 | reloaded page: the old one leaves | 24 ms | 20 ms | 71 ms | **6 to 9 s** |
 | the whole browser closed | 25 ms | **18 to 20 s** | 0.4 s | **18 to 20 s** |
 
+These are without a `pagehide` handler; see "After the review" for what one changes.
+
 The second row is the one round a second. The last was tried by closing the browser from the test harness: over WebTransport neither browser said anything, so the relay had only silence to go by, and reported it as timed out.
 
 **Deviations and choices the design left open**
@@ -154,21 +156,37 @@ The second row is the one round a second. The last was tried by closing the brow
 - **A reloaded page does not always get its old address.** Firefox closes a reloaded page's WebTransport session seconds later, so the new page is in the room first, at another address: the others get JOINED, then later LEFT. The browser test expects that there, and the docs say so. In the other three combinations it is LEFT, then JOINED with another id at the old address.
 - All departures are reported before any arrival, not only those at the same address, so that a game never counts more players than there are.
 - With a list in hand the client still asks every 30 s. The relay repeats a change only five times, and without this a change whose every copy was lost would stay unknown until the next one.
-- A WebTransport connection that QUIC gave up as idle counts as timed out, not closed.
+- A WebTransport connection that QUIC gave up as idle counts as timed out, not closed. So does any connection the relay cuts off because the client stopped taking what was sent to it (after the review).
 - A query with a member's token from another address is treated like `DATA`: the stranger gets a path challenge, and the list goes to the member's address.
 - The sweep does not repeat a list sent less than 500 ms before.
 - `vnet_next_member_event()` returns 0, never an error, also on a backend without a relay.
 - **Over WebTransport, `vnet_destroy()` now closes the session about 100 ms after the `LEAVE` has been written** (at most 500 ms), instead of at once. Firefox lost the `LEAVE` otherwise, in about half of the tries (then 20 of 20 arrived, in Chromium too), and the others would have been told `CLOSED`. It stays best effort: a page that goes away at once takes the timer with it.
 - The type numbers kept free for `*_EXT` handshakes are now `0x0D` and `0x86` upward.
 - 0.8.0 has no tag yet: `scripts/test-browser.sh` builds commit `df48f22` for it (one line to change).
-- Changes to existing tests: the three fuzz targets got a seed for the new frame, and the WebTransport one allows it. Nothing else.
+- Changes to existing tests: the three fuzz targets got a seed for the new frame, and the WebTransport one allows it. After the review, the browser harness and one case of `rooms_browser.test.js` wait for a child's `close` instead of its `exit`.
 
 **Results (Linux)**
 
 - 454 ctest cases pass with gcc (warnings as errors), with gcc under ASan and UBSan, and with clang; the IPv6 loopback one is skipped in the container, which has no `::1`.
 - `gofmt`, `go vet` and `go test -race` are clean; the four fuzz targets ran 30 s each.
 - MinGW and aarch64 cross builds without warnings. (No Wine here, so nothing was run under it.)
-- `scripts/test-browser.sh` passes with Chromium 159 and Firefox, and `scripts/test-lan-direct.sh` with both and mixed. `members_browser.test.js` also passes with Chromium 153. One run of `test-browser.sh` failed in an existing case of `rooms_browser.test.js` ("UDP: and the room works", the relay of 0.5.0): no result from the native guest, while the host had all 150 datagrams. The harness takes the guest's exit, which can be seen before its last line of output has been read. It passed in the other runs.
+- `scripts/test-browser.sh` passes with Chromium 159 and Firefox, and `scripts/test-lan-direct.sh` with both and mixed. `members_browser.test.js` also passes with Chromium 153. One run of `test-browser.sh` failed in an existing case of `rooms_browser.test.js` ("UDP: and the room works", the relay of 0.5.0): no result from the native guest, while the host had all 150 datagrams. The harness took the guest's exit, which can be seen before its last line of output has been read (fixed after the review).
 - Mutations, each caught by the tests named for it: in the relay, a round however recent the last, no limit on repeats, a revision or id of 0, every query answered, lists to members that did not ask, departures not shifted, a closed WebSocket reported as a `LEAVE`, an idle QUIC connection as closed, no gap before a repeat; in the client, an older list taken, own address not required, an address twice or an unknown `how` accepted, `why` matched by address alone, never "not supported", no acknowledgement of a repeat, `before` lost, asking with `members` off, no deadline in `vnet_wait()`, lists in the WebSocket's control queue.
 
 **Not verified:** anything across a real network (the timings above are on one machine); a pulled cable or lost Wi-Fi with a browser (the timeout is tested with a killed native program and, in Go, a dead QUIC connection); a browser or phone closed or suspended by its user, as opposed to by the test harness; Safari.
+
+## After the review
+
+An independent review of `853daf0`, 1 Jan 2027: nothing that blocked, and these.
+
+- **A player whose network died while the room went on sending was reported as `CLOSED`** over WebSocket: the relay's own write passed its deadline and the relay closed the connection. It is `TIMED_OUT` now, and so is every case where the relay gives a client up for not taking what is sent: a WebSocket or WebTransport control-stream write past its deadline, an overflowing WebTransport control queue, and a connection that TCP or QUIC gave up on. A connection closed for a protocol error stays `CLOSED`. The table is under "Members" in [`relay-protocol.md`](relay-protocol.md#members).
+- **The docs promised too much** about how soon the others know. Closing or killing a whole browser sends nothing over WebTransport (`TIMED_OUT` after 18 to 20 s), and a silent WebTransport member takes 15 to 20 s. `vnet.h`, [`integration.md`](integration.md#who-is-in-the-room) and the protocol say so.
+- **Games are asked to call `vnet_destroy()` on `pagehide`**, with a browser test (`relay_peer_bye()`, the page's `?bye=1`). The reviewer measured, on one machine: a Firefox reload over WebTransport 7.7 s `CLOSED` to 0.3 s `BYE` (4 of 4); Firefox closed as a whole 18.5 s to 0.26 s (1 run); Chromium reload `BYE` at once (4 of 4); Chromium closed as a whole: no help (1 run). The new test found that **over a WebSocket the handler is too late in Firefox**, which has closed the socket before `pagehide` runs: the others hear `CLOSED`, at once. `beforeunload` would be early enough, but a page may still stay after it, so it is not recommended.
+- **Nothing tested the long WebTransport control frame or the replaced list** in the browser. Two cases now do: a room of 21, and 400 lists arriving in one piece. With the limit back at 64 the first fails, and without the replacement the second, in Chromium and Firefox. The second feeds the copies in by wrapping the page's control stream; waiting for the relay to send that many would take minutes.
+- **A client more than 32768 revisions behind ignored every list for good.** An older-looking list is now taken if one also came before the client's last timed query (30 s apart; acknowledgements do not count), and no newer or current one in between. A list merely overtaken on the way stays ignored. It takes up to a minute to recover.
+- **Harness:** `startPeer` could resolve before the child's last line was read. It waits for `close`. `wake_browser.test.js` waits for both the line and the exit, so it is as it was.
+- Two tests added for things that had none: `before` is cleared when a player leaves, and a list counts as a sign of life from the relay. The docs also say that `VNET_BACKEND_RELAY_AUTO` falling back from WebTransport to WebSocket shows as `JOINED`, `LEFT`, `JOINED`.
+
+Run after that, on Linux: 458 ctest cases (gcc with warnings as errors, and under ASan and UBSan; the IPv6 loopback one skipped), `gofmt`, `go vet`, `go test -race`, the four fuzz targets 20 s each, `members_browser.test.js` with Chromium 159 and 153 and Firefox, and the whole `scripts/test-browser.sh`. The first run of the last failed in Firefox in "its pages are sent no list": the new cases had left members behind, which were still being sent lists. They now wait until the relay has nobody left, and the second run passed. The two-subnet test and the MinGW and macOS builds were left to CI.
+
+**Still open:** the reason Firefox over a WebSocket gives for a reload; nothing helps closing all of Chromium; no check over a real network, with a pulled cable in a browser, or in Safari; how a page restored from the back/forward cache behaves was not tried.
