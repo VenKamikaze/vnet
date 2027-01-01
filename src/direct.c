@@ -1252,7 +1252,7 @@ void vnet__direct_forget(vnet_direct *d, uint8_t octet) {
     // A HELLO still unanswered is for whoever has the address, and what was
     // agreed just now may be the new member's (DIRECT_LATE_LIST_MS).
     p->former = (p->state == D_PROBING || p->state == D_DIRECT) && p->agreed &&
-                d->last_poll - p->started > DIRECT_LATE_LIST_MS;
+                d->last_poll > p->started + DIRECT_LATE_LIST_MS;  // (it may have begun in this poll)
     forget_rtt(p);
 }
 

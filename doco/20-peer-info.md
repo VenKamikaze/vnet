@@ -4,7 +4,7 @@
 
 - **Depends on:** 16 (direct paths), 18 (the STUN server in the relay), 19 (built on its branch).
 - **Version:** 0.9.0, together with 19. New API (additive); protocol version 1; no new relay frames, two new peer control messages.
-- **Status:** reviewed, fixed (see [Outcome](#outcome) and [After the review](#after-the-review)).
+- **Status:** done (see [Outcome](#outcome) and [After the review](#after-the-review)).
 
 ## Why
 
@@ -195,12 +195,13 @@ CI's first run of the fixes failed in one check of `peer_info_browser.test.js`: 
 
 A re-review of the fixes found the next owner of an address only partly handled, and four ways it went wrong, each reproduced with a failing test before the change:
 
-- **A new member could be taken for the former one** (its answer to a waiting `HELLO`, or a path made before a late list): its round trip was never shown, and a refusal of its was hidden for good. Now only a path or attempt that was agreed more than 3 s before the list (`DIRECT_LATE_LIST_MS`) counts as the former member's.
+- **A new member could be taken for the former one** (its answer to a waiting `HELLO`, or a path made before a late list): its round trip was never shown, and a refusal of its was hidden for good. Now only a path or attempt that both sides agreed to, and that began more than 3 s before the list (`DIRECT_LATE_LIST_MS`), counts as the former member's.
 - **An attempt at a vacated address was handed on:** the next owner showed `NO_ANSWER` and waited out the backoff. An arrival now clears what is known about the address, as a departure does; the first list of a room clears nothing.
 - **A refusal outlived the member who gave it,** and the next was never asked. It ends with that member.
 - **Leaving and rejoining removed the backoff,** so that a member could have a new peer connection made each time. There is now one attempt in 10 s at most for it.
 
+A last check of these found one more: an attempt begun in the same `vnet_poll()` as the list arrived in was taken for an old one (an unsigned difference below zero), and its round trip never shown. Fixed, with a test that failed before.
+
 What remains: a list more than 3 s late (lost several times over UDP) can still mark a new member's path as the former's, which hides its round trip until that path is made anew; a path younger than 3 s whose member leaves can show its `LOST` to the next owner; and a list that is late about a member who has just answered wipes that answer, until it is asked again (one question more).
 
 The browser test's "measured afresh" now checks the first value over the relay, which cannot drift into range.
-

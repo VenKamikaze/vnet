@@ -4639,6 +4639,34 @@ TEST_F(Handover, APathMadeBeforeALateListIsTheNewMembers) {
     }
 }
 
+// The new member asks us, and its HELLO and the list come in one poll.
+TEST_F(Handover, AnAttemptBegunInTheSamePollIsTheNewMembers) {
+    for (bool list_first : {true, false}) {
+        SCOPED_TRACE(list_first);
+        Room(5);
+        List({{2, 2}, {5, 1}});
+        SendTo(2);  // (for the echoes: there is game traffic)
+        Poll();
+        Rx(2, DIRECT_T_NOPE, 0, 0, {DIRECT_NO_NOT_NOW});
+        ASSERT_EQ(Path(2), VNET_PATH_RELAY);
+        clk.now += 50;
+        Bytes list = Members::Frame(++rev, {{2, 7}, {5, 1}});
+        Bytes hello = DataToClient(2, 0, 0, CtlBytes(Ctl{2, DIRECT_T_HELLO, 77, 0, 0, 1, kCaps}));
+        tp.in.push_back(list_first ? list : hello);
+        tp.in.push_back(list_first ? hello : list);
+        Poll();
+        ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+        Rx(2, DIRECT_T_OFFER, 77, 1, Sdp("their offer"));
+        rtc.Event(rtc.created(), DIRECT_EV_DESCRIPTION, Str2Bytes("our answer"));
+        Poll();
+        rtc.Event(rtc.created(), DIRECT_EV_OPEN);
+        rtc.Event(rtc.created(), DIRECT_EV_MESSAGE, Chan(0, 0, ""));
+        Poll();
+        ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
+        ExpectMeasuredOnTheChannel();
+    }
+}
+
 TEST_F(Handover, ARefusalByTheNewMemberToAWaitingHelloShows) {
     Room();
     SendTo(2);
