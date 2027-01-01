@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <csignal>
+#include <deque>
 #include <fcntl.h>
 #include <mutex>
 #include <sys/wait.h>
@@ -1103,6 +1104,162 @@ TEST_F(RelayIntegration, ARoomListedWhileTheAnswersWereLostIsSeenToBeListedInThe
     EXPECT_EQ(t.Until(VNET_LISTING_LISTED, 40000), VNET_LISTING_LISTED);
     EXPECT_TRUE(t.OnThePage());
     EXPECT_NE(t.relay.Rooms().find("\"info\":\"x\""), std::string::npos);
+}
+
+// A UDP forwarder that holds every datagram, both ways, for `ms`: a member who
+// is that far from the relay. (VNET_IMPAIR delays the game's datagrams only, not
+// the echoes, so the distance is put into the network itself.)
+class SlowProxy {
+public:
+    SlowProxy(uint16_t relay_port, int ms) : ms_(ms) {
+        fd_ = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        EXPECT_EQ(bind(fd_, (sockaddr *)&a, sizeof a), 0);
+        socklen_t l = sizeof a;
+        getsockname(fd_, (sockaddr *)&a, &l);
+        port_ = ntohs(a.sin_port);
+        up_ = socket(AF_INET, SOCK_DGRAM, 0);
+        relay_.sin_family = AF_INET;
+        relay_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        relay_.sin_port = htons(relay_port);
+        th_ = std::thread([this] { Run(); });
+    }
+    ~SlowProxy() {
+        stop_ = true;
+        th_.join();
+        close(fd_);
+        close(up_);
+    }
+    std::string addr() const { return "127.0.0.1:" + std::to_string(port_); }
+
+private:
+    struct Held {
+        Clock::time_point due;
+        bool up;
+        Bytes data;
+    };
+    void Run() {
+        sockaddr_in client{};
+        bool have_client = false;
+        std::deque<Held> held;  // in order of arrival, which is the order of being due
+        while (!stop_) {
+            pollfd p[2] = {{fd_, POLLIN, 0}, {up_, POLLIN, 0}};
+            poll(p, 2, 1);
+            uint8_t buf[2048];
+            if (p[0].revents & POLLIN) {
+                socklen_t l = sizeof client;
+                ssize_t n = recvfrom(fd_, buf, sizeof buf, 0, (sockaddr *)&client, &l);
+                if (n > 0) {
+                    have_client = true;
+                    held.push_back({In(ms_), true, Bytes(buf, buf + n)});
+                }
+            }
+            if (p[1].revents & POLLIN) {
+                ssize_t n = recv(up_, buf, sizeof buf, 0);
+                if (n > 0) held.push_back({In(ms_), false, Bytes(buf, buf + n)});
+            }
+            while (!held.empty() && held.front().due <= Clock::now()) {
+                const Held &h = held.front();
+                if (h.up) sendto(up_, h.data.data(), h.data.size(), 0, (sockaddr *)&relay_, sizeof relay_);
+                else if (have_client)
+                    sendto(fd_, h.data.data(), h.data.size(), 0, (sockaddr *)&client, sizeof client);
+                held.pop_front();
+            }
+        }
+    }
+    int fd_, up_, ms_;
+    uint16_t port_;
+    sockaddr_in relay_{};
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+};
+
+// Two native players with vnet_config.peer_rtt; `direct` is the guest's setting.
+struct Pinging {
+    vnet *host = nullptr, *guest = nullptr;
+    int hs = -1, gs = -1;
+    static vnet *Make(const std::string &relay, const char *room, int direct) {
+        vnet_config cfg;
+        vnet_config_init(&cfg);
+        cfg.backend = VNET_BACKEND_RELAY_UDP;
+        cfg.relay = relay.c_str();
+        cfg.room = room;
+        cfg.ignore_env = 1;
+        cfg.peer_rtt = 1;
+        cfg.direct = direct;
+        return vnet_create(&cfg, nullptr);
+    }
+    void Start(const std::string &host_via, const std::string &guest_via, int direct = VNET_DIRECT_OFF) {
+        host = Make(host_via, nullptr, VNET_DIRECT_OFF);
+        ASSERT_NE(host, nullptr);
+        ASSERT_EQ(Settle(host), VNET_STATUS_READY);
+        guest = Make(guest_via, RoomOf(host).c_str(), direct);
+        ASSERT_NE(guest, nullptr);
+        ASSERT_EQ(Settle(guest), VNET_STATUS_READY);
+        hs = vnet_open(host, 5000);
+        gs = vnet_open(guest, 5000);
+    }
+    // A game's frames for `ms`: a datagram each way about every 20 ms, waiting
+    // with vnet_wait() in between as a native server would.
+    void Play(int ms) {
+        auto end = In(ms), next = Clock::now();
+        char buf[64];
+        while (Clock::now() < end) {
+            if (Clock::now() >= next) {
+                next = Clock::now() + std::chrono::milliseconds(20);
+                Send(host, hs, "x", A("10.0.0.2:5000"));
+                Send(guest, gs, "x", A("10.0.0.1:5000"));
+            }
+            vnet_wait(host, 1);
+            vnet_wait(guest, 1);
+            vnet_poll(host);
+            vnet_poll(guest);
+            while (vnet_recvfrom(host, hs, buf, sizeof buf, nullptr) >= 0) {}
+            while (vnet_recvfrom(guest, gs, buf, sizeof buf, nullptr) >= 0) {}
+        }
+    }
+    static vnet_peer_info Info(vnet *v, const char *who) {
+        vnet_addr a = A(who);
+        vnet_peer_info i{};
+        EXPECT_EQ(vnet_get_peer_info(v, &a, &i), VNET_OK);
+        return i;
+    }
+    ~Pinging() {
+        vnet_destroy(host);
+        vnet_destroy(guest);
+    }
+};
+
+TEST_F(RelayIntegration, TheRoundTripShowsTheDistanceThroughTheRelay) {
+    RelayProc relay;
+    SlowProxy far(relay.udp_port(), 60);  // the guest is 60 ms from the relay
+    Pinging p;
+    p.Start(relay.udp(), far.addr());
+    if (HasFatalFailure()) return;
+    p.Play(3000);
+    for (auto i : {Pinging::Info(p.host, "10.0.0.2:1"), Pinging::Info(p.guest, "10.0.0.1:1")}) {
+        EXPECT_EQ(i.path, VNET_PATH_RELAY);
+        EXPECT_GE(i.rtt_ms, 119);  // twice the 60 ms, on a clock of whole milliseconds
+        EXPECT_LT(i.rtt_ms, 180);
+        EXPECT_EQ(i.why, VNET_WHY_OFF_HERE);
+    }
+}
+
+TEST_F(RelayIntegration, WithDirectOffAtTheRelayTheRoundTripIsNotKnown) {
+    RelayProc relay({"-direct=off"});
+    Pinging p;
+    // The guest asks for direct paths, which a native build has none of.
+    p.Start(relay.udp(), relay.udp(), VNET_DIRECT_AUTO);
+    if (HasFatalFailure()) return;
+    p.Play(3000);
+    for (auto i : {Pinging::Info(p.host, "10.0.0.2:1"), Pinging::Info(p.guest, "10.0.0.1:1")}) {
+        EXPECT_EQ(i.rtt_ms, -1);
+        EXPECT_EQ(i.attempts, 0);
+    }
+    EXPECT_EQ(Pinging::Info(p.guest, "10.0.0.1:1").why, VNET_WHY_NO_WEBRTC_HERE);
+    EXPECT_GE(relay.Stat("direct_blocked"), 1);
 }
 
 }  // namespace

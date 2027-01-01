@@ -576,6 +576,10 @@ typedef struct vnet_config {
                                      the room, for vnet_members() and
                                      vnet_next_member_event(); 0 (the default) =
                                      do not ask. Ignored by other backends */
+    int peer_rtt;                 /* relay backends: 1 = measure the round trip
+                                     to each player, for vnet_get_peer_info();
+                                     0 (the default) = send nothing for it.
+                                     Ignored by other backends */
 } vnet_config;
 
 /* Set `cfg` to defaults (equivalent to zeroing it). */
@@ -824,6 +828,60 @@ int vnet_peer_path(vnet *v, const vnet_addr *peer);
  * backend that is not a relay backend.
  */
 int vnet_set_direct(vnet *v, int direct);
+
+/*
+ * Why a player's path is not direct. A best guess, made from what the two
+ * browsers offered each other: a failed attempt cannot be explained with
+ * certainty. Show it to the player or the relay's operator, and decide nothing
+ * by it. New values may be added; see vnet_why_string().
+ */
+#define VNET_WHY_NONE            0   /* the path is direct, or nothing has been tried */
+#define VNET_WHY_OFF_HERE        1   /* direct paths are off in this context */
+#define VNET_WHY_NO_WEBRTC_HERE  2   /* this build or page cannot make one */
+#define VNET_WHY_OFF_THERE       3   /* the other player has them off */
+#define VNET_WHY_NO_WEBRTC_THERE 4   /* the other player's build or page cannot */
+#define VNET_WHY_REFUSED         5   /* the other side said no, without a reason (vnet
+                                        0.6 to 0.8) */
+#define VNET_WHY_NO_ANSWER       6   /* no answer: an older vnet, a relay started with
+                                        -direct=off, or a game that is not running
+                                        just now */
+#define VNET_WHY_NO_STUN_HERE    7   /* no STUN server answered this browser: UDP to
+                                        the internet may be blocked */
+#define VNET_WHY_NO_STUN_THERE   8   /* the other browser offers no address that
+                                        works outside its own subnet */
+#define VNET_WHY_SAME_SITE       9   /* both behind one public address, with no way
+                                        to each other: probably different subnets,
+                                        and no STUN server of the relay's there */
+#define VNET_WHY_BLOCKED        10   /* both offered usable addresses and nothing got
+                                        through: a firewall, or routers */
+#define VNET_WHY_LOST           11   /* it was direct and broke; it is tried again */
+#define VNET_WHY_FAILED         12   /* something else went wrong, or there is too
+                                        little to go by */
+
+typedef struct vnet_peer_info {
+    int path;       /* VNET_PATH_*, as vnet_peer_path() */
+    int rtt_ms;     /* round trip to the player's game on that path, in ms;
+                       -1: not known (vnet_config.peer_rtt) */
+    int why;        /* VNET_WHY_*: why the path is not direct, by the latest
+                       attempt that ended; it stays while the next one runs */
+    int attempts;   /* attempts that failed in a row */
+} vnet_peer_info;
+
+/*
+ * What is known about the player at `peer` (the port does not matter). The
+ * round trip is measured from vnet_poll() to vnet_poll(), so a frame of each
+ * side's loop is in it, and only while the two games exchange datagrams; call
+ * vnet_poll() at least four times a second or samples are thrown away. With
+ * vnet_config.members, a player who is gone has no rtt_ms and no why. For an
+ * address that is no player of the room: path RELAY, rtt_ms -1, why NONE.
+ * Returns 0; VNET_EINVAL and VNET_ENOTSUP as vnet_peer_path() does (and
+ * VNET_EINVAL for a NULL `out`).
+ */
+int vnet_get_peer_info(vnet *v, const vnet_addr *peer, vnet_peer_info *out);
+
+/* A short English sentence for a VNET_WHY_* value; never NULL. Translate by
+ * the number. */
+const char *vnet_why_string(int why);
 
 /* ------------------------------------------------------------------ */
 /* The room list                                                       */

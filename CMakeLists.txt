@@ -49,7 +49,8 @@ add_library(vnet STATIC
     src/relay_wt.c
     src/resolve.c
     src/udp.c
-    src/vnet.c)
+    src/vnet.c
+    src/whynot.c)
 add_library(vnet::vnet ALIAS vnet)
 
 target_include_directories(vnet
