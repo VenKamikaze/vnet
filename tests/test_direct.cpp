@@ -3898,6 +3898,20 @@ TEST_F(PeerInfo, TheReasonStaysUntilAPathIsUpAndThenItIsLost) {
     Poll();
     ASSERT_EQ(Path(2), VNET_PATH_RELAY);
     EXPECT_EQ(Why(2), VNET_WHY_LOST);
+    // The peer starts over while the path is up (it reloaded): the failure from
+    // before that path is not brought back.
+    Start(1);
+    ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
+    Run(DIRECT_BACKOFF_FIRST_MS, 2);
+    Up(2);
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    EXPECT_NE(Why(2), VNET_WHY_SAME_SITE);
+    // Turned off with the path up: nothing was lost, and nothing is said of it.
+    Start(1);
+    Up(2);
+    vnet_set_direct(v, VNET_DIRECT_OFF);
+    vnet_set_direct(v, VNET_DIRECT_AUTO);
+    EXPECT_EQ(Why(2), VNET_WHY_NONE);
 }
 
 std::vector<std::string> g_log;
@@ -4045,6 +4059,12 @@ TEST_F(PeerInfo, OnlyTheAnswerToTheNewestEchoCountsOnce) {
     // Too late.
     Run(DIRECT_ECHO_LATEST_MS - 99);
     Rx(2, DIRECT_T_ECHO_REPLY, 0, second);
+    EXPECT_EQ(Info(2).rtt_ms, 100);
+    // Also when no poll has come in between that would have given it up.
+    int third = Echo(2, 0);
+    Run(DIRECT_ECHO_LATEST_MS - 100);
+    clk.now += 200;
+    Rx(2, DIRECT_T_ECHO_REPLY, 0, third);
     EXPECT_EQ(Info(2).rtt_ms, 100);
 }
 

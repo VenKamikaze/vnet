@@ -125,7 +125,7 @@ typedef struct path {
     // The round trip.
     uint8_t echo_out;  // an echo is out and may still be answered
     uint8_t echo_chan;  // it went on the channel
-    uint8_t rtt_known, rtt_chan;  // rtt16 is a measure, of the channel
+    uint8_t rtt_known;  // rtt16 is a measure, of the way datagrams go now
     uint16_t echo_seq;
     uint32_t rtt16;  // 16 times the milliseconds
     uint64_t echo_at, echo_next, rtt_at;  // sent; not before; the last answer
@@ -534,7 +534,6 @@ static void direct_timers(vnet_direct *d, uint8_t octet, path *p, uint64_t gap, 
 static void promote(vnet_direct *d, uint8_t octet, path *p, uint64_t now) {
     d->probing--;
     p->state = D_DIRECT;
-    p->why = VNET_WHY_NONE;
     p->up_since = p->last_in = p->hearing_since = now;
     p->hearing = 1;
     p->doubt_until = 0;  // (count_next would be over before tail_until in any case)
@@ -588,12 +587,11 @@ static void on_echo_reply(vnet_direct *d, path *p, uint16_t seq, int chan, uint6
     // for those the stall has been seen to there.)
     if (ms > DIRECT_ECHO_LATEST_MS || now - d->last_poll > DIRECT_STALL_MS) return;
     uint32_t sample = (uint32_t)ms * 16;
-    if (!p->rtt_known || p->rtt_chan != chan || now - p->rtt_at > DIRECT_RTT_STALE_MS)
+    if (!p->rtt_known || now - p->rtt_at > DIRECT_RTT_STALE_MS)
         p->rtt16 = sample;
     else
         p->rtt16 = p->rtt16 - p->rtt16 / 4 + sample / 4;
     p->rtt_known = 1;
-    p->rtt_chan = (uint8_t)chan;
     p->rtt_at = now;
 }
 
@@ -1198,7 +1196,7 @@ void vnet__direct_info(const vnet_direct *d, uint8_t octet, uint64_t now, vnet_p
     if (!is_peer(d, octet)) return;
     const path *p = &d->paths[octet];
     out->attempts = p->fails;
-    if (p->rtt_known && p->rtt_chan == on_channel(p) && now - p->rtt_at <= DIRECT_RTT_STALE_MS)
+    if (p->rtt_known && now - p->rtt_at <= DIRECT_RTT_STALE_MS)
         out->rtt_ms = (int)((p->rtt16 + 8) / 16);
     if (on_channel(p)) return;
     // What is so of us comes before anything found out about them.
@@ -1382,7 +1380,6 @@ void vnet__direct_set(vnet_direct *d, int direct, uint64_t now) {
         if (p->state == D_DIRECT) {
             drop_path(d, octet, p, "direct paths were turned off", 1, now);
             p->fails = 0;
-            p->why = VNET_WHY_NONE;
         } else if (p->state == D_PROBING) {
             // Not an attempt that failed: we changed our mind.
             uint32_t session = p->session;
