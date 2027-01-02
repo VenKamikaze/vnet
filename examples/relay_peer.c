@@ -263,7 +263,8 @@ static void print_members(peer *p) {
         vnet_addr_to_string(&e.member.addr, addr, sizeof addr);
         *strrchr(addr, ':') = 0; /* the port of a member's address is 0 */
         if (e.type == VNET_MEMBER_JOINED) printf("JOINED %s id=%u before=%d\n", addr, (unsigned)e.member.id, e.before);
-        else printf("LEFT %s id=%u why=%s\n", addr, (unsigned)e.member.id, why[e.why]);
+        else printf("LEFT %s id=%u why=%s\n", addr, (unsigned)e.member.id,
+                    e.why >= 0 && e.why < (int)(sizeof why / sizeof *why) ? why[e.why] : "unknown");
     }
     int n = vnet_members(p->v, NULL, 0);
     if (n != p->member_count && n != VNET_EAGAIN) {

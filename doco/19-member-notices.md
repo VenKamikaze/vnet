@@ -95,7 +95,7 @@ int vnet_next_member_event(vnet *v, vnet_member_event *out);
 
 - It asks when `READY`, if `members` is on, then again after 1 s, five times in all; after that every 30 s, with `vnet_members()` returning `VNET_ENOTSUP` until there is an answer (the pattern of the room list).
 - It acknowledges each list with a new revision at once, and a repeat of the current one too (its acknowledgement was lost). An older revision (16-bit serial number) is ignored.
-- A list is checked whole: length, `n`, octets 1 to 253, none twice among those here, `how` at most 3, ids not 0, and this context's own address here. Anything wrong: the frame is ignored.
+- A list is checked whole: length, `n`, octets 1 to 253, none twice among those here, `how` at most 3 (no longer, see the end), ids not 0, and this context's own address here. Anything wrong: the frame is ignored.
 - Over WebTransport the client takes control frames up to the length of the longest list. The other limits stay.
 - All relay transports, native too. The deadlines are part of `vnet_wait()`, and a list that arrives ends a wait as any frame does.
 
