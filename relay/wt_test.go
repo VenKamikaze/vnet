@@ -850,6 +850,8 @@ func FuzzHandleWT(f *testing.F) {
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomLink}, partBody(1, "https://a.example/{code}")...))...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeStunQuery})...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeMembersQuery, 0, 0})...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeHost, 0, 1, hostRemove, 2, 0, 2, hostRemoveAndBan})...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeHost, 0, 1, hostClose})...))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		if len(in) == 0 {
 			return
@@ -897,6 +899,10 @@ func FuzzHandleWT(f *testing.F) {
 					}
 				case TypeMembers:
 					parseMembers(t, b[2:])
+				case TypeHostAck:
+					if len(b)-2 != 4 {
+						t.Fatalf("HOST_ACK of %d bytes", len(b)-2)
+					}
 				case TypeListingAck:
 					if len(b)-2 != listingAckLen {
 						t.Fatalf("LISTING_ACK of %d bytes", len(b)-2)

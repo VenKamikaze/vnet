@@ -49,11 +49,20 @@
  *
  * Who is in the room (a relay of vnet 0.9.0 or newer):
  *   --members              print the notices, "JOINED 10.0.0.N id=I before=0|1" and
- *                          "LEFT 10.0.0.N id=I why=bye|closed|timeout|unknown", and
+ *                          "LEFT 10.0.0.N id=I why=bye|closed|timeout|removed|unknown", and
  *                          "MEMBERS <count>" (or "MEMBERS unsupported") when that
  *                          changes. The program then stays in the room, printing
  *                          them, until --timeout is over, also after its RESULT.
  *   --leave-after MS       leave the room (vnet_destroy) MS after entering it
+ *
+ * The host's controls (the creator, on a relay of vnet 0.10.0 or newer; like
+ * --members, which they imply, they keep it in the room):
+ *   --remove MS            remove each other player MS after it is first seen
+ *   --ban MS               the same, and ban its address
+ *   --close MS             close the room MS after entering it
+ * Each prints "HOST remove|close result=N" when the relay has answered, a removal
+ * with " 10.0.0.N id=I" after it. A context that fails after its RESULT prints
+ * "FAILED <error> (sentence)".
  *
  * The other player (vnet_get_peer_info):
  *   --peer-info            measure the round trip (vnet_config.peer_rtt) and print
@@ -122,6 +131,10 @@ typedef struct peer {
     int peer_info;                /* --peer-info */
     vnet_peer_info info;          /* as last printed */
     uint64_t next_info;
+    uint64_t remove_after, close_after; /* --remove, --ban, --close */
+    int ban, closed, failed_printed;
+    uint32_t seen_id[256];       /* --remove: the player at each address, */
+    uint64_t remove_at[256];     /* and when it goes; 0 = asked already */
 } peer;
 
 #define MAX_COUNT 100000
@@ -256,7 +269,7 @@ static void on_message(peer *p, const uint8_t *m, size_t n, const vnet_addr *fro
 
 /* --members: what has changed in the room. */
 static void print_members(peer *p) {
-    static const char *const why[] = {"unknown", "bye", "closed", "timeout"};
+    static const char *const why[] = {"unknown", "bye", "closed", "timeout", "removed"};
     vnet_member_event e;
     while (vnet_next_member_event(p->v, &e)) {
         char addr[40];
@@ -291,6 +304,36 @@ static void print_peer(peer *p) {
     printf("PEER %s path=%s rtt=%d why=%d attempts=%d (%s)\n", addr, paths[i.path], i.rtt_ms, i.why, i.attempts,
            vnet_why_string(i.why));
     fflush(stdout);
+}
+
+/* --remove, --ban, --close: what is due, and what has become of it. */
+static void host_step(peer *p) {
+    uint64_t now = vnet_time(p->v);
+    if (p->remove_after) {
+        vnet_member m[16];
+        int n = vnet_members(p->v, m, 16);
+        for (int i = 0; i < n && i < 16; i++) {
+            unsigned o = m[i].addr.bytes[3];
+            if (o == 1) continue; /* ourselves */
+            if (p->seen_id[o] != m[i].id) {
+                p->seen_id[o] = m[i].id;
+                p->remove_at[o] = now + p->remove_after;
+            } else if (p->remove_at[o] && now >= p->remove_at[o] && vnet_remove_member(p->v, &m[i], p->ban) == VNET_OK) {
+                p->remove_at[o] = 0;
+            }
+        }
+    }
+    if (p->close_after && !p->closed && p->entered && now - p->entered_at >= p->close_after &&
+        vnet_close_room(p->v) == VNET_OK)
+        p->closed = 1;
+    vnet_host_result r;
+    while (vnet_next_host_result(p->v, &r)) {
+        if (r.what == VNET_HOST_REMOVE)
+            printf("HOST remove result=%d 10.0.0.%u id=%u\n", r.result, r.member.addr.bytes[3], (unsigned)r.member.id);
+        else
+            printf("HOST %s result=%d\n", r.what == VNET_HOST_CLOSE ? "close" : "clear", r.result);
+        fflush(stdout);
+    }
 }
 
 /* The two players' exchange. */
@@ -379,6 +422,7 @@ static void step(peer *p) {
     if (p->over) return;
     vnet_poll(p->v);
     if (p->members) print_members(p);
+    host_step(p);
     if (p->peer_info) print_peer(p);
     uint64_t now = vnet_time(p->v);
     if (p->leave_after && p->entered && now - p->entered_at >= p->leave_after) {
@@ -390,6 +434,12 @@ static void step(peer *p) {
         return;
     }
     if (!p->done) exchange(p);
+    vnet_status_info status;
+    if (p->done && !p->failed_printed && vnet_status(p->v, &status) == VNET_STATUS_FAILED) {
+        p->failed_printed = 1;
+        printf("FAILED %d (%s)\n", status.error, vnet_strerror(status.error));
+        fflush(stdout);
+    }
     /* With --members or --peer-info it stays in the room, to print what happens
      * there. The game's datagrams, which the round trip needs, go on. */
     if (p->done && p->peer_info && p->have_other && now >= p->next_finished) {
@@ -464,6 +514,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--members")) p.members = 1;
         else if (!strcmp(a, "--peer-info")) p.peer_info = 1;
         else if (!strcmp(a, "--leave-after") && val) p.leave_after = (uint64_t)atoll(argv[++i]);
+        else if (!strcmp(a, "--remove") && val) p.remove_after = (uint64_t)atoll(argv[++i]), p.members = 1;
+        else if (!strcmp(a, "--ban") && val) p.remove_after = (uint64_t)atoll(argv[++i]), p.ban = p.members = 1;
+        else if (!strcmp(a, "--close") && val) p.close_after = (uint64_t)atoll(argv[++i]), p.members = 1;
         else if (!strcmp(a, "--direct")) p.direct = 1;
         else if (!strcmp(a, "--verbose")) verbose = 1;
         else {
@@ -471,7 +524,7 @@ int main(int argc, char **argv) {
                     "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--relay-udp HOST:PORT] [--room CODE] [--count N] [--port P] [--timeout MS]\n"
                     "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n"
                     "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL] [--members] [--leave-after MS]\n"
-                    "          [--peer-info]\n",
+                    "          [--peer-info] [--remove MS] [--ban MS] [--close MS]\n",
                     argv[0]);
             return 2;
         }

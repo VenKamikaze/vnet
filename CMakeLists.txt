@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(vnet
-    VERSION 0.9.0
+    VERSION 0.10.0
     DESCRIPTION "Virtual UDP for games: a small non-blocking datagram API with pluggable backends"
     LANGUAGES C)
 
@@ -39,6 +39,7 @@ add_library(vnet STATIC
     src/impair.c
     src/listing.c
     src/loopback.c
+    src/host.c
     src/members.c
     src/random.c
     src/relay_auto.c

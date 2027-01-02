@@ -1475,6 +1475,9 @@ func FuzzHandleUDP(f *testing.F) {
 	f.Add(append([]byte{TypeRoomLink}, make([]byte, 40)...))
 	f.Add(append([]byte{TypeStunQuery}, make([]byte, 16)...))
 	f.Add(append([]byte{TypeMembersQuery}, make([]byte, 18)...))
+	f.Add(append([]byte{TypeHost}, make([]byte, 18)...))
+	f.Add([]byte{TypeHost, 0, 1, hostRemove, 2, 0, 2, hostRemoveAndBan})
+	f.Add([]byte{TypeHost, 0, 1, hostClose})
 	f.Fuzz(func(t *testing.T, p []byte) {
 		th := newTestHub(t, func(c *Config) {
 			c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9
@@ -1492,6 +1495,18 @@ func FuzzHandleUDP(f *testing.F) {
 			th.page("/rooms")
 			th.listed("")
 			th.drain()
+		}
+		// The host's controls, with the host's token and with a member's.
+		if len(p) > 0 && p[0] == TypeHost {
+			for _, c := range []*vclient{guest, host} {
+				th.feed(c.addr, c.udpFrame(p[0], p[1:]))
+				th.h.Sweep()
+				for _, s := range th.drain() {
+					if s.to != host.addr && s.to != guest.addr {
+						t.Fatalf("HOST drew a frame to %v", s.to)
+					}
+				}
+			}
 		}
 		// And the query with a member's token.
 		if len(p) > 0 && p[0] == TypeMembersQuery {

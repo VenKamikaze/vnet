@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT
+
+package relay
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"slices"
+	"time"
+)
+
+// The host's controls (doco/21-host-controls.md): the room's creator removes a
+// member, bans its address, or closes the room. See "The host's controls" in
+// doco/relay-protocol.md.
+
+const (
+	// maxBans is the most addresses a room bans; no old one is ever dropped.
+	maxBans = 64
+	// HOST frames a room takes, after the member's own limits.
+	hostPerSec = 10
+	hostBurst  = 20
+)
+
+// goneSession is what is remembered of a removed UDP member: its token is no
+// longer a session, and the ERROR that told it why may have been lost.
+type goneSession struct {
+	addr   netip.AddrPort
+	reason byte
+	nonce  [NonceLen]byte
+	until  time.Time
+}
+
+// expelled is a removed member that is still to be told.
+type expelled struct {
+	s      *session
+	reason byte
+}
+
+// banKeys are the addresses a member is known by: the one it joined from and,
+// over UDP, the one it is at now.
+func banKeys(s *session) []netip.Addr {
+	keys := []netip.Addr{s.ip}
+	if a := s.udpAddr.Load(); a != nil {
+		if k := ipKey(a.Addr()); k != s.ip {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// banLocked bans t's address, unless the host has it, or the list is full. The
+// caller holds h.mu for writing.
+func (h *Hub) banLocked(rm *room, host, t *session) (result byte) {
+	keys, mine := banKeys(t), banKeys(host)
+	banned := func(k netip.Addr) bool { return slices.Contains(keys, k) }
+	if slices.ContainsFunc(mine, banned) {
+		h.stats.bansRefused.Add(1)
+		return hostBanOwn
+	}
+	more := 0
+	for _, k := range keys {
+		if _, there := rm.bans[k]; !there {
+			more++
+		}
+	}
+	if len(rm.bans)+more > maxBans {
+		h.stats.bansRefused.Add(1)
+		return hostBanFull
+	}
+	if rm.bans == nil {
+		rm.bans = make(map[netip.Addr]struct{})
+	}
+	for _, k := range keys {
+		rm.bans[k] = struct{}{}
+	}
+	h.stats.bansMade.Add(1)
+	for _, m := range rm.members {
+		if m != nil && m != host && m != t && slices.ContainsFunc(banKeys(m), banned) {
+			return hostBanShared
+		}
+	}
+	return hostDone
+}
+
+// expelLocked takes t out of its room for its host. From here on nothing of t's
+// is forwarded. The caller holds h.mu for writing and tells t once it has let
+// go.
+func (h *Hub) expelLocked(out []expelled, t *session, reason byte, now time.Time) []expelled {
+	rm := t.room
+	if !h.removeLocked(t, now, leftByHost) {
+		return out
+	}
+	rm.removed[t.octet] = true
+	h.stats.membersRemoved.Add(1)
+	if t.conn == nil {
+		if a := t.udpAddr.Load(); a != nil {
+			h.gone[t.token] = goneSession{addr: *a, reason: reason, nonce: t.nonce, until: now.Add(h.cfg.NonceTTL)}
+		}
+	}
+	return append(out, expelled{t, reason})
+}
+
+// hostOpLocked does what a HOST frame asks (p: op args). s is the host. The
+// caller holds h.mu for writing.
+func (h *Hub) hostOpLocked(s *session, p []byte, now time.Time) (result byte, out []expelled) {
+	rm := s.room
+	if len(p) == 0 {
+		return hostBad, nil
+	}
+	op, args := p[0], p[1:]
+	switch {
+	case op == hostRemove && len(args) == 4:
+		octet, id, flags := args[0], binary.BigEndian.Uint16(args[1:]), args[3]
+		t := rm.members[octet]
+		if octet == s.octet && id == s.list.id {
+			return hostBad, nil // the host does not remove itself
+		}
+		if t == nil || t == s || t.list.id != id {
+			return hostDone, nil // it has gone; whoever has the address now stays
+		}
+		result = hostDone
+		if flags&hostRemoveAndBan != 0 {
+			result = h.banLocked(rm, s, t) // before t goes: both lists see it
+		}
+		return result, h.expelLocked(nil, t, ErrRemoved, now)
+	case op == hostClearBans && len(args) == 0:
+		rm.bans = nil
+		return hostDone, nil
+	case op == hostClose && len(args) == 0:
+		rm.locked = true
+		rm.listing = nil
+		for _, t := range rm.members {
+			if t != nil && t != s {
+				out = h.expelLocked(out, t, ErrClosed, now)
+			}
+		}
+		return hostDone, out
+	}
+	return hostBad, nil
+}
+
+// hostFrame handles HOST from member s. body is what follows the type (and, over
+// UDP, the token): seq[2] op args.
+func (h *Hub) hostFrame(s *session, body []byte, frameLen int, now time.Time) {
+	if !h.allowClient(s, frameLen, now) {
+		h.stats.rateLimited.Add(1)
+		return
+	}
+	if len(body) < 2 {
+		h.stats.malformed.Add(1)
+		return
+	}
+	seq := binary.BigEndian.Uint16(body)
+	rm := s.room
+	var result byte
+	var answer bool
+	var out []expelled
+	func() { // the lock is released even if something in here panics and is recovered
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if rm.members[s.octet] != s {
+			return
+		}
+		if s.octet != 1 {
+			result, answer = hostNotHost, true
+			return
+		}
+		if !rm.hostRate.allow(now, hostPerSec, hostBurst, 1) {
+			h.stats.rateLimited.Add(1) // no answer: the client asks again
+			return
+		}
+		if s.hostSeen {
+			if seq == s.hostSeq { // a repeat: answered again, does nothing again
+				result, answer = s.hostResult, true
+				return
+			}
+			if !newerRev(seq, s.hostSeq) {
+				return // a late copy of an old one
+			}
+		}
+		result, out = h.hostOpLocked(s, body[2:], now)
+		s.hostSeen, s.hostSeq, s.hostResult = true, seq, result
+		answer = true
+	}()
+	if len(out) > 0 {
+		h.membersRound(rm)
+	}
+	if answer {
+		h.deliver(s, []byte{TypeHostAck, byte(seq >> 8), byte(seq), result})
+	}
+	// Neither of these waits for the client.
+	for _, e := range out {
+		frame := encodeError(e.reason, e.s.nonce)
+		if e.s.conn != nil {
+			e.s.conn.expel(frame)
+		} else {
+			h.deliver(e.s, frame)
+		}
+	}
+}

@@ -17,7 +17,8 @@
 
 // One per session, which has one room: all zeros to begin with, but for `on`.
 typedef struct vnet_members_state {
-    int on;              // vnet_config.members
+    int on;              // ask for the lists: `api`, or direct paths are on
+    int api;             // vnet_config.members: the game may see them
     uint16_t rev;        // of the newest list; 0 = none yet
     int sends;           // queries without a list
     int quiet;           // MEMBERS_SENDS of them: asking slowly
@@ -34,6 +35,10 @@ typedef struct vnet_members_state {
     // The departures of the newest list: entries as on the wire.
     uint16_t ngone;
     uint8_t gone[RELAY_MEMBERS_MAX * RELAY_MEMBER_ENTRY_LEN];
+    // By address, of the list that vnet__members_frame() has just taken: 1 = it
+    // names a member as removed that no list before it did.
+    uint8_t removed_now[256];
+    uint16_t removed_id[256];  // the id last named so
 } vnet_members_state;
 
 // The query to send now, if one is due: its length (type byte first, no token)

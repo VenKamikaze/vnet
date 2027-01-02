@@ -5,6 +5,7 @@
 // relay_ws.c) only moves whole frames. See doco/relay-protocol.md. Paths that go
 // around the relay (direct.c) hang off the send, receive and poll functions.
 #include "direct.h"
+#include "host.h"
 #include "listing.h"
 #include "members.h"
 #include "relay_proto.h"
@@ -97,6 +98,7 @@ typedef struct rc_state {
     vnet_direct *direct;  // path table and signalling; never NULL
     vnet_listing_state listing;  // the room list; only a creator's is ever set
     vnet_members_state members;  // who is in the room
+    vnet_host_state host;        // the host's controls; only a creator's is used
 } rc_state;
 
 // ---------------------------------------------------------------- helpers
@@ -138,6 +140,9 @@ static int error_from_reason(int reason) {
         case RELAY_E_NO_SESSION:
         case RELAY_E_CLOSED:
         case RELAY_E_TIMEOUT: return VNET_ECLOSED;
+        case RELAY_E_LOCKED: return VNET_ELOCKED;
+        case RELAY_E_REMOVED: return VNET_EREMOVED;
+        case RELAY_E_BANNED: return VNET_EBANNED;
         default: return VNET_EPROTO;  // BAD_VERSION, MALFORMED, NONCE_REUSED, ALREADY_IN_ROOM, unknown
     }
 }
@@ -300,6 +305,9 @@ static void send_stun_query(vnet *v, rc_state *st, uint64_t now) {
 
 // A query that asks who is in the room, or acknowledges the last list.
 static void send_members_query(vnet *v, rc_state *st, uint64_t now) {
+    // Direct paths need the list too, to close those to members that are gone.
+    // (Once asked for it goes on: the relay goes on sending.)
+    if (vnet__direct_wants_list(st->direct)) st->members.on = 1;
     uint8_t body[RELAY_MEMBERS_QUERY_LEN];
     size_t len = vnet__members_poll(&st->members, now, body);
     if (!len) return;
@@ -313,6 +321,24 @@ static void send_members_query(vnet *v, rc_state *st, uint64_t now) {
     memcpy(frame + n, body + 1, len - 1);
     n += len - 1;
     int rc = st->ops->send(st->tp, frame, n);
+    if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", body[0], rc);
+}
+
+// The host's operation that is due, if any.
+static void send_host(vnet *v, rc_state *st, uint64_t now) {
+    uint8_t body[RELAY_HOST_LEN_MAX];
+    size_t len = vnet__host_poll(&st->host, now, body);
+    if (!len) return;
+    uint8_t frame[RELAY_TOKEN_LEN + RELAY_HOST_LEN_MAX];
+    size_t n = 0;
+    frame[n++] = body[0];
+    if (st->udp_style) {
+        memcpy(frame + n, st->token, RELAY_TOKEN_LEN);
+        n += RELAY_TOKEN_LEN;
+    }
+    memcpy(frame + n, body + 1, len - 1);
+    n += len - 1;
+    int rc = st->ops->send(st->tp, frame, n);  // a failure counts as an attempt, like a lost frame
     if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", body[0], rc);
 }
 
@@ -452,10 +478,14 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
             if (st->phase == RC_HANDSHAKE) {
                 // Only an answer to our own request ends the handshake.
                 if (memcmp(p + 2, st->nonce, RELAY_NONCE_LEN) == 0) fail(v, st, error_from_reason(reason));
+            } else if (reason == RELAY_E_REMOVED || reason == RELAY_E_BANNED || reason == RELAY_E_CLOSED) {
+                // The relay has ended this session. (Also while the datagram
+                // size is still being checked: no fallback, which would join
+                // again.)
+                if (st->phase != RC_FAILED) fail(v, st, error_from_reason(reason));
             } else if (st->phase == RC_READY) {
                 // The relay no longer knows this session.
-                if (reason == RELAY_E_NO_SESSION || reason == RELAY_E_CLOSED || reason == RELAY_E_TIMEOUT)
-                    fail(v, st, VNET_ECLOSED);
+                if (reason == RELAY_E_NO_SESSION || reason == RELAY_E_TIMEOUT) fail(v, st, VNET_ECLOSED);
             }
             break;
         }
@@ -506,6 +536,12 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
                 vnet__listing_ack(&st->listing, get16(p + 1), p[3], p[4], now);
             }
             break;
+        case RELAY_T_HOST_ACK:
+            if (n == RELAY_HOST_ACK_LEN && st->phase == RC_READY) {
+                st->last_rx = now;
+                vnet__host_ack(&st->host, get16(p + 1), p[3]);
+            }
+            break;
         case RELAY_T_MEMBERS:
             if (st->phase == RC_READY) {
                 uint16_t before[256];
@@ -514,9 +550,15 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
                 if (!vnet__members_frame(&st->members, st->octet, p, n)) break;
                 st->last_rx = now;
                 // What was found out about an address says nothing any more once
-                // the member there has gone, or another has come.
-                for (int o = 0; o < 256; o++)
-                    if (had && st->members.here[o] != before[o]) vnet__direct_forget(st->direct, (uint8_t)o);
+                // the member there has gone, or another has come. And no direct
+                // path to a member who has gone stays open.
+                for (int o = 0; o < 256; o++) {
+                    int changed = had && st->members.here[o] != before[o];
+                    if (changed) vnet__direct_forget(st->direct, (uint8_t)o);
+                    if (st->members.removed_now[o] || changed || !st->members.here[o])
+                        vnet__direct_gone(st->direct, (uint8_t)o, st->members.removed_now[o], st->members.here[o] != 0,
+                                          now);
+                }
             }
             break;
         case RELAY_T_DATA:
@@ -530,6 +572,19 @@ static void handle_frame(vnet *v, rc_state *st, const uint8_t *p, size_t n, uint
             break;
         default:
             break;  // unknown frame types are ignored (forward compatibility)
+    }
+}
+
+// A transport has failed. What had arrived before is looked at first: the relay
+// closes the connection after saying why. In a room that is every frame; before,
+// only a refusal, so that the fallback still gets its turn.
+static void take_last_frames(vnet *v, rc_state *st, uint64_t now) {
+    uint8_t buf[RELAY_MAX_FRAME + 1];
+    for (int i = 0; i < MAX_FRAMES_PER_POLL && st->phase != RC_FAILED; i++) {
+        int n = st->ops->recv(st->tp, buf, sizeof buf);
+        if (n < 0) break;
+        if (n > 0 && (size_t)n <= RELAY_MAX_FRAME && (st->phase == RC_READY || buf[0] == RELAY_T_ERROR))
+            handle_frame(v, st, buf, (size_t)n, now);
     }
 }
 
@@ -706,6 +761,8 @@ static void rc_poll(vnet *v) {
 
     int ts = st->ops->state(st->tp);
     if (ts == RELAY_TP_FAILED) {
+        take_last_frames(v, st, now);
+        if (st->phase == RC_FAILED) return;
         if (st->fb && st->phase != RC_READY) {
             switch_transport(v, st, "could not be opened", now);
             if (st->phase == RC_FAILED) return;
@@ -777,6 +834,7 @@ static void rc_poll(vnet *v) {
         if (st->phase == RC_READY) {
             vnet__direct_poll(st->direct, now);
             send_listing(v, st, now);  // after the replies above
+            send_host(v, st, now);
             send_members_query(v, st, now);
         }
     }
@@ -806,6 +864,7 @@ static int rc_wait(vnet *v, int timeout_ms) {
             if (vnet__direct_next_due(st->direct, now, &due) && due < next) next = due ? due : 1;
             if (vnet__listing_next_due(&st->listing, &due) && due < next) next = due ? due : 1;
             if (vnet__members_next_due(&st->members, &due) && due < next) next = due ? due : 1;
+            if (vnet__host_next_due(&st->host, &due) && due < next) next = due ? due : 1;
             break;
         }
         default:
@@ -907,7 +966,7 @@ int vnet__relay_set_listing(vnet *v, const vnet_listing *listing) {
 int vnet__relay_members(vnet *v, vnet_member *out, int cap) {
     if (v->be != &rc_backend) return VNET_ENOTSUP;
     rc_state *st = v->bs;
-    if (!st->members.on) return VNET_ENOTSUP;
+    if (!st->members.api) return VNET_ENOTSUP;
     if (st->phase != RC_READY) return VNET_EAGAIN;  // not in a room: not known
     return vnet__members_list(&st->members, out, cap);
 }
@@ -918,10 +977,28 @@ int vnet__relay_next_member_event(vnet *v, vnet_member_event *out) {
     return st->phase == RC_READY ? vnet__members_event(&st->members, out) : 0;
 }
 
+int vnet__relay_host(vnet *v, int what, const vnet_member *who, int ban) {
+    if (v->be != &rc_backend) return VNET_ENOTSUP;
+    rc_state *st = v->bs;
+    if (st->is_join) return VNET_ENOTSUP;  // only the creator is the host
+    if (what == VNET_HOST_REMOVE &&
+        (!who || who->addr.family != VNET_AF_IPV4 || who->addr.bytes[0] != 10 || who->addr.bytes[1] != 0 ||
+         who->addr.bytes[2] != 0 || who->addr.bytes[3] < 2 || who->id == 0 || who->id > 0xffff))
+        return VNET_EINVAL;  // 10.0.0.1 is the host itself
+    if (st->phase != RC_READY) return VNET_ENOTCONN;
+    return vnet__host_add(&st->host, what, who, ban);  // goes out from vnet_poll()
+}
+
+int vnet__relay_next_host_result(vnet *v, vnet_host_result *out) {
+    if (v->be != &rc_backend) return 0;
+    rc_state *st = v->bs;
+    return vnet__host_next(&st->host, out);
+}
+
 void vnet__relay_peer_info(vnet *v, uint8_t octet, vnet_peer_info *out) {
     rc_state *st = v->bs;
     // A member that the room's list does not have is gone (or was never there).
-    if (st->phase != RC_READY || (st->members.on && st->members.rev && !st->members.here[octet])) return;
+    if (st->phase != RC_READY || (st->members.api && st->members.rev && !st->members.here[octet])) return;
     vnet__direct_info(st->direct, octet, vnet__now(v), out);
 }
 
@@ -994,7 +1071,8 @@ int vnet__relay_init_fallback(vnet *v, const vnet_config *cfg, const relay_trans
     st->last_poll = st->t_start;
     st->rtt_ms = -1;
     vnet__listing_set(&st->listing, cfg->listing);  // checked by vnet_create()
-    st->members.on = cfg->members != 0;
+    st->members.api = cfg->members != 0;
+    st->members.on = st->members.api;
     // First poll sends the handshake once the transport is open. Do it now
     // too, so that a UDP relay is asked immediately.
     rc_poll(v);

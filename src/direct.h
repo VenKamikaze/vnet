@@ -178,6 +178,13 @@ void vnet__direct_info(const vnet_direct *d, uint8_t octet, uint64_t now, vnet_p
 // The member at 10.0.0.<octet> has gone, or a new one has come: forget what was
 // found out about the address.
 void vnet__direct_forget(vnet_direct *d, uint8_t octet);
+// The room's list no longer has the member that was at 10.0.0.<octet>: close the
+// path to it, unless it is so young that it can be with who comes next. With
+// `removed` (by the host) its age does not count. `occupied`: somebody else is
+// at the address.
+void vnet__direct_gone(vnet_direct *d, uint8_t octet, int removed, int occupied, uint64_t now);
+// 1 if this context can have direct paths now, and so needs the room's list.
+int vnet__direct_wants_list(const vnet_direct *d);
 // 1: send the relay a STUN_QUERY now (it is counted as sent).
 int vnet__direct_stun_query(vnet_direct *d, uint64_t now);
 // The relay's answer, a whole STUN_SERVERS frame; relay_url is the URL it was

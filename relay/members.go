@@ -22,6 +22,7 @@ const (
 	leftByLeave    = 1 // it sent LEAVE
 	leftByClose    = 2 // its connection closed
 	leftByTimeout  = 3 // the relay heard nothing from it
+	leftByHost     = 4 // the host removed it, or closed the room
 	maxDepartures  = 8
 	memberEntryLen = 4 // octet how id[2]
 )

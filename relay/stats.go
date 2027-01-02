@@ -44,6 +44,12 @@ type stats struct {
 
 	membersSent atomic.Uint64 // MEMBERS lists sent (rounds, answers and repeats)
 
+	membersRemoved     atomic.Uint64 // removed by their host, by a remove or a close
+	bansMade           atomic.Uint64
+	bansRefused        atomic.Uint64 // the host's own address, or a full list
+	joinsRefusedBanned atomic.Uint64
+	joinsRefusedLocked atomic.Uint64
+
 	stunRequests  atomic.Uint64 // Binding requests the STUN server received
 	stunReplies   atomic.Uint64 // and answered
 	stunRefused   atomic.Uint64 // not answered: over a limit
@@ -96,6 +102,12 @@ type Stats struct {
 
 	MembersSent uint64 `json:"members_sent"`
 
+	MembersRemoved     uint64 `json:"members_removed"`
+	BansMade           uint64 `json:"bans_made"`
+	BansRefused        uint64 `json:"bans_refused"`
+	JoinsRefusedBanned uint64 `json:"joins_refused_banned"`
+	JoinsRefusedLocked uint64 `json:"joins_refused_locked"`
+
 	STUNRequests  uint64 `json:"stun_requests"`
 	STUNReplies   uint64 `json:"stun_replies"`
 	STUNRefused   uint64 `json:"stun_refused"`
@@ -107,7 +119,7 @@ func (h *Hub) snapshot() Stats {
 	rooms, sessions := len(h.rooms), len(h.byToken)
 	listed := 0
 	for _, rm := range h.rooms {
-		if rm.listing != nil && rm.listing.listed {
+		if rm.listing != nil && rm.listing.listed && !rm.locked {
 			listed++
 		}
 	}
@@ -142,6 +154,9 @@ func (h *Hub) snapshot() Stats {
 		ListingRateLimited: s.listingRateLimited.Load(), RoomsPageRefused: s.roomsPageRefused.Load(),
 
 		MembersSent: s.membersSent.Load(),
+
+		MembersRemoved: s.membersRemoved.Load(), BansMade: s.bansMade.Load(), BansRefused: s.bansRefused.Load(),
+		JoinsRefusedBanned: s.joinsRefusedBanned.Load(), JoinsRefusedLocked: s.joinsRefusedLocked.Load(),
 
 		STUNRequests: s.stunRequests.Load(), STUNReplies: s.stunReplies.Load(),
 		STUNRefused: s.stunRefused.Load(), STUNMalformed: s.stunMalformed.Load(),

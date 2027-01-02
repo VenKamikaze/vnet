@@ -160,6 +160,9 @@ int vnet__relay_set_listing(vnet *v, const vnet_listing *listing);
 // VNET_ENOTSUP and 0 for any other.
 int vnet__relay_members(vnet *v, vnet_member *out, int cap);
 int vnet__relay_next_member_event(vnet *v, vnet_member_event *out);
+// The host's controls (what: VNET_HOST_*) and their results, likewise.
+int vnet__relay_host(vnet *v, int what, const vnet_member *who, int ban);
+int vnet__relay_next_host_result(vnet *v, vnet_host_result *out);
 // The rtt_ms, why and attempts of vnet_get_peer_info() for 10.0.0.<octet>.
 void vnet__relay_peer_info(vnet *v, uint8_t octet, vnet_peer_info *out);
 // Transport constructors (the WebSocket and WebTransport ones also exist in

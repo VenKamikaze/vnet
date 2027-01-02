@@ -107,7 +107,7 @@ func (h *Hub) collectRooms(now time.Time) []listedRoom {
 		defer h.mu.RUnlock()
 		for _, rm := range h.rooms {
 			l := rm.listing
-			if l == nil || !l.listed {
+			if l == nil || !l.listed || rm.locked { // (a closed room takes nobody)
 				continue
 			}
 			r := listedRoom{Code: rm.code, Game: l.game, Players: rm.n, MaxPlayers: int(l.maxPlayers),

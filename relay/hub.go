@@ -45,6 +45,11 @@ type session struct {
 	pps, bps bucket
 
 	list memberSub // its place in the room's list (members.go); under the hub's lock
+
+	// The host's last HOST frame and its result (host.go); under the hub's lock.
+	hostSeen   bool
+	hostSeq    uint16
+	hostResult byte
 }
 
 func (s *session) touch(now time.Time) { s.lastSeen.Store(now.UnixNano()) }
@@ -68,18 +73,32 @@ type room struct {
 	created   time.Time
 	listing   *roomListing // nil until the creator describes the room
 	list      roomMembers  // who is in it, and who has gone (members.go); under the hub's lock
+
+	// What the host has decided (host.go); under the hub's lock.
+	locked   bool                    // no more joiners
+	bans     map[netip.Addr]struct{} // limiter keys; at most maxBans
+	removed  [256]bool               // addresses of removed members: handed out again last
+	hostRate bucket                  // of the HOST frames
 }
 
 // freeOctet returns the lowest free joiner address, or 0 if the room is full.
 // Address 1 is the creator's for the whole life of the room and is never
-// handed to anyone else, even after the creator has left.
+// handed to anyone else, even after the creator has left. The address of a
+// member that the host removed is taken only when there is no other.
 func (r *room) freeOctet() byte {
+	last := byte(0)
 	for o := 2; o <= r.max; o++ {
-		if r.members[o] == nil {
+		if r.members[o] != nil {
+			continue
+		}
+		if !r.removed[o] {
 			return byte(o)
 		}
+		if last == 0 {
+			last = byte(o)
+		}
 	}
-	return 0
+	return last
 }
 
 // limKey names what the per-source counters are kept for: one address (IPv6:
@@ -115,9 +134,10 @@ type Hub struct {
 	byNonce   map[[NonceLen]byte]*nonceEntry
 	conns     map[clientConn]struct{}
 	perIP     map[limKey]*ipCount
-	wtHeld    int      // WebTransport connections admitted and not yet finished (the check against MaxWT is made on this; they are also in connsHeld)
-	connsHeld int      // WebSocket upgrades and WebTransport connections admitted and not yet finished (the check against MaxSessions is made on this)
-	secret    [32]byte // keys the handshake cookies
+	gone      map[[TokenLen]byte]goneSession // removed UDP members, for a while
+	wtHeld    int                            // WebTransport connections admitted and not yet finished (the check against MaxWT is made on this; they are also in connsHeld)
+	connsHeld int                            // WebSocket upgrades and WebTransport connections admitted and not yet finished (the check against MaxSessions is made on this)
+	secret    [32]byte                       // keys the handshake cookies
 	// panicHook, if set (tests), is called with the name of a few critical
 	// sections so a test can make them panic and prove the lock is released.
 	panicHook func(where string)
@@ -138,6 +158,7 @@ func newHub(cfg Config) *Hub {
 		rooms:   make(map[string]*room),
 		byToken: make(map[[TokenLen]byte]*session),
 		byNonce: make(map[[NonceLen]byte]*nonceEntry),
+		gone:    make(map[[TokenLen]byte]goneSession),
 		conns:   make(map[clientConn]struct{}),
 		perIP:   make(map[limKey]*ipCount),
 	}
@@ -292,6 +313,16 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 			h.stats.handshakeRejected.Add(1)
 			return encodeError(ErrRoomNotFound, r.nonce), nil
 		}
+		if _, banned := rm.bans[r.ip]; banned {
+			h.stats.handshakeRejected.Add(1)
+			h.stats.joinsRefusedBanned.Add(1)
+			return encodeError(ErrBanned, r.nonce), nil
+		}
+		if rm.locked {
+			h.stats.handshakeRejected.Add(1)
+			h.stats.joinsRefusedLocked.Add(1)
+			return encodeError(ErrLocked, r.nonce), nil
+		}
 		if octet = rm.freeOctet(); octet == 0 {
 			h.stats.handshakeRejected.Add(1)
 			return encodeError(ErrRoomFull, r.nonce), nil
@@ -321,6 +352,7 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 	}
 	s.room = rm
 	rm.members[octet] = s
+	rm.removed[octet] = false
 	rm.n++
 	rm.joinedLocked(s)
 	h.byToken[s.token] = s
@@ -445,7 +477,7 @@ func (h *Hub) HandleUDP(p []byte, src netip.AddrPort, scratch *[]byte) {
 	case TypeCreate, TypeJoin:
 		h.udpHandshake(p, src, now)
 	case TypeKeepalive, TypeLeave, TypeData, TypePathResponse, TypeListing, TypeRoomInfo, TypeRoomLink, TypeStunQuery,
-		TypeMembersQuery:
+		TypeMembersQuery, TypeHost:
 		h.udpAuthenticated(p, src, now, scratch)
 	default:
 		h.stats.malformed.Add(1)
@@ -556,6 +588,8 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 		minLen = responseLen
 	case TypeMembersQuery:
 		minLen = udpQueryLen
+	case TypeHost:
+		minLen = udpHostLen
 	}
 	if len(p) < minLen {
 		h.stats.malformed.Add(1)
@@ -567,11 +601,18 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 
 	h.mu.RLock()
 	s := h.byToken[tok]
+	g, removed := h.gone[tok]
 	h.mu.RUnlock()
 	if s == nil || s.conn != nil { // a WebSocket or WebTransport session's token is no credential over UDP
 		h.stats.unknownToken.Add(1)
 		var zero [NonceLen]byte
-		h.replyUnauth(src, len(p), encodeError(ErrNoSession, zero), now, false)
+		reply := encodeError(ErrNoSession, zero)
+		// A removed member that did not get the ERROR hears why, at its own
+		// address.
+		if removed && g.addr == src && now.Before(g.until) {
+			reply = encodeError(g.reason, g.nonce)
+		}
+		h.replyUnauth(src, len(p), reply, now, false)
 		return
 	}
 	s.touch(now)
@@ -585,8 +626,14 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 	// it would let anyone holding a token aim the relay at a victim. So the
 	// session stays where it was, and a frame from elsewhere is answered with
 	// a challenge that only a host receiving at that address can echo.
-	if cur := s.udpAddr.Load(); cur == nil || *cur != src {
+	cur := s.udpAddr.Load()
+	if cur == nil || *cur != src {
 		h.challenge(s, src, len(p), now)
+		// The host's controls are taken from its proven address only, as the
+		// list of the members goes only there.
+		if p[0] == TypeHost {
+			return
+		}
 	}
 	switch p[0] {
 	case TypeLeave:
@@ -606,6 +653,8 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 		h.stunQuery(s, len(p), now)
 	case TypeMembersQuery:
 		h.membersQuery(s, p[1+TokenLen:], len(p), now)
+	case TypeHost:
+		h.hostFrame(s, p[1+TokenLen:], len(p), now)
 	}
 }
 
@@ -767,6 +816,11 @@ func (h *Hub) Sweep() {
 		}
 		for _, rm := range h.rooms { // after the departures above
 			lists = rm.sweepMembersLocked(lists, now)
+		}
+		for tok, g := range h.gone {
+			if now.After(g.until) {
+				delete(h.gone, tok)
+			}
 		}
 		for n, e := range h.byNonce {
 			if e.sess == nil && now.After(e.until) {

@@ -42,6 +42,8 @@ const (
 	TypeStunQuery = 0x0b
 	// Who is in the room (members.go).
 	TypeMembersQuery = 0x0c
+	// The host's controls, from the room's creator (host.go).
+	TypeHost = 0x0d
 	// Frame types, relay to client.
 	TypePathChallenge = 0x05
 	TypeRetry         = 0x07 // UDP: "prove you receive at this address, then ask again"
@@ -50,6 +52,7 @@ const (
 	TypeListingAck    = 0x83 // the answer to LISTING, ROOM_INFO and ROOM_LINK
 	TypeStunServers   = 0x84 // the answer to STUN_QUERY
 	TypeMembers       = 0x85 // the room's list: the answer to MEMBERS_QUERY, and sent on changes
+	TypeHostAck       = 0x86 // the answer to HOST: seq[2] result
 )
 
 // Error reasons carried in ERROR frames.
@@ -65,6 +68,27 @@ const (
 	ErrNonceReused   = 9  // nonce already used for a different request
 	ErrTimeout       = 10 // evicted for inactivity
 	ErrAlreadyInRoom = 11 // WebSocket connection already has a session
+	ErrLocked        = 12 // JOIN_ROOM: the host has locked the room
+	// 13 is reserved: a missing or wrong room password.
+	ErrRemoved = 14 // the host has removed this member
+	ErrBanned  = 15 // JOIN_ROOM: this address is banned
+)
+
+// HOST operations and the results in HOST_ACK. Ops 2 (lock) and 3 (password)
+// are reserved and answered as unknown.
+const (
+	hostRemove    = 1 // octet id[2] flags
+	hostClearBans = 4
+	hostClose     = 5
+
+	hostRemoveAndBan = 1 // a flag of hostRemove
+
+	hostDone      = 0
+	hostNotHost   = 1
+	hostBad       = 2
+	hostBanShared = 3 // removed and banned; others in the room have the address
+	hostBanOwn    = 4 // removed, not banned: it is the host's own address
+	hostBanFull   = 5 // removed, not banned: the list is full
 )
 
 // Frame sizes.
@@ -79,6 +103,7 @@ const (
 	challengeLen = 1 + cookieLen                // PATH_CHALLENGE: type cookie
 	responseLen  = 1 + TokenLen + cookieLen     // PATH_RESPONSE: type token cookie (UDP only)
 	udpQueryLen  = 1 + TokenLen + 2             // MEMBERS_QUERY: type token rev
+	udpHostLen   = 1 + TokenLen + 2             // HOST: type token seq, at least
 	udpDataHdr   = 1 + TokenLen + 4 + 2 + 2     // type token addr dport sport
 	wsDataHdr    = 1 + 4 + 2 + 2                // type addr dport sport
 	maxUDPFrame  = udpDataHdr + MaxPayload      // largest valid datagram

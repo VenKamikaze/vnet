@@ -711,6 +711,10 @@ TEST_F(Direct, ASuspendedPageDoesNotLoseItsAttempt) {
 
 TEST_F(Direct, WaitDoesNotSleepPastATimer) {
     Start(1);
+    // (The room's list, which direct paths ask for: answered, the next query is
+    // 30 s off and no timer of this test.)
+    tp.in.push_back(Bytes{RELAY_T_MEMBERS, 0, 1, 0, 2, 1, 0, 0, 1, 2, 0, 0, 2});
+    Poll();
     SendTo(2);
     EXPECT_EQ(vnet_wait(v, 1000), 0);
     EXPECT_EQ(tp.waited, 0) << "the attempt starts at the next poll";
@@ -3200,6 +3204,7 @@ const Bytes kLan6{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10};
 
 class DirectStun : public Direct {
 protected:
+    const Bytes kList{RELAY_T_MEMBERS_QUERY, 0, 0};  // asked for since 0.10.0
     void Answer(const Bytes &frame) {
         tp.in.push_back(frame);
         Poll();
@@ -3230,10 +3235,11 @@ TEST_F(DirectStun, AsksOnceWhenTheRoomIsEnteredAndBeforeAnyHello) {
     // A HELLO that is already there when the ROOM is read.
     with_room = {DataToClient(1, 0, 0, CtlBytes(Ctl{1, DIRECT_T_HELLO, 7, 0, 0, 1, kCaps}))};
     Start(2);
-    ASSERT_EQ(first_out.size(), 2u);
+    ASSERT_EQ(first_out.size(), 3u);
     EXPECT_EQ(first_out[0], kQuery);
+    EXPECT_EQ(first_out[1], kList) << "direct paths need to know who leaves";
     Ctl c;
-    ASSERT_TRUE(ParseCtl(first_out[1], &c));
+    ASSERT_TRUE(ParseCtl(first_out[2], &c));
     EXPECT_EQ(c.type, DIRECT_T_HELLO);
     Answer(Servers({Entry(0, 3478)}));
     Run(10000);
@@ -3242,8 +3248,7 @@ TEST_F(DirectStun, AsksOnceWhenTheRoomIsEnteredAndBeforeAnyHello) {
 
 TEST_F(DirectStun, ThreeTimesTwoSecondsApartWithoutAnAnswer) {
     Start(1);
-    ASSERT_EQ(first_out.size(), 1u);
-    EXPECT_EQ(first_out[0], kQuery);
+    EXPECT_EQ(first_out, (std::vector<Bytes>{kQuery, kList}));
     Run(1950);
     EXPECT_EQ(Queries(), 0);
     Run(50);
@@ -3297,7 +3302,7 @@ TEST_F(DirectStun, AContextThatCannotMakeConnectionsNeverAsks) {
     v = nullptr;
     use_rtc = true;
     Start(1);
-    EXPECT_EQ(first_out, std::vector<Bytes>{kQuery});
+    EXPECT_EQ(first_out, (std::vector<Bytes>{kQuery, kList}));
 }
 
 TEST_F(DirectStun, TheRelaysServersAreAddedToTheGames) {
@@ -4524,27 +4529,19 @@ TEST_F(PeerInfo, TheNextOwnerOfAnAddressInheritsNothing) {
         ASSERT_EQ(Info(2).rtt_ms, 30);
         Run(DIRECT_LATE_LIST_MS);  // (a path this old is the former member's)
         tp.in.push_back(Members::Frame(2, {{1, 1}, {2, 7}}));
+        peers_ping = false;
+        if (dropped) rtc.Event(rtc.created(), DIRECT_EV_DOWN);  // with the list
         Poll();
         EXPECT_EQ(Why(2), VNET_WHY_NONE);
         EXPECT_EQ(Info(2).rtt_ms, -1);
-        // What the old channel answers is not the new member.
-        seq = ChanEcho(20);
-        rtc.Event(rtc.created(), DIRECT_EV_MESSAGE, EchoPing(DIRECT_PING_HEARING | DIRECT_PING_REPLY, seq));
-        Poll();
-        ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
-        EXPECT_EQ(Info(2).rtt_ms, -1);
-        peers_ping = false;
-        if (dropped) rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+        // The old path is closed (since 0.10.0): nothing is said on it or heard.
+        EXPECT_TRUE(rtc.last().closed);
+        EXPECT_EQ(Path(2), VNET_PATH_RELAY);
         Run(DIRECT_SILENT_MS + 100);
         EXPECT_EQ(Why(2), VNET_WHY_NONE) << "not the former member's LOST";
         EXPECT_EQ(Info(2).attempts, 0);
         // The next attempt is with the new one, and says what it says.
         peers_ping = true;
-        if (!dropped) {
-            rtc.Event(rtc.created(), DIRECT_EV_DOWN);
-            Poll();
-            EXPECT_EQ(Why(2), VNET_WHY_NONE);
-        }
         Run(DIRECT_BACKOFF_FIRST_MS);
         ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
         EXPECT_EQ(Info(2).attempts, 1);

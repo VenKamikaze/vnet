@@ -35,6 +35,9 @@ const char *vnet_strerror(int err) {
         case VNET_EPROTO: return "relay protocol error";
         case VNET_ECLOSED: return "session closed by the relay";
         case VNET_ECONNREFUSED: return "relay unreachable";
+        case VNET_ELOCKED: return "the host has locked the room";
+        case VNET_EREMOVED: return "the host has removed this player";
+        case VNET_EBANNED: return "banned from the room";
         default: return "unknown error";
     }
 }
@@ -384,6 +387,26 @@ int vnet_members(vnet *v, vnet_member *out, int cap) {
 int vnet_next_member_event(vnet *v, vnet_member_event *out) {
     if (!v || !out) return 0;
     return vnet__relay_next_member_event(v, out);
+}
+
+int vnet_remove_member(vnet *v, const vnet_member *who, int ban) {
+    if (!v) return VNET_EINVAL;
+    return vnet__relay_host(v, VNET_HOST_REMOVE, who, ban);
+}
+
+int vnet_clear_bans(vnet *v) {
+    if (!v) return VNET_EINVAL;
+    return vnet__relay_host(v, VNET_HOST_CLEAR, NULL, 0);
+}
+
+int vnet_close_room(vnet *v) {
+    if (!v) return VNET_EINVAL;
+    return vnet__relay_host(v, VNET_HOST_CLOSE, NULL, 0);
+}
+
+int vnet_next_host_result(vnet *v, vnet_host_result *out) {
+    if (!v || !out) return 0;
+    return vnet__relay_next_host_result(v, out);
 }
 
 void vnet_get_stats(const vnet *v, vnet_stats *out) {

@@ -29,11 +29,29 @@
 #define RELAY_T_ROOM_LINK 0x0A
 #define RELAY_T_STUN_QUERY 0x0B   /* which STUN servers does the relay have? (direct paths) */
 #define RELAY_T_MEMBERS_QUERY 0x0C /* who is in the room? rev[2] */
+#define RELAY_T_HOST 0x0D          /* the host's controls: seq[2] op args */
 #define RELAY_T_ROOM 0x81
 #define RELAY_T_ERROR 0x82
 #define RELAY_T_LISTING_ACK 0x83  /* relay to client: rev[2] which result */
 #define RELAY_T_STUN_SERVERS 0x84 /* relay to client: n (kind port[2] addr)*n */
 #define RELAY_T_MEMBERS 0x85      /* relay to client: rev[2] n[2] (octet how id[2])*n */
+#define RELAY_T_HOST_ACK 0x86     /* relay to client: seq[2] result */
+
+// HOST without the token is type seq[2] op args; the longest args are
+// RELAY_HOST_REMOVE's: octet id[2] flags. Ops 2 and 3 are reserved.
+#define RELAY_HOST_REMOVE 1
+#define RELAY_HOST_CLEAR_BANS 4
+#define RELAY_HOST_CLOSE 5
+#define RELAY_HOST_BAN 0x01  /* a flag of REMOVE */
+#define RELAY_HOST_LEN_MAX 8
+#define RELAY_HOST_ACK_LEN (1 + 2 + 1)
+// The results of a HOST_ACK.
+#define RELAY_HOST_DONE 0
+#define RELAY_HOST_NOT_HOST 1
+#define RELAY_HOST_BAD 2
+#define RELAY_HOST_BAN_SHARED 3
+#define RELAY_HOST_BAN_OWN 4
+#define RELAY_HOST_BAN_FULL 5
 
 // MEMBERS_QUERY is type rev[2]; MEMBERS has at most an entry for each of 253
 // members and the latest 8 departures.
@@ -72,6 +90,10 @@
 #define RELAY_E_NONCE_REUSED 9
 #define RELAY_E_TIMEOUT 10
 #define RELAY_E_ALREADY_IN_ROOM 11
+#define RELAY_E_LOCKED 12
+/* 13 is reserved: a room password */
+#define RELAY_E_REMOVED 14
+#define RELAY_E_BANNED 15
 
 #define RELAY_COOKIE_LEN 8       /* PATH_CHALLENGE cookie */
 #define RELAY_HS_COOKIE_LEN 16   /* handshake (RETRY) cookie */

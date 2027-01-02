@@ -147,6 +147,7 @@ type wtConn struct {
 	stream  wtStream  // the control stream; nil until the client has opened it
 
 	ctl    chan []byte // control frames to the client (bounded)
+	last   chan []byte // expel: the control frame that goes before the others, and ends them
 	out    chan []byte // DATA frames to the client (bounded in frames and bytes)
 	qbytes atomic.Int64
 	rxq    atomic.Int64 // bytes waiting for datagramForwarder (bounded by wtRxQueueBytes)
@@ -167,6 +168,7 @@ func newWTConn(h *Hub, ip netip.Addr) *wtConn {
 		ctl:      make(chan []byte, wtCtlQueue),
 		out:      make(chan []byte, h.cfg.WTSendQueue),
 		done:     make(chan struct{}),
+		last:     make(chan []byte, 1),
 	}
 	c.pendingHeld.Store(true)
 	return c
@@ -350,10 +352,39 @@ func (c *wtConn) reject(reason byte) {
 	c.close()
 }
 
+// expel sends frame ahead of the queued control frames and closes the session a
+// moment later: a session that ends drops what is still on its streams. It does
+// not block.
+func (c *wtConn) expel(frame []byte) {
+	select {
+	case c.last <- frame:
+		go cutOff(c.hub, c.done, c.close)
+	default:
+	}
+}
+
+// writeLast writes the frame of expel and waits for the session to end.
+func (c *wtConn) writeLast(b []byte) {
+	if err := c.writeCtl(b); err != nil {
+		c.close()
+		return
+	}
+	<-c.done
+}
+
 func (c *wtConn) controlWriter() {
 	defer c.hub.recoverPanic("webtransport control writer")
 	for {
+		select { // first, whatever else is ready
+		case b := <-c.last:
+			c.writeLast(b)
+			return
+		default:
+		}
 		select {
+		case b := <-c.last:
+			c.writeLast(b)
+			return
 		case b := <-c.ctl:
 			if err := c.writeCtl(b); err != nil {
 				c.close()
@@ -595,6 +626,10 @@ func (h *Hub) wtControl(c *wtConn, msg []byte, now time.Time) bool {
 	}
 	if msg[0] == TypeMembersQuery {
 		h.membersQuery(s, msg[1:], len(msg), now)
+		return true
+	}
+	if msg[0] == TypeHost {
+		h.hostFrame(s, msg[1:], len(msg), now)
 		return true
 	}
 	if isListingFrame(msg[0]) {

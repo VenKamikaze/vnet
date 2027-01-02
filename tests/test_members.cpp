@@ -328,7 +328,7 @@ TEST_F(Members_, AMalformedListChangesNothing) {
     add("octet 254", Members(7, {{2, 0, 2}, {254, 0, 1}}));
     add("octet 255 gone", Members(7, {{2, 0, 2}, {255, 1, 1}}));
     add("here twice", Members(7, {{2, 0, 2}, {3, 0, 3}, {3, 0, 4}}));
-    add("how 4", Members(7, {{2, 0, 2}, {3, 4, 3}}));
+    add("how 5", Members(7, {{2, 0, 2}, {3, 5, 3}}));
     add("how 255", Members(7, {{2, 0, 2}, {3, 255, 3}}));
     add("id 0", Members(7, {{2, 0, 2}, {3, 0, 0}}));
     add("id 0 gone", Members(7, {{2, 0, 2}, {3, 1, 0}}));
