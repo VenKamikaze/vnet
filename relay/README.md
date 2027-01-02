@@ -65,7 +65,11 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-stats` | off | serve `/stats` on this address, e.g. `127.0.0.1:8081` |
 | `-v` | off | log room creation and closure |
 
-The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations, and `members_sent`, the [lists of who is in a room](../doco/relay-protocol.md#members) sent to members that ask) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
+The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations, and `members_sent`, the [lists of who is in a room](../doco/relay-protocol.md#members) sent to members that ask, and `members_removed`, `bans_made`, `bans_refused`, `joins_refused_banned` and `joins_refused_locked` for [what hosts decide](#what-a-rooms-host-can-do)) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
+
+### What a room's host can do
+
+The player who made a room can remove and ban players and close it ([`doco/integration.md`](../doco/integration.md#the-hosts-controls)); there is nothing to switch on. A ban goes by the address the relay sees, is kept in memory for as long as the room, and is not logged. It is only as good as that address: behind a reverse proxy set `-trust-forwarded-for` (and let nothing reach the relay past the proxy), and with Docker use `--network host` or a setup that keeps the source address. Where everybody looks like one address, the host's ban is refused, since it would be of the host too.
 
 ### Direct paths (WebRTC)
 

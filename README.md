@@ -17,6 +17,7 @@ On top of a backend:
 |---|---|
 | direct paths over **WebRTC** (`vnet_config.direct`) | two browsers in a room send straight to each other, and through the relay when they cannot; off by default, because it shows players each other's IP address |
 | join and leave notices (`vnet_config.members`) | be told who is in the room and how somebody went: left, closed the page or fell silent; a relay is needed |
+| host controls (`vnet_remove_member()`, `vnet_close_room()`) | the room's creator removes or bans a player, or closes the room; [what a ban cannot do](doco/integration.md#the-hosts-controls) |
 | room list (`vnet_set_listing()`) | show a room, with a link to join it, on the relay's public page; off by default |
 | impairment (`vnet_config.impair`) | latency, jitter, loss, duplication, reordering on any backend, for tests |
 
@@ -36,13 +37,13 @@ As a subdirectory or with `FetchContent` (use `GIT_REPOSITORY`; archive download
 include(FetchContent)
 FetchContent_Declare(vnet
     GIT_REPOSITORY https://github.com/VenKamikaze/vnet.git
-    GIT_TAG        v0.9.0)          # pin a release tag or commit
+    GIT_TAG        v0.10.0)          # pin a release tag or commit
 FetchContent_MakeAvailable(vnet)
 
 target_link_libraries(mygame PRIVATE vnet::vnet)
 ```
 
-Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17), `v0.8.0` (a STUN server in the relay, for direct paths inside a LAN, brief 18), `v0.9.0` (join and leave notices, brief 19; each player's round trip and why a path is not direct, brief 20). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
+Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17), `v0.8.0` (a STUN server in the relay, for direct paths inside a LAN, brief 18), `v0.9.0` (join and leave notices, brief 19; each player's round trip and why a path is not direct, brief 20), `v0.10.0` (the host removes, bans and closes, brief 21). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
 
 Or install it and use `find_package`:
 

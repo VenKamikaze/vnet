@@ -52,7 +52,7 @@ Every backend answers `vnet_status()`; only relay backends ever leave `READY`'s 
 
 `CONNECTING` becomes `READY` or `FAILED` and never goes back. `FAILED` is final.
 
-Failure reasons: `VNET_ENOROOM` (no such room code), `VNET_EROOMFULL`, `VNET_ELIMIT` (a server or rate limit), `VNET_ETIMEDOUT` (no answer in `relay_timeout_ms`, or the relay went silent while you were polling), `VNET_ECONNREFUSED` (cannot reach the relay; for a WebSocket also a relay that is down), `VNET_ECLOSED` (the relay ended your session: it timed out, restarted, or the room closed), `VNET_EPROTO` (version mismatch or a misbehaving relay), `VNET_EMSGSIZE` (WebTransport cannot carry a full-size datagram). `st.transport` names what is in use ("udp", "loopback", "relay-udp", "relay-ws", "relay-wt").
+Failure reasons: `VNET_ENOROOM` (no such room code), `VNET_EROOMFULL`, `VNET_ELIMIT` (a server or rate limit), `VNET_ETIMEDOUT` (no answer in `relay_timeout_ms`, or the relay went silent while you were polling), `VNET_ECONNREFUSED` (cannot reach the relay; for a WebSocket also a relay that is down), `VNET_ECLOSED` (the relay ended your session: it timed out, restarted, or the room closed), `VNET_EREMOVED` (the [host removed you](#the-hosts-controls)), `VNET_ELOCKED` and `VNET_EBANNED` (the host has closed the room, or banned your address), `VNET_EPROTO` (version mismatch or a misbehaving relay), `VNET_EMSGSIZE` (WebTransport cannot carry a full-size datagram). `st.transport` names what is in use ("udp", "loopback", "relay-udp", "relay-ws", "relay-wt").
 
 ### What to do on `FAILED`
 
@@ -214,7 +214,7 @@ vnet sends a small echo every 2 s for each of these players (at most 10 a second
 
 **Keep polling.** A player whose game does not call `vnet_poll()` for over a second (a level loads, a debugger) looks dead to the others: they send through the relay meanwhile and return to the direct path about half a second after the game goes on; after 15 s they give the path up, and it is set up again later. A page in the background gets no animation frames, so with a main loop driven by those alone the same happens. With the wake callback ([above](#hidden-browser-tabs)) every ping wakes the page and the path stays in use. vnet does not take its own standstill for silence of the others. The price: a page that polls only about once a second needs several seconds, not one, to notice that a path has gone silent, and what it sends until then is lost.
 
-**A player who has left can linger.** The direct paths are not told who has left (the game can be, [below](#who-is-in-the-room)). One who leaves the room with a modified client, but keeps its direct path to you, can still pass for the player who gets its address next, and receive what you send to that player, for a few short stretches. Each ends at about the new player's next datagram, but they can come much later, and if the new player sends you nothing there is no end to it. A game that cares should put its own session id or authentication inside its datagrams.
+**A player who has left has no direct path.** Since 0.10.0, on a relay of 0.9.0 or newer, vnet closes its path to a player the relay says has gone: at once to one the [host removed](#the-hosts-controls), also one running a modified client, and to others once the list says so (a path set up in the last three seconds is left, as it may be the next player's at that address). It asks the relay for the list for this, also with `vnet_config.members` off. With an older relay nothing says who has left, and a modified client that keeps its path can pass for the next player at its address: a game that cares should put its own session id or authentication inside its datagrams.
 
 For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up`, `direct_failed` and `direct_down`. `VNET_IMPAIR` applies to direct datagrams too. Native builds accept `VNET_DIRECT_AUTO` and stay on the relay, so one config serves every build; a backend without a relay refuses it (`VNET_EINVAL`).
 
@@ -246,6 +246,7 @@ while (vnet_next_member_event(v, &e)) {
 | `VNET_LEFT_BYE` | it left the room (`vnet_destroy()`) |
 | `VNET_LEFT_CLOSED` | its connection closed: a closed or crashed page |
 | `VNET_LEFT_TIMED_OUT` | the relay gave it up: nothing was heard from it, or it stopped taking what was sent to it |
+| `VNET_LEFT_REMOVED` | the [host removed it](#the-hosts-controls), or closed the room (since 0.10.0) |
 | `VNET_LEFT_UNKNOWN` | too many came and went since you last looked to tell |
 
 For a lobby, `vnet_members(v, out, cap)` returns how many are in the room, this player included, and writes up to `cap` of them, by address. It returns `VNET_EAGAIN` while that is not known yet, and `VNET_ENOTSUP` if it never will be as things stand: no relay backend, `members` off, or the relay has not answered (it is too old, or its answers are being lost; vnet goes on asking every 30 s). The game then falls back on its own timeouts, as before.
@@ -288,6 +289,52 @@ What a game has to know:
 - **The host is `10.0.0.1`.** Its `LEFT` means the match has no host any more.
 - **Nothing else is learned** about a member: the address in the room, the id and how it left. No IP addresses, no names.
 - After `FAILED`, nothing is known: `VNET_EAGAIN` and no notices. `vnet_status()` has the reason.
+
+## The host's controls
+
+Since 0.10.0, on a relay of 0.10.0 or newer, the player who made the room (`10.0.0.1`) can remove a player, ban one, and close the room. Nobody else can, and nobody can once the host has gone. The host names a player as the [list of who is in the room](#who-is-in-the-room) does, so it wants `cfg.members = 1`; it is never given anybody's IP address.
+
+```c
+vnet_remove_member(v, &player, 0);   /* out, may come back */
+vnet_remove_member(v, &player, 1);   /* out, and their address is refused */
+vnet_clear_bans(v);
+vnet_close_room(v);                  /* everybody else out, and nobody in */
+```
+
+The calls only queue. Drain the results each frame, after `vnet_poll()`:
+
+```c
+vnet_host_result r;
+while (vnet_next_host_result(v, &r))
+    show_host_result(r.what, r.result, r.member.addr);
+```
+
+| `result` | what to tell the host |
+|---|---|
+| `VNET_HOST_DONE` | done |
+| `VNET_HOST_BAN_SHARED` | banned; others in the room share the address and cannot come back if they drop out (lifting the bans lets them) |
+| `VNET_HOST_BAN_OWN` | removed, but not banned: it is the host's own address (a household, a LAN, a relay that cannot tell players apart) |
+| `VNET_HOST_BAN_FULL` | removed, but not banned: 64 bans already |
+| `VNET_HOST_UNSUPPORTED` | this relay is older: nothing was done |
+| `VNET_HOST_REFUSED` | the relay would not |
+
+A relay up to 0.9.0 does not answer: after five tries, a second apart, the waiting calls are `UNSUPPORTED`, and later ones at once. A relay that has answered before is asked for as long as it takes.
+
+**Offer remove before ban.** What the others see:
+
+- The removed player's context is `FAILED` with `VNET_EREMOVED`: show that, not "the room closed". With `vnet_close_room()` it is `VNET_ECLOSED`, and a later joiner gets `VNET_ELOCKED`. A banned joiner gets `VNET_EBANNED`.
+- Everybody else gets `VNET_MEMBER_LEFT` with `VNET_LEFT_REMOVED`, and is not told whether it was a ban. vnet closes any direct path to the removed player.
+- A player whose game is older than 0.10.0 gets `VNET_ECLOSED` when removed and `VNET_EPROTO` when refused.
+
+**What a ban cannot do:**
+
+- It lasts as long as the room, no longer.
+- It goes by address (an IPv6 address by its /64), so it hits everybody behind that address who joins later: a school, a household, many customers of one mobile carrier.
+- A VPN, mobile data, a new address from the provider, or IPv4 in place of IPv6 get round it. WebTransport may use one of the two and WebSocket the other, so this can happen by itself.
+- It does not tell players apart where the relay cannot: a proxy without [`-trust-forwarded-for`](../relay/README.md#tls-wss-in-front-of-the-relay), Docker's port forwarding. There the host shares the address and nobody is banned.
+- If the host reaches the relay another way than the rest (a native program over UDP, the browsers behind a proxy that hides them), one ban shuts out every newcomer, until the bans are lifted.
+
+Somebody who has left by the time the relay gets the call is "done": nothing is banned.
 
 ## Showing your room on the relay's page
 
@@ -365,7 +412,7 @@ The relay checks only the form of the link and its site; the parameters are pass
 
 ## Vendoring without CMake
 
-For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 17 C files and one header with no dependencies:
+For a build system that cannot use `vnet::vnet` (a GNU make project such as jfbuild/jfSW, say). vnet is 19 C files and one header with no dependencies:
 
 - Add **all** of `src/*.c` to your build. Include paths: `-Ivnet/include -Ivnet/src`. Language: C11. (The browser-only files, `relay_ws.c`, `relay_wt.c` and `direct_rtc.c`, compile to `VNET_ENOTSUP` stubs natively, and `relay_udp.c` and `udp.c` to stubs under Emscripten, so the list does not change per platform.)
 - POSIX: define `_POSIX_C_SOURCE=200809L` for those files (`_DARWIN_C_SOURCE` on macOS). Windows: link `ws2_32` and define `_WIN32_WINNT=0x0601` and `WIN32_LEAN_AND_MEAN` for them. Emscripten: link `-lwebsocket.js` (no ports are needed).
@@ -379,6 +426,6 @@ A `pkg-config` file and a single-file amalgamation are not provided.
 
 - From **0.3.0** on, 0.x releases are **additive only**: new functions, error codes, backends and config/status/impairment fields. New fields go at the **end** of `vnet_config`, `vnet_impair`, `vnet_status_info` and `vnet_stats` (`tx_dropped` is the first addition to the last), so code written for an older version, with its structs zeroed or `vnet_config_init`ed, keeps its meaning **when rebuilt**. Nothing is removed, renamed or reinterpreted. This is *source* compatibility, not binary: vnet is a static library whose structs grow (an old object file would hand a new `vnet_create()` a config that is too short, and a `vnet_status()` a struct that is too small), so rebuild your code against the header of the vnet you link, and never mix a new library with objects built against an old header. Relay protocol version 1 is frozen (see [Versioning](relay-protocol.md#versioning)).
 - **1.0** comes after Bit Riot's native and browser netplay (briefs 07 and 12) have consumed the API.
-- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.9.0`) and bump it on purpose.
+- **`SameMajorVersion` caveat.** The installed CMake package declares compatibility `SameMajorVersion`, which makes `find_package(vnet 0.5)` accept any 0.x. That is more generous than semver's 0.x rule (any minor may break) and than this policy (additive), and it cannot tell you a release is *older* in a way that matters to you. **Pin an exact release tag** (`GIT_TAG v0.10.0`) and bump it on purpose.
 - A shared-library build, if one is ever offered, would add a `size` field to `vnet_status_info` first; as a static library it needs none.
-- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`), 0.7.0 the room list (adds `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`), 0.8.0 the relay's STUN server, for direct paths between subnets of one site (no API change), 0.9.0 join and leave notices (adds `vnet_config.members`, `vnet_members()`, `vnet_next_member_event()`) and connection details (adds `vnet_config.peer_rtt`, `vnet_get_peer_info()`, `vnet_why_string()`).
+- **Releases**: 0.1.0 core and native UDP, 0.2.0 relay and WebSocket, 0.3.0 WebTransport, 0.4.0 this API polish, 0.5.0 datagram bursts over WebTransport (adds `vnet_stats.tx_dropped`), 0.6.0 direct paths between browsers (adds `vnet_config.direct`, `vnet_peer_path()`, `vnet_set_direct()`), 0.7.0 the room list (adds `vnet_config.listing`, `vnet_set_listing()`, `vnet_status_info.listing` and `listing_refused`), 0.8.0 the relay's STUN server, for direct paths between subnets of one site (no API change), 0.9.0 join and leave notices (adds `vnet_config.members`, `vnet_members()`, `vnet_next_member_event()`) and connection details (adds `vnet_config.peer_rtt`, `vnet_get_peer_info()`, `vnet_why_string()`), 0.10.0 the host's controls (adds `vnet_remove_member()`, `vnet_clear_bans()`, `vnet_close_room()`, `vnet_next_host_result()`, the errors `VNET_ELOCKED`, `VNET_EREMOVED` and `VNET_EBANNED`, and `VNET_LEFT_REMOVED`).
