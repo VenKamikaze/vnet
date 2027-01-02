@@ -179,7 +179,7 @@ The STUN server is a UDP port of its own and speaks STUN, not this protocol: it 
 A member that wants to know who is in its room asks the relay (since vnet 0.9.0). Nothing is sent to a client that does not ask.
 
 - `MEMBERS_QUERY` is `0C token[16] rev[2]` over UDP and `0C rev[2]` on a WebSocket or the WebTransport control stream. `rev` is the newest revision the client has, 0 for none. It asks, and it acknowledges. Bytes after it are ignored.
-- `MEMBERS` is `85 rev[2] n[2] entry*n`, the same over every transport. `rev` is the revision of the list, never 0. An `entry` is `octet how id[2]`: the member `10.0.0.octet`, and `how` **0** it is here, **1** it left (`LEAVE`), **2** its connection closed, **3** the relay heard nothing from it.
+- `MEMBERS` is `85 rev[2] n[2] entry*n`, the same over every transport. `rev` is the revision of the list, never 0. An `entry` is `octet how id[2]`: the member `10.0.0.octet`, and `how` **0** it is here, **1** it left (`LEAVE`), **2** its connection closed, **3** the relay heard nothing from it. Later relays may have other values: to a client that does not know one it means gone, for a reason unknown.
 
 **It is the list that is sent, never the change**, so a lost frame is made good by any later one, and there is no history to replay. `n` covers every member that is here, the one asking included, by ascending address, and after them the **latest eight** departures of the room, newest first. With 253 members that is 261 entries and 1049 bytes, below a full `DATA`.
 
@@ -205,7 +205,7 @@ A query counts against the member's ordinary [limits](#limits). Over UDP it is t
 
 Over WebTransport a browser that is closed or killed as a whole sends nothing: the member is lost as a silent one is, after about 18 to 20 s.
 
-**The client** asks as soon as it is in the room, again after a second, five times in all, and then every 30 s, reporting that the relay does not support it until there is an answer. It answers each list of a newer revision (16-bit serial numbers) with a query naming it, also when the revision is the one it has (that acknowledgement was lost), and ignores an older one, which was overtaken on the way. Older lists on both sides of one of its 30 s queries are the exception: it has then fallen more than 32768 revisions behind, and takes the list. With a list in hand it still asks every 30 s, so that a change whose every copy was lost does not stay unknown. A list is checked whole before any of it is used: its length, `n` (at most 261), octets 1 to 253, no address twice among those here, `how` at most 3, no id 0, and the client's own address among those here.
+**The client** asks as soon as it is in the room, again after a second, five times in all, and then every 30 s, reporting that the relay does not support it until there is an answer. It answers each list of a newer revision (16-bit serial numbers) with a query naming it, also when the revision is the one it has (that acknowledgement was lost), and ignores an older one, which was overtaken on the way. Older lists on both sides of one of its 30 s queries are the exception: it has then fallen more than 32768 revisions behind, and takes the list. With a list in hand it still asks every 30 s, so that a change whose every copy was lost does not stay unknown. A list is checked whole before any of it is used: its length, `n` (at most 261), octets 1 to 253, no address twice among those here, no id 0, and the client's own address among those here.
 
 ## Sessions, keepalive and timeouts
 

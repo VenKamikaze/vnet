@@ -24,7 +24,17 @@ Each brief (`NN-*.md`) is one implement → review → merge cycle. Brief number
 | 19 | [Who is in the room: join and leave notices](19-member-notices.md) | 10, 17, 18 | done |
 | 20 | [Connection details: each player's ping, path, and why it is not direct](20-peer-info.md) | 16, 18, 19 | done |
 
-**State (27 Dec 2026): brief 17 is done, reviewed twice and merged into `claude` (CMake version 0.7.0, branch `vnet/17-room-list`) and, with 0.6.0, into `main` (30 Dec 2026); not tagged yet.** **State (24 Dec 2026): brief 16 is done and merged into `claude` (CMake version 0.6.0, branch `vnet/16-direct-peer-paths`); `v0.6.0` tags the merge (27 Dec 2026, after a test of doomlegacy-browser with direct paths).** **State (14 Nov 2026): brief 15 is done and merged into `claude` (CMake version 0.5.0, branch `vnet/15-wt-datagram-bursts`); `v0.5.0` tags the merge.** **State (29 Oct 2026):** 06, 10, 11 and 14 are done and merged into `claude` (14: merge eb1feeb, CMake version 0.4.0). Releases are tagged: `v0.1.0` (06), `v0.2.0` (10), `v0.3.0` (11), `v0.4.0` (14). Consumers pin a tag. CI (GitHub Actions) runs on pushes to `main`, `claude`, `vnet/**` and `fix/**`, and is green on all seven jobs; it never ran before 29 Oct because the workflow file was invalid YAML.
+**State (2 Jan 2027).** Briefs 06 to 20 are done and merged into `claude`.
+
+| Version | Briefs | Where |
+|---|---|---|
+| 0.9.0 | 19, 20 | `claude` only, not released: the user has not closed its list of features yet |
+| 0.8.0 | 18 | `main` |
+| 0.7.0 | 17 | `main` |
+| 0.6.0 | 16 | `main`, tagged `v0.6.0` |
+| 0.1.0 to 0.5.0 | 06, 10, 11, 14, 15 | `main`, tagged `v0.1.0` to `v0.5.0` |
+
+Consumers pin a tag; the tags are made by the user. CI (GitHub Actions) runs on pushes to `main`, `claude`, `vnet/**` and `fix/**`.
 
 **Bit Riot briefs that consume vnet:** 07 (native lockstep, needs 06) and 12 (browser netplay, needs 10). Both start after 14, which added what they need (impairment changes on a live context and integration docs for 07; the hidden-tab fix, wake callback and portable relay backend for 12). A session doing those needs both repos attached.
 
