@@ -134,10 +134,10 @@ type Hub struct {
 	byNonce   map[[NonceLen]byte]*nonceEntry
 	conns     map[clientConn]struct{}
 	perIP     map[limKey]*ipCount
-	gone      map[[TokenLen]byte]goneSession // removed UDP members, for a while
-	wtHeld    int                            // WebTransport connections admitted and not yet finished (the check against MaxWT is made on this; they are also in connsHeld)
-	connsHeld int                            // WebSocket upgrades and WebTransport connections admitted and not yet finished (the check against MaxSessions is made on this)
-	secret    [32]byte                       // keys the handshake cookies
+	gone      map[[TokenLen]byte]*goneSession // removed UDP members, for a while
+	wtHeld    int                             // WebTransport connections admitted and not yet finished (the check against MaxWT is made on this; they are also in connsHeld)
+	connsHeld int                             // WebSocket upgrades and WebTransport connections admitted and not yet finished (the check against MaxSessions is made on this)
+	secret    [32]byte                        // keys the handshake cookies
 	// panicHook, if set (tests), is called with the name of a few critical
 	// sections so a test can make them panic and prove the lock is released.
 	panicHook func(where string)
@@ -159,7 +159,7 @@ func newHub(cfg Config) *Hub {
 		rooms:   make(map[string]*room),
 		byToken: make(map[[TokenLen]byte]*session),
 		byNonce: make(map[[NonceLen]byte]*nonceEntry),
-		gone:    make(map[[TokenLen]byte]goneSession),
+		gone:    make(map[[TokenLen]byte]*goneSession),
 		conns:   make(map[clientConn]struct{}),
 		perIP:   make(map[limKey]*ipCount),
 	}
@@ -602,7 +602,7 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 
 	h.mu.RLock()
 	s := h.byToken[tok]
-	g, removed := h.gone[tok]
+	g := h.gone[tok]
 	h.mu.RUnlock()
 	if s == nil || s.conn != nil { // a WebSocket or WebTransport session's token is no credential over UDP
 		h.stats.unknownToken.Add(1)
@@ -610,7 +610,7 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 		reply := encodeError(ErrNoSession, zero)
 		// A removed member that did not get the ERROR hears why, at its own
 		// address.
-		if removed && g.addr == src && now.Before(g.until) {
+		if g != nil && g.addr == src && g.tell(now) {
 			reply = encodeError(g.reason, g.nonce)
 		}
 		h.replyUnauth(src, len(p), reply, now, false)

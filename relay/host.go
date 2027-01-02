@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,10 +17,13 @@ import (
 const (
 	// maxBans is the most addresses a room bans; no old one is ever dropped.
 	maxBans = 64
-	// goneTTL is how long a removed UDP member is answered with the reason. Then
-	// it is NO_SESSION, which also a vnet before 0.10.0 understands: it ignores
-	// the reasons it does not know.
-	goneTTL = 3 * time.Second
+	// goneTTL is how long a removed UDP member is remembered, and goneReasonFor
+	// how long it is answered with the reason, from its first frame after the
+	// removal on (a quiet one may not say anything for 5 s). Then it is
+	// NO_SESSION, which also a vnet before 0.10.0 understands: it ignores the
+	// reasons it does not know.
+	goneTTL       = time.Minute
+	goneReasonFor = 3 * time.Second
 	// HOST frames a room takes, after the member's own limits.
 	hostPerSec = 10
 	hostBurst  = 20
@@ -32,6 +36,14 @@ type goneSession struct {
 	reason byte
 	nonce  [NonceLen]byte
 	until  time.Time
+	asked  atomic.Int64 // when its first frame came (Unix ns); 0 none yet
+}
+
+// tell reports whether a frame of the removed member is still answered with
+// the reason.
+func (g *goneSession) tell(now time.Time) bool {
+	t := now.UnixNano()
+	return g.asked.CompareAndSwap(0, t) || t-g.asked.Load() < int64(goneReasonFor)
 }
 
 // expelled is a removed member that is still to be told.
@@ -98,7 +110,7 @@ func (h *Hub) expelLocked(out []expelled, t *session, reason byte, now time.Time
 	h.stats.membersRemoved.Add(1)
 	if t.conn == nil {
 		if a := t.udpAddr.Load(); a != nil {
-			h.gone[t.token] = goneSession{addr: *a, reason: reason, nonce: t.nonce, until: now.Add(goneTTL)}
+			h.gone[t.token] = &goneSession{addr: *a, reason: reason, nonce: t.nonce, until: now.Add(goneTTL)}
 		}
 	}
 	return append(out, expelled{t, reason})

@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** part 1 built and reviewed, the review's findings fixed (approved 2 Jan 2027). Merging waits for the user's go-ahead.
+- **Status:** part 1 built and reviewed, the findings fixed, second review under way (approved 2 Jan 2027). Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -72,7 +72,7 @@ At most **64** bans per room; the next one is refused, never an old one dropped.
 
 1. Under the hub's lock: take the ban down if there is one, then take the member out as `removeLocked` does. From that moment nothing of its is forwarded.
 2. `how` **4**, removed by the host, in the list of the members. The others are not told whether it was a ban.
-3. After the lock is released: send it `ERROR(REMOVED)`, and close its connection **a second later**, or when it closes it. Closed at once, the error can be lost with the connection: a WebTransport session that ends drops what is still on its streams, and a page that is not polling sees a dead connection first. Over UDP there is no connection: anything more with the token, from the same address, is answered with the reason for **three seconds**, then with `NO_SESSION`, which is what a vnet up to 0.9.0 understands.
+3. After the lock is released: send it `ERROR(REMOVED)`, and close its connection **a second later**, or when it closes it. Closed at once, the error can be lost with the connection: a WebTransport session that ends drops what is still on its streams, and a page that is not polling sees a dead connection first. Over UDP there is no connection: anything more with the token, from the same address, is answered with the reason for **three seconds** from the first such frame on, then with `NO_SESSION`, which is what a vnet up to 0.9.0 understands.
 
 `reject()` writes to the socket and waits: it must not be called for this under the lock, nor from the host's read loop.
 
@@ -182,7 +182,7 @@ int vnet_next_host_result(vnet *v, vnet_host_result *out);
 |---|---|
 | a 0.10.0 host, an older relay | `UNSUPPORTED`; the room works as before, open |
 | a joiner up to 0.9.0, a 0.10.0 relay | refused: `VNET_EPROTO` instead of the new errors, as it does not know the reasons. It cannot give a password |
-| a member up to 0.9.0 who is removed | ignores the reason, then finds the connection closed (UDP: `NO_SESSION` from three seconds on): `VNET_ECLOSED` |
+| a member up to 0.9.0 who is removed | ignores the reason, then finds the connection closed (UDP: `NO_SESSION` at its second keepalive at the latest, within 10 s): `VNET_ECLOSED` |
 | a 0.9.0 member when **another** is removed | needs the change below |
 
 ## Before 0.9.0 is released
@@ -238,7 +238,7 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 **Deviations and choices the design left open**
 
 - **A relay that has answered once is asked until it answers.** `UNSUPPORTED` after five tries is only for one that never has: a relay that has answered knows the frame.
-- **A removed UDP member is remembered for three seconds** and its frames are answered with the reason. If the first `ERROR(REMOVED)` is lost and the client sends nothing within that time (an idle one sends every 5 s), it ends as `VNET_ECLOSED`.
+- **A removed UDP member is remembered for a minute.** Its frames are answered with the reason for three seconds from the first one on, so that a quiet client (it sends every 5 s) hears it too, and then with `NO_SESSION`.
 - A room that is closed is left off the page altogether. Part 2 decides what a merely locked one shows.
 - The client takes `ERROR(REMOVED, BANNED, CLOSED)` also while it is still checking the datagram size, so that the fallback does not join again.
 - When the connection has failed before the room is entered, only `ERROR` frames are looked at, so that the fallback works as before.
@@ -258,7 +258,7 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 - A modified client that left within three seconds of setting a direct path up kept it: such a path, with nobody at the address in the list, is now closed once it is three seconds old.
 - A list naming one address twice as removed closed the path of whoever had it at every later list.
 - Leaving ahead of a ban dodged it: the latest eight departures are now banned all the same, and an older one is answered with result 6, `VNET_HOST_BAN_GONE`.
-- A removed 0.9.0 player over UDP waited 15 s and "timed out": the reason is given for three seconds only, then `NO_SESSION`. Checked with `relay_peer` built from `d86e97c`.
+- A removed 0.9.0 player over UDP waited 15 s and "timed out": the reason is given for three seconds from its next frame on, then `NO_SESSION`. Checked with `relay_peer` built from `d86e97c`.
 - A stall of five seconds switched the host's controls off for good: any later `HOST_ACK` takes that back.
 - The tests for the macOS build no longer use the allocation counter outside Linux.
 - Tests that passed without the code they were for now fail without it.

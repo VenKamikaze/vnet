@@ -161,6 +161,10 @@ func TestALostErrorIsToldAgain(t *testing.T) {
 	th, host, a, _ := room3(t)
 	host.remove(1, a, false)
 	th.drain()
+	// A quiet member sends nothing for 5 s, and hears the reason all the same.
+	th.clock.Advance(6 * time.Second)
+	th.h.Sweep()
+	th.drain()
 	a.keepalive()
 	if got := errorsTo(t, th.drain(), a); len(got) != 1 || got[0] != ErrRemoved {
 		t.Fatalf("got % x", got)
@@ -171,7 +175,7 @@ func TestALostErrorIsToldAgain(t *testing.T) {
 	if got := errorsTo(t, th.drain(), stranger); len(got) != 1 || got[0] != ErrNoSession {
 		t.Fatalf("stranger got % x", got)
 	}
-	// For three seconds. Then NO_SESSION, which a vnet before 0.10.0, that
+	// For three seconds from then on. Then NO_SESSION, which a vnet before 0.10.0, that
 	// ignores the other reason, takes as the end.
 	th.clock.Advance(3*time.Second - time.Millisecond)
 	a.keepalive()
@@ -183,6 +187,7 @@ func TestALostErrorIsToldAgain(t *testing.T) {
 	if got := errorsTo(t, th.drain(), a); len(got) != 1 || got[0] != ErrNoSession {
 		t.Fatalf("just after: % x", got)
 	}
+	th.clock.Advance(goneTTL)
 	th.h.Sweep()
 	th.drain()
 	a.keepalive()
