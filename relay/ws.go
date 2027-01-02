@@ -413,13 +413,17 @@ func (s *Server) originAllowed(r *http.Request) bool {
 
 func (s *Server) clientIP(r *http.Request) netip.Addr {
 	if s.cfg.TrustForwardedFor {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
 			// The rightmost entry is the one our own proxy appended; the
-			// ones before it were written by the client.
-			parts := strings.Split(xff, ",")
+			// ones before it were written by the client. A proxy may append
+			// it as a header line of its own, and with the port.
+			parts := strings.Split(lines[len(lines)-1], ",")
 			last := strings.TrimSpace(parts[len(parts)-1])
 			if a, err := netip.ParseAddr(last); err == nil {
 				return a.Unmap()
+			}
+			if a, err := netip.ParseAddrPort(last); err == nil {
+				return a.Addr().Unmap()
 			}
 		}
 	}

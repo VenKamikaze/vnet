@@ -61,7 +61,7 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-rooms` | off | serve the [room list](#room-list) on the `-http` listener (`/rooms`, `/rooms.json`); needs `-http` |
 | `-rooms-info` | on | `-rooms-info=false`: show no line of text written by players |
 | `-rooms-link-sites` | none | sites that a room's Join link may lead to, comma separated, e.g. `https://play.example.org,http://localhost:8000` |
-| `-trust-forwarded-for` | off | use the rightmost `X-Forwarded-For` entry as the client IP (only behind a proxy you control) |
+| `-trust-forwarded-for` | off | use the rightmost `X-Forwarded-For` entry (of the last such header line; a port beside it is ignored) as the client IP (only behind a proxy you control) |
 | `-ban-file` | none | addresses that may neither make nor join a room; see [the operator's ban list](#the-operators-ban-list) |
 | `-stats` | off | serve `/stats` on this address, e.g. `127.0.0.1:8081` |
 | `-v` | off | log room creation and closure (the ban list is logged about without it) |

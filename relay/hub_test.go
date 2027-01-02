@@ -1688,6 +1688,22 @@ func TestForwardedForUsesTheEntryOurProxyAdded(t *testing.T) {
 	if got := srv.clientIP(r); got != netip.MustParseAddr("127.0.0.1") {
 		t.Fatalf("unparsable header: %v", got)
 	}
+	// A proxy may add a line of its own after the client's.
+	r.Header.Set("X-Forwarded-For", "6.6.6.6")
+	r.Header.Add("X-Forwarded-For", "7.7.7.7, 198.51.100.4")
+	if got := srv.clientIP(r); got != netip.MustParseAddr("198.51.100.4") {
+		t.Fatalf("two header lines: %v", got)
+	}
+	// And write the port beside the address.
+	for entry, want := range map[string]string{
+		"192.0.2.66:4711": "192.0.2.66", "[2001:db8::1]:4711": "2001:db8::1",
+		"[::ffff:192.0.2.66]:1": "192.0.2.66", "192.0.2.66:x": "127.0.0.1",
+	} {
+		r.Header.Set("X-Forwarded-For", "6.6.6.6, "+entry)
+		if got := srv.clientIP(r); got != netip.MustParseAddr(want) {
+			t.Errorf("%s: %v", entry, got)
+		}
+	}
 	srv2, _ := New(Config{})
 	r.Header.Set("X-Forwarded-For", "6.6.6.6")
 	if got := srv2.clientIP(r); got != netip.MustParseAddr("127.0.0.1") {
