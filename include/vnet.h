@@ -1051,7 +1051,8 @@ int vnet_next_member_event(vnet *v, vnet_member_event *out);
  *
  * The calls below only queue what is asked: it goes out from vnet_poll(), one at
  * a time and in the order of the calls, and vnet_next_host_result() says what
- * became of it. Each returns 0 when it has been taken, or:
+ * became of it (what is still unanswered when the context fails has no result).
+ * Each returns 0 when it has been taken, or:
  *   VNET_EINVAL    v is NULL, or a bad argument
  *   VNET_ENOTSUP   not a relay backend, or this context joined the room
  *   VNET_ENOTCONN  not in a room: still connecting, or the session has failed
@@ -1075,7 +1076,8 @@ int vnet_clear_bans(vnet *v);
 /*
  * Remove everybody else (their contexts are FAILED with VNET_ECLOSED), refuse
  * new joiners (VNET_ELOCKED) and take the room off the relay's page. The host
- * stays in the room; vnet_destroy() leaves and so ends it.
+ * stays in the room; vnet_destroy() leaves and so ends it. vnet_status() still
+ * says of a listing what it said before: the relay just no longer shows it.
  */
 int vnet_close_room(vnet *v);
 
@@ -1094,7 +1096,8 @@ int vnet_close_room(vnet *v);
 #define VNET_HOST_BAN_FULL    3 /* removed, not banned: 64 addresses already */
 #define VNET_HOST_UNSUPPORTED 4 /* no answer to five tries: this relay is older
                                    than 0.10.0 and nothing was done. (Or, over
-                                   UDP, every answer was lost) */
+                                   UDP, every answer was lost.) A relay that
+                                   has answered before is asked until it does */
 #define VNET_HOST_REFUSED     5 /* the relay would not */
 
 typedef struct vnet_host_result {

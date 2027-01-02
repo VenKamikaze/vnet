@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** approved by the user on 2 Jan 2027, being built. Merging waits for the user's go-ahead.
+- **Status:** part 1 built, not reviewed (approved 2 Jan 2027). Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -220,3 +220,39 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 - No player's address is in any frame, API, page or log, but for the log line with `-ban-file`.
 - Nothing changes for a room whose host uses none of it.
 - All seven CI jobs green.
+
+## Outcome
+
+### Part 1
+
+*Written by the implementer, 2 Jan 2027, before review.* The frames, remove, ban and close, being removed, and direct paths. Lock, password, the room page's flags and the operator's list are not built; ops 2 and 3, reason 13 and result constants 2 and 3 are only reserved.
+
+**What landed**
+
+- Relay: `relay/host.go` (the frame, the bans, removal), the checks on joining in `hub.go`, `expel` for both stream transports, the five counters. `locked` is a field of the room, set by close.
+- Client: `src/host.c` (the queue), `src/relay_client.c`, `vnet_remove_member()`, `vnet_clear_bans()`, `vnet_close_room()`, `vnet_next_host_result()`, `VNET_EREMOVED`, `VNET_EBANNED`, `VNET_ELOCKED`, `VNET_LEFT_REMOVED`. Direct paths to members that have gone are closed (`vnet__direct_gone()`).
+- Tests: `relay/host_test.go`, `tests/test_host.cpp`, cases in `test_direct.cpp`, `test_members.cpp` and `test_relay_integration.cpp`, `tests/browser/host_browser.test.js`; `relay_peer --remove N[:MS]`, `--ban N[:MS]`, `--close MS`.
+
+**Deviations and choices the design left open**
+
+- **A relay that has answered once is asked until it answers.** `UNSUPPORTED` after five tries is only for one that never has: a relay that has answered knows the frame.
+- **A removed UDP member is remembered for a minute** and its frames are answered with the reason, so that a lost `ERROR(REMOVED)` does not turn into "session closed".
+- **A ban of a member that has just left is `DONE` with no ban made,** as "removing somebody who is not there" says. The host cannot tell. Worth a thought before release.
+- A room that is closed is left off the page altogether. Part 2 decides what a merely locked one shows.
+- The client takes `ERROR(REMOVED, BANNED, CLOSED)` also while it is still checking the datagram size, so that the fallback does not join again.
+- When the connection has failed before the room is entered, only `ERROR` frames are looked at, so that the fallback works as before.
+- "Others in the room have that address" does not count the host: its own address is never banned.
+- **A new page now asks an older relay for the list when its direct paths are on:** five queries, then one every 30 s, which a relay up to 0.8.0 counts as `malformed`. `direct_browser.test.js` expected three unknown frames from each page on a 0.7.0 relay; it now expects exactly eight.
+- `direct.c`'s `former` flag is gone: a path that stands when its member has gone is now closed. Two native tests that counted the queries, one that timed the next timer, and `TheNextOwnerOfAnAddressInheritsNothing` say what is now so.
+
+**Results (Linux)**
+
+- 529 ctest cases with gcc (warnings as errors), under ASan and UBSan, and with clang; the IPv6 loopback one skipped (no `::1` here). MinGW and aarch64 cross builds without warnings (nothing run under Wine).
+- `go vet`, `go test -race`, the four fuzz targets 20 s each.
+- All of `scripts/test-browser.sh` with Chromium and Firefox, in more than one run: a run stopped at the count in `direct_browser.test.js` above, and one at a page error in Firefox's `rooms_browser.test.js` ("connection ... interrupted while the page was loading", in the case of a client that times out), which passed twice when run again. `scripts/test-lan-direct.sh` with Chromium.
+- The main rules of the relay and the client were taken out one at a time, and a test failed for each; in the browser the same for closing the direct path, and with 0.9.0 pages without their fix.
+
+**Open**
+
+- `scripts/test-browser.sh` builds the 0.9.0 pages from `d86e97c`, on `fixes-0.9.0`: that commit has to be on the server. Change it to the tag once there is one.
+- Merging with the 0.9.0 fixes: `vnet__members_event()` there takes every `how` above 3 as unknown and must take 4; its test of unknown values must start at 5.
