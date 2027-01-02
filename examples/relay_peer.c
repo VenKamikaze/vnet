@@ -57,8 +57,9 @@
  *
  * The host's controls (the creator, on a relay of vnet 0.10.0 or newer; like
  * --members, which they imply, they keep it in the room):
- *   --remove MS            remove each other player MS after it is first seen
- *   --ban MS               the same, and ban its address
+ *   --remove N[:MS]        remove the player at 10.0.0.N, MS (1000) after it is
+ *                          first seen; another who gets the address later too
+ *   --ban N[:MS]           the same, and ban its address
  *   --close MS             close the room MS after entering it
  * Each prints "HOST remove|close result=N" when the relay has answered, a removal
  * with " 10.0.0.N id=I" after it. A context that fails after its RESULT prints
@@ -132,9 +133,10 @@ typedef struct peer {
     vnet_peer_info info;          /* as last printed */
     uint64_t next_info;
     uint64_t remove_after, close_after; /* --remove, --ban, --close */
+    unsigned remove_octet;       /* --remove, --ban: 10.0.0.<this>, 0 = none */
     int ban, closed, failed_printed;
-    uint32_t seen_id[256];       /* --remove: the player at each address, */
-    uint64_t remove_at[256];     /* and when it goes; 0 = asked already */
+    uint32_t seen_id;            /* the player there, */
+    uint64_t remove_at;          /* and when it goes; 0 = asked already */
 } peer;
 
 #define MAX_COUNT 100000
@@ -306,20 +308,27 @@ static void print_peer(peer *p) {
     fflush(stdout);
 }
 
+/* "N[:MS]" of --remove and --ban. */
+static void parse_remove(peer *p, const char *val) {
+    char *end;
+    p->remove_octet = (unsigned)strtoul(val, &end, 10);
+    p->remove_after = *end == ':' ? (uint64_t)atoll(end + 1) : 1000;
+    p->members = 1;
+}
+
 /* --remove, --ban, --close: what is due, and what has become of it. */
 static void host_step(peer *p) {
     uint64_t now = vnet_time(p->v);
-    if (p->remove_after) {
+    if (p->remove_octet) {
         vnet_member m[16];
         int n = vnet_members(p->v, m, 16);
         for (int i = 0; i < n && i < 16; i++) {
-            unsigned o = m[i].addr.bytes[3];
-            if (o == 1) continue; /* ourselves */
-            if (p->seen_id[o] != m[i].id) {
-                p->seen_id[o] = m[i].id;
-                p->remove_at[o] = now + p->remove_after;
-            } else if (p->remove_at[o] && now >= p->remove_at[o] && vnet_remove_member(p->v, &m[i], p->ban) == VNET_OK) {
-                p->remove_at[o] = 0;
+            if (m[i].addr.bytes[3] != p->remove_octet) continue;
+            if (p->seen_id != m[i].id) {
+                p->seen_id = m[i].id;
+                p->remove_at = now + p->remove_after;
+            } else if (p->remove_at && now >= p->remove_at && vnet_remove_member(p->v, &m[i], p->ban) == VNET_OK) {
+                p->remove_at = 0;
             }
         }
     }
@@ -514,8 +523,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--members")) p.members = 1;
         else if (!strcmp(a, "--peer-info")) p.peer_info = 1;
         else if (!strcmp(a, "--leave-after") && val) p.leave_after = (uint64_t)atoll(argv[++i]);
-        else if (!strcmp(a, "--remove") && val) p.remove_after = (uint64_t)atoll(argv[++i]), p.members = 1;
-        else if (!strcmp(a, "--ban") && val) p.remove_after = (uint64_t)atoll(argv[++i]), p.ban = p.members = 1;
+        else if (!strcmp(a, "--remove") && val) parse_remove(&p, argv[++i]);
+        else if (!strcmp(a, "--ban") && val) parse_remove(&p, argv[++i]), p.ban = 1;
         else if (!strcmp(a, "--close") && val) p.close_after = (uint64_t)atoll(argv[++i]), p.members = 1;
         else if (!strcmp(a, "--direct")) p.direct = 1;
         else if (!strcmp(a, "--verbose")) verbose = 1;
@@ -524,7 +533,7 @@ int main(int argc, char **argv) {
                     "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--relay-udp HOST:PORT] [--room CODE] [--count N] [--port P] [--timeout MS]\n"
                     "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n"
                     "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL] [--members] [--leave-after MS]\n"
-                    "          [--peer-info] [--remove MS] [--ban MS] [--close MS]\n",
+                    "          [--peer-info] [--remove N[:MS]] [--ban N[:MS]] [--close MS]\n",
                     argv[0]);
             return 2;
         }
