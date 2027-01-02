@@ -89,6 +89,7 @@ const (
 	hostBanShared = 3 // removed and banned; others in the room have the address
 	hostBanOwn    = 4 // removed, not banned: it is the host's own address
 	hostBanFull   = 5 // removed, not banned: the list is full
+	hostBanGone   = 6 // not banned: it left longer ago than the room remembers
 )
 
 // Frame sizes.

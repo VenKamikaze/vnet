@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** part 1 built, not reviewed (approved 2 Jan 2027). Merging waits for the user's go-ahead.
+- **Status:** part 1 built and reviewed, the review's findings fixed (approved 2 Jan 2027). Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -59,10 +59,11 @@ At most **64** bans per room; the next one is refused, never an old one dropped.
 | 4 | clear the bans | none |
 | 5 | close | none |
 
-`result`: **0** done; **1** refused, the sender is not the host; **2** refused, the frame makes no sense (an unknown `op`, a bad length); **3** removed and banned, and others in the room have that address; **4** removed, but not banned: it is the host's own address; **5** removed, but not banned: the list is full.
+`result`: **0** done; **1** refused, the sender is not the host; **2** refused, the frame makes no sense (an unknown `op`, a bad length); **3** removed and banned, and others in the room have that address; **4** removed, but not banned: it is the host's own address; **5** removed, but not banned: the list is full; **6** it had left longer ago than the room remembers: not banned.
 
 - **One at a time.** The client sends the next only when the last is answered, and repeats an unanswered one each second, five times in all, over every transport (over the limit below nothing is answered). `seq` counts up as a 16-bit serial number. The relay keeps the last `seq` and its result per session: the same again is answered with the same result and **does nothing again**, an older one is ignored. So a late copy of "lock" cannot undo an "unlock".
 - **Removing somebody who is not there** (that id has gone) is done, result 0, and never touches whoever has the address now.
+- **Leaving ahead of a ban does not escape it.** Each of the latest eight departures keeps the keys a ban of it would have taken (in the relay only; in no frame, log or page). A ban of one of them bans those, with results 0, 3, 4 and 5 as for a member. Of somebody longer gone it is 6.
 - Over UDP it is taken **only from the host's proven address**, as the list goes only there. From anywhere else it draws a `PATH_CHALLENGE` and is not acted on.
 - It counts against the member's ordinary limits, and a room takes 10 a second, burst 20; beyond that no answer, so the client repeats.
 - All are at most 64 bytes, so WebTransport's limit for control frames stays.
@@ -71,7 +72,7 @@ At most **64** bans per room; the next one is refused, never an old one dropped.
 
 1. Under the hub's lock: take the ban down if there is one, then take the member out as `removeLocked` does. From that moment nothing of its is forwarded.
 2. `how` **4**, removed by the host, in the list of the members. The others are not told whether it was a ban.
-3. After the lock is released: send it `ERROR(REMOVED)`, and close its connection **a second later**, or when it closes it. Closed at once, the error can be lost with the connection: a WebTransport session that ends drops what is still on its streams, and a page that is not polling sees a dead connection first.
+3. After the lock is released: send it `ERROR(REMOVED)`, and close its connection **a second later**, or when it closes it. Closed at once, the error can be lost with the connection: a WebTransport session that ends drops what is still on its streams, and a page that is not polling sees a dead connection first. Over UDP there is no connection: anything more with the token, from the same address, is answered with the reason for **three seconds**, then with `NO_SESSION`, which is what a vnet up to 0.9.0 understands.
 
 `reject()` writes to the socket and waits: it must not be called for this under the lock, nor from the host's read loop.
 
@@ -112,7 +113,7 @@ A room made with a password is not announced before the password is in force: th
 A removed player with a modified client could go on sending straight to everybody it has a direct path with. So **vnet closes its direct path to a removed member at once**, whatever state it is in.
 
 - That needs the list. A context with direct paths on asks for it for its own use, also with `vnet_config.members` off; `vnet_members()` then still says `VNET_ENOTSUP`.
-- A path to a member who has gone in another way, with the id changed or nobody at the address, is closed too, unless it is so young that it can be the new member's (`DIRECT_LATE_LIST_MS`). That ends the case "A player who has left can linger" in `integration.md`; correct the text.
+- A path to a member who has gone in another way, with the id changed or nobody at the address, is closed too, unless it is so young that it can be the new member's (`DIRECT_LATE_LIST_MS`). A young one with nobody at the address is closed once it is older than that, unless a list has named somebody there by then: no other list may ever come. That ends the case "A player who has left can linger" in `integration.md`; correct the text.
 - For a **removed** member the age does not count. At worst a new member's first attempt is made once more.
 - It cannot come back: the signalling goes through the room.
 
@@ -155,8 +156,9 @@ int vnet_close_room(vnet *v);
                                     address and cannot come back if they drop out */
 #define VNET_HOST_BAN_OWN     2  /* removed, not banned: it is the host's own address */
 #define VNET_HOST_BAN_FULL    3  /* removed, not banned: 64 bans already */
-#define VNET_HOST_UNSUPPORTED 4  /* this relay is older than 0.10.0: nothing was done */
+#define VNET_HOST_UNSUPPORTED 4  /* no answer: an older relay, or a stalled connection */
 #define VNET_HOST_REFUSED     5  /* the relay would not */
+#define VNET_HOST_BAN_GONE    6  /* not banned: it had left too long ago */
 
 typedef struct vnet_host_result {
     int what;              /* VNET_HOST_REMOVE ... */
@@ -170,7 +172,7 @@ int vnet_next_host_result(vnet *v, vnet_host_result *out);
 - Each call returns 0 when it has been taken, `VNET_ENOTSUP` for a joiner or another backend, `VNET_EINVAL` for a bad argument (also: removing oneself), `VNET_ENOTCONN` outside a room, `VNET_EAGAIN` when 16 wait already or their results have not been collected. They go out in the order of the calls.
 - `who` is as `vnet_members()` or a notice gave it, so the host needs `vnet_config.members`.
 - `vnet_next_host_result()` is drained after `vnet_poll()` as the notices are. `VNET_IMPAIR` does not touch these frames.
-- **No answer after five tries** (a relay up to 0.9.0): the one waiting and all behind it are `UNSUPPORTED`, and later calls at once. **A room that was to have a password then has none**; the docs say that a game which promises a private room must look at the result before it shows the code.
+- **No answer after five tries** (a relay up to 0.9.0): the one waiting and all behind it are `UNSUPPORTED`, and later calls at once. It means "no answer", not "nothing was done": a stall looks the same, so any later `HOST_ACK` ends the "at once", and replaces the result of its own call if that has not been collected. **A room that was to have a password then has none**; the docs say that a game which promises a private room must look at the result before it shows the code.
 - A removed context is `FAILED` with `VNET_EREMOVED`. The client takes the frames that have arrived before it looks at whether the connection is dead, or it would say `VNET_ECLOSED`.
 - No allocation after `vnet_create()`.
 
@@ -180,7 +182,7 @@ int vnet_next_host_result(vnet *v, vnet_host_result *out);
 |---|---|
 | a 0.10.0 host, an older relay | `UNSUPPORTED`; the room works as before, open |
 | a joiner up to 0.9.0, a 0.10.0 relay | refused: `VNET_EPROTO` instead of the new errors, as it does not know the reasons. It cannot give a password |
-| a member up to 0.9.0 who is removed | ignores the reason, then finds the connection closed (UDP: its token unknown): `VNET_ECLOSED` |
+| a member up to 0.9.0 who is removed | ignores the reason, then finds the connection closed (UDP: `NO_SESSION` from three seconds on): `VNET_ECLOSED` |
 | a 0.9.0 member when **another** is removed | needs the change below |
 
 ## Before 0.9.0 is released
@@ -236,8 +238,7 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 **Deviations and choices the design left open**
 
 - **A relay that has answered once is asked until it answers.** `UNSUPPORTED` after five tries is only for one that never has: a relay that has answered knows the frame.
-- **A removed UDP member is remembered for a minute** and its frames are answered with the reason, so that a lost `ERROR(REMOVED)` does not turn into "session closed".
-- **A ban of a member that has just left is `DONE` with no ban made,** as "removing somebody who is not there" says. The host cannot tell. Worth a thought before release.
+- **A removed UDP member is remembered for three seconds** and its frames are answered with the reason. If the first `ERROR(REMOVED)` is lost and the client sends nothing within that time (an idle one sends every 5 s), it ends as `VNET_ECLOSED`.
 - A room that is closed is left off the page altogether. Part 2 decides what a merely locked one shows.
 - The client takes `ERROR(REMOVED, BANNED, CLOSED)` also while it is still checking the datagram size, so that the fallback does not join again.
 - When the connection has failed before the room is entered, only `ERROR` frames are looked at, so that the fallback works as before.
@@ -251,6 +252,18 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 - `go vet`, `go test -race`, the four fuzz targets 20 s each.
 - All of `scripts/test-browser.sh` with Chromium and Firefox, in more than one run: a run stopped at the count in `direct_browser.test.js` above, and one at a page error in Firefox's `rooms_browser.test.js` ("connection ... interrupted while the page was loading", in the case of a client that times out), which passed twice when run again. `scripts/test-lan-direct.sh` with Chromium.
 - The main rules of the relay and the client were taken out one at a time, and a test failed for each; in the browser the same for closing the direct path, and with 0.9.0 pages without their fix.
+
+**Review fixes** (2 Jan 2027). An independent review found the part ready after fixes. Each of these has a test that fails without it.
+
+- A modified client that left within three seconds of setting a direct path up kept it: such a path, with nobody at the address in the list, is now closed once it is three seconds old.
+- A list naming one address twice as removed closed the path of whoever had it at every later list.
+- Leaving ahead of a ban dodged it: the latest eight departures are now banned all the same, and an older one is answered with result 6, `VNET_HOST_BAN_GONE`.
+- A removed 0.9.0 player over UDP waited 15 s and "timed out": the reason is given for three seconds only, then `NO_SESSION`. Checked with `relay_peer` built from `d86e97c`.
+- A stall of five seconds switched the host's controls off for good: any later `HOST_ACK` takes that back.
+- The tests for the macOS build no longer use the allocation counter outside Linux.
+- Tests that passed without the code they were for now fail without it.
+
+After them: 539 ctest cases with gcc and 538 (without the Go one) under ASan and UBSan, `go vet`, `go test -race`, and the host, members, connection details and direct-path browser tests with Chromium and Firefox. The Firefox page error in `rooms_browser.test.js` did not come back in 20 runs of that case, neither before this brief (`04e3b37`) nor with it; the test is as it was.
 
 **Open**
 

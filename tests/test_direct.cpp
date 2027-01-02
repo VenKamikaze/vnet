@@ -4847,6 +4847,107 @@ TEST_F(Gone, APathToAMemberThatLeftIsClosedUnlessItCanBeTheNextOnes) {
     }
 }
 
+// One who leaves just after setting the path up: the one list that says so finds
+// it too young to close, and no other may come.
+TEST_F(Gone, APathOfOneWhoLeavesAtOnceIsClosedOnceItIsOldEnough) {
+    for (bool up : {false, true}) {
+        SCOPED_TRACE(up);
+        Room();
+        if (up) Up(2);
+        else Agree(2);
+        int pc = rtc.created();
+        Left(VNET_LEFT_BYE);
+        EXPECT_FALSE(rtc.pcs.at(pc).closed) << "it could be a newcomer's";
+        tp.out.clear();
+        Run(DIRECT_LATE_LIST_MS + 100);
+        EXPECT_TRUE(rtc.pcs.at(pc).closed);
+        EXPECT_NE(Path(2), VNET_PATH_DIRECT);
+        EXPECT_FALSE(Sent(DIRECT_T_DOWN).empty());
+    }
+}
+
+TEST_F(Gone, ANewcomerWhoseListIsLateKeepsItsPath) {
+    Room();
+    Up(2);
+    Left(VNET_LEFT_BYE);
+    Run(1000);
+    List({{1, 1}, {2, 7}});
+    Run(DIRECT_LATE_LIST_MS * 2);
+    EXPECT_FALSE(rtc.last().closed);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+// An attempt begun since the list is another one: it needs the relay both ways,
+// so somebody is there.
+TEST_F(Gone, AnAttemptBegunAfterTheListIsLeftAlone) {
+    Start(3);
+    rev = 0;
+    List({{2, 2}, {3, 3}});
+    Up(2);
+    Left(VNET_LEFT_BYE, 2, {{3, 3}});
+    Rx(2, DIRECT_T_HELLO, 99, 0, kCaps);
+    ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+    Run(DIRECT_LATE_LIST_MS + 100);
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+}
+
+// What is set up with an address after the list said it was empty goes at the
+// next list that still says so.
+TEST_F(Gone, ALaterListClosesWhatWasBegunAtAnEmptyAddress) {
+    Room();
+    List({{1, 1}});
+    Up(2);
+    int pc = rtc.created();
+    Run(DIRECT_LATE_LIST_MS + 100);
+    EXPECT_FALSE(rtc.pcs.at(pc).closed);
+    List({{1, 1}});
+    EXPECT_TRUE(rtc.pcs.at(pc).closed);
+}
+
+// Two removals at one address in one list: only the newer says anything new.
+TEST_F(Gone, TwoRemovalsAtOneAddressAreEachActedOnOnce) {
+    Room();
+    auto list = [&](int id) {  // 2#id is here; 2#7 and before it 2#2 were removed
+        Bytes f = Members::Frame(++rev, {{1, 1}, {2, id}});
+        f[4] = 4;
+        for (uint8_t x : {2, 4, 0, 7, 2, 4, 0, 2}) f.push_back(x);
+        tp.in.push_back(f);
+        Poll();
+    };
+    list(9);
+    Up(2);
+    int pc = rtc.created();
+    for (int i = 0; i < 3; i++) list(9);
+    EXPECT_FALSE(rtc.pcs.at(pc).closed);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+// A new member at an address is not held up by what the former one asked for.
+TEST_F(Gone, TheNextMembersHelloStartsAnAttemptAtOnce) {
+    Room();
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+    Run(DIRECT_LATE_LIST_MS + 100);
+    List({{1, 1}, {2, 7}});
+    int before = rtc.created();
+    tp.out.clear();
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+    EXPECT_TRUE(Sent(DIRECT_T_NOPE).empty()) << before;
+}
+
+// Nor is one asked for on behalf of a member who has gone.
+TEST_F(Gone, NothingIsOwedToAMemberWhoHasGone) {
+    Room();
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    Rx(2, DIRECT_T_NOPE, Sent(DIRECT_T_HELLO).at(0).session);
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);  // too soon: we shall ask
+    ASSERT_EQ(Sent(DIRECT_T_NOPE).size(), 1u);
+    List({{1, 1}});
+    Run(DIRECT_HELLO_START_MS * 2);
+    EXPECT_TRUE(Sent(DIRECT_T_HELLO).empty());
+}
+
 // The first list says who is here, not that anybody is new.
 TEST_F(Handover, TheFirstListForgetsNothing) {
     cfg.members = 1;

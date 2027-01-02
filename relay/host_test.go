@@ -3,12 +3,18 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // The host's controls (doco/21-host-controls.md).
@@ -165,7 +171,18 @@ func TestALostErrorIsToldAgain(t *testing.T) {
 	if got := errorsTo(t, th.drain(), stranger); len(got) != 1 || got[0] != ErrNoSession {
 		t.Fatalf("stranger got % x", got)
 	}
-	th.clock.Advance(th.h.cfg.NonceTTL + time.Second)
+	// For three seconds. Then NO_SESSION, which a vnet before 0.10.0, that
+	// ignores the other reason, takes as the end.
+	th.clock.Advance(3*time.Second - time.Millisecond)
+	a.keepalive()
+	if got := errorsTo(t, th.drain(), a); len(got) != 1 || got[0] != ErrRemoved {
+		t.Fatalf("just before: % x", got)
+	}
+	th.clock.Advance(2 * time.Millisecond)
+	a.keepalive()
+	if got := errorsTo(t, th.drain(), a); len(got) != 1 || got[0] != ErrNoSession {
+		t.Fatalf("just after: % x", got)
+	}
 	th.h.Sweep()
 	th.drain()
 	a.keepalive()
@@ -250,9 +267,11 @@ func TestHostFramesThatRemoveNobody(t *testing.T) {
 		args []byte
 		want int
 	}{
-		{"another id", hostRemove, removeArgs(2, idA+1, true), hostDone},
-		{"nobody there", hostRemove, removeArgs(77, idA, true), hostDone},
-		{"octet 0", hostRemove, removeArgs(0, 0, true), hostDone},
+		{"another id", hostRemove, removeArgs(2, idA+1, false), hostDone},
+		{"another id, ban", hostRemove, removeArgs(2, idA+1, true), hostBanGone},
+		{"nobody there", hostRemove, removeArgs(77, idA, false), hostDone},
+		{"nobody there, ban", hostRemove, removeArgs(77, idA, true), hostBanGone},
+		{"octet 0", hostRemove, removeArgs(0, 0, false), hostDone},
 		{"oneself", hostRemove, removeArgs(1, 1, true), hostBad},
 		{"cut short", hostRemove, removeArgs(2, idA, true)[:3], hostBad},
 		{"too long", hostRemove, append(removeArgs(2, idA, true), 0), hostBad},
@@ -277,6 +296,94 @@ func TestHostFramesThatRemoveNobody(t *testing.T) {
 		t.Fatal(res)
 	}
 	_ = a
+}
+
+// Leaving ahead of a ban does not escape it: the room remembers where the latest
+// eight to leave were.
+func TestABanOfSomebodyWhoHasLeft(t *testing.T) {
+	th, host := hostHub(t, nil)
+	code := host.room.code
+	nonce := uint64(1)
+	join := func(from string) *vclient {
+		nonce++
+		return th.mustJoin(ap(from, uint16(nonce+100)), nonce, code)
+	}
+	seq := uint16(0)
+	remove := func(m departure, ban bool) int {
+		seq++
+		res, _ := host.host(seq, hostRemove, removeArgs(m.octet, m.id, ban)...)
+		return res
+	}
+	leave := func(c *vclient) departure {
+		m := departure{octet: c.room.octet, id: th.idOf(code, c.room.octet)}
+		th.drain()
+		th.feed(c.addr, c.udpFrame(TypeLeave, nil))
+		return m
+	}
+
+	gone := leave(join("192.0.2.2"))
+	if res := remove(gone, false); res != hostDone {
+		t.Fatal("a plain remove of somebody who has gone:", res)
+	}
+	r, back := th.tryJoin(ap("192.0.2.2", 2), code)
+	if r != 0 {
+		t.Fatal("a plain remove banned:", r)
+	}
+	leave(back)
+	if res := remove(gone, true); res != hostDone {
+		t.Fatal(res)
+	}
+	if r, _ = th.tryJoin(ap("192.0.2.2", 3), code); r != ErrBanned {
+		t.Fatal("left ahead of the ban:", r)
+	}
+
+	// The usual results: shared with another member, and the host's own.
+	first := leave(join("192.0.2.3"))
+	join("192.0.2.3")
+	if res := remove(first, true); res != hostBanShared {
+		t.Fatal("shared:", res)
+	}
+	mine := leave(join(host.addr.Addr().String()))
+	if res := remove(mine, true); res != hostBanOwn {
+		t.Fatal("the host's own:", res)
+	}
+
+	// An address moved to before leaving is banned too.
+	c := join("192.0.2.4")
+	m := departure{octet: c.room.octet, id: th.idOf(code, c.room.octet)}
+	c.addr = ap("198.51.100.4", 9)
+	th.drain()
+	c.keepalive()
+	ch := ofType(th.drain(), TypePathChallenge)
+	if len(ch) != 1 {
+		t.Fatal("no challenge")
+	}
+	th.feed(c.addr, append(append([]byte{TypePathResponse}, c.room.token[:]...), ch[0].b[1:]...))
+	leave(c)
+	if res := remove(m, true); res != hostDone {
+		t.Fatal(res)
+	}
+	for _, from := range []string{"192.0.2.4", "198.51.100.4"} {
+		if r, _ := th.tryJoin(ap(from, 2), code); r != ErrBanned {
+			t.Fatal(from, r)
+		}
+	}
+
+	// Nine have left since: the room has forgotten, and says so.
+	old := leave(join("192.0.2.5"))
+	for i := range maxDepartures {
+		th.clock.Advance(time.Second)
+		leave(join(fmt.Sprintf("192.0.2.%d", 100+i)))
+	}
+	if res := remove(old, true); res != hostBanGone {
+		t.Fatal("forgotten:", res)
+	}
+	if res := remove(old, false); res != hostDone {
+		t.Fatal(res)
+	}
+	if r, _ := th.tryJoin(ap("192.0.2.5", 2), code); r != 0 {
+		t.Fatal(r)
+	}
 }
 
 func TestBans(t *testing.T) {
@@ -369,6 +476,101 @@ func TestABanOfASharedAddress(t *testing.T) {
 	b.leave()
 	if r, _ := th.tryJoin(ap("192.0.2.2", 3), host.room.code); r != ErrBanned {
 		t.Fatalf("it came back: %d", r)
+	}
+}
+
+// moveTo has a UDP member send from another address and prove it.
+func (th *testHub) moveTo(c *vclient, to netip.AddrPort) {
+	th.t.Helper()
+	c.addr = to
+	th.drain()
+	c.keepalive()
+	ch := ofType(th.drain(), TypePathChallenge)
+	if len(ch) != 1 {
+		th.t.Fatal("no challenge")
+	}
+	th.feed(to, append(append([]byte{TypePathResponse}, c.room.token[:]...), ch[0].b[1:]...))
+	th.drain()
+}
+
+func TestTheHostsMovedAddressIsItsOwn(t *testing.T) {
+	th, host := hostHub(t, nil)
+	code := host.room.code
+	th.moveTo(host, ap("198.51.100.1", 1))
+	for seq, from := range []string{"198.51.100.1", "192.0.2.1"} {
+		a := th.mustJoin(ap(from, 2), uint64(seq+2), code)
+		if res, _ := host.remove(uint16(seq+1), a, true); res != hostBanOwn {
+			t.Errorf("%s: %d", from, res)
+		}
+	}
+}
+
+func TestABanOfAMovedAddressCoversItsNetwork(t *testing.T) {
+	th, host := hostHub(t, nil)
+	code := host.room.code
+	a := th.mustJoin(ap("192.0.2.2", 1), 2, code)
+	th.moveTo(a, ap("2001:db8:1:2::7", 1))
+	if res, _ := host.remove(1, a, true); res != hostDone {
+		t.Fatal(res)
+	}
+	if r, _ := th.tryJoin(ap("2001:db8:1:2:aaaa::9", 5), code); r != ErrBanned {
+		t.Fatalf("its neighbour in the /64: %d", r)
+	}
+}
+
+// A member with two addresses needs two places on the list, or gets none; one
+// whose address is there already needs none.
+func TestTheLimitCountsAddressesNotBans(t *testing.T) {
+	th, host := hostHub(t, nil)
+	code := host.room.code
+	seq, nonce := uint16(0), uint64(1)
+	join := func(from string) *vclient {
+		nonce++
+		return th.mustJoin(ap(from, uint16(nonce)), nonce, code)
+	}
+	ban := func(m *vclient) int {
+		th.clock.Advance(time.Second)
+		host.keepalive()
+		seq++
+		res, _ := host.remove(seq, m, true)
+		return res
+	}
+	first, second := join("10.9.0.1"), join("10.9.0.1")
+	if res := ban(first); res != hostBanShared {
+		t.Fatal(res)
+	}
+	for i := range maxBans - 2 {
+		if res := ban(join(fmt.Sprintf("10.1.%d.1", i))); res != hostDone {
+			t.Fatal(i, res)
+		}
+	}
+	two := join("10.2.0.1")
+	th.moveTo(two, ap("10.3.0.1", 1))
+	if res := ban(two); res != hostBanFull {
+		t.Fatal("two where there is room for one:", res)
+	}
+	if r, _ := th.tryJoin(ap("10.2.0.1", 2), code); r != 0 {
+		t.Fatal("half a ban:", r)
+	}
+	if res := ban(join("10.4.0.1")); res != hostDone {
+		t.Fatal("the last place:", res)
+	}
+	if res := ban(second); res != hostDone {
+		t.Fatal("already on a full list:", res)
+	}
+}
+
+// HOST frames are the member's frames like any other.
+func TestHostFramesCountAgainstTheMembersLimits(t *testing.T) {
+	_, host := hostHub(t, func(c *Config) { c.ClientPPS, c.ClientPPSBurst = 1, 5 })
+	answered := 0
+	for seq := 1; seq <= 12; seq++ {
+		if res, _ := host.host(uint16(seq), hostClearBans); res == hostDone {
+			answered++
+		}
+	}
+	if answered != 5 {
+		t.Fatalf("%d answered", answered)
 	}
 }
 
@@ -598,6 +800,69 @@ func TestTheReasonArrivesBeforeTheEnd(t *testing.T) {
 		})
 	}
 }
+
+// Whatever is queued when a member is expelled, the ERROR is what is written
+// next. (With a plain select it would be the next one half the time.)
+func TestTheReasonGoesAheadOfWhatIsQueued(t *testing.T) {
+	th := newTestHub(t, nil)
+	reason := encodeError(ErrRemoved, [NonceLen]byte{})
+	data := []byte{TypeData, 0}
+	t.Run("ws", func(t *testing.T) {
+		conns := make(chan *websocket.Conn, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil); err == nil {
+				conns <- c
+			}
+		}))
+		defer srv.Close()
+		for range 30 {
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &wsConn{hub: th.h, c: <-conns, out: make(chan []byte, 8), last: make(chan []byte, 1), done: make(chan struct{})}
+			for range 8 {
+				c.out <- data
+			}
+			c.last <- reason
+			go c.writeLoop()
+			_ = client.SetReadDeadline(time.Now().Add(waitLimit))
+			_, got, err := client.ReadMessage()
+			c.close()
+			_ = client.Close()
+			if err != nil || !bytes.Equal(got, reason) {
+				t.Fatalf("first: % x %v", got, err)
+			}
+		}
+	})
+	t.Run("wt", func(t *testing.T) {
+		for range 30 {
+			st := &recordingStream{wrote: make(chan []byte, 16)}
+			c := &wtConn{hub: th.h, stream: st, ctl: make(chan []byte, 8), last: make(chan []byte, 1), done: make(chan struct{})}
+			for range 8 {
+				c.ctl <- data
+			}
+			c.last <- reason
+			go c.controlWriter()
+			got := <-st.wrote
+			close(c.done)
+			if !bytes.Equal(got[2:], reason) { // after the length
+				t.Fatalf("first: % x", got)
+			}
+		}
+	})
+}
+
+type recordingStream struct {
+	wtStream // (nothing else is called)
+	wrote    chan []byte
+}
+
+func (s *recordingStream) Write(b []byte) (int, error) {
+	s.wrote <- bytes.Clone(b)
+	return len(b), nil
+}
+func (s *recordingStream) SetWriteDeadline(time.Time) error { return nil }
 
 // A client that takes no notice of the ERROR is cut off.
 func TestARemovedClientIsCutOff(t *testing.T) {

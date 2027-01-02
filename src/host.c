@@ -42,7 +42,9 @@ size_t vnet__host_poll(vnet_host_state *hs, uint64_t now, uint8_t *out) {
     }
     if (hs->sends < HOST_SENDS) hs->sends++;  // counted per send, so that a suspended page does not use them up
     hs->next_send = now + HOST_RETRY_MS;
-    const host_op *op = at(hs, hs->done);
+    host_op *op = at(hs, hs->done);
+    op->sent = 1;
+    op->seq = hs->seq;
     size_t n = 0;
     out[n++] = RELAY_T_HOST;
     out[n++] = (uint8_t)(hs->seq >> 8);
@@ -57,13 +59,26 @@ size_t vnet__host_poll(vnet_host_state *hs, uint64_t now, uint8_t *out) {
     return n;
 }
 
-void vnet__host_ack(vnet_host_state *hs, uint16_t seq, uint8_t result) {
-    if (!hs->out || seq != hs->seq) return;  // only the one we wait for
+static uint8_t result_of(uint8_t result) {
     static const uint8_t results[] = {VNET_HOST_DONE,       VNET_HOST_REFUSED, VNET_HOST_REFUSED,
-                                      VNET_HOST_BAN_SHARED, VNET_HOST_BAN_OWN, VNET_HOST_BAN_FULL};
-    at(hs, hs->done++)->result = result < sizeof results ? results[result] : VNET_HOST_REFUSED;
-    hs->out = 0;
+                                      VNET_HOST_BAN_SHARED, VNET_HOST_BAN_OWN, VNET_HOST_BAN_FULL,
+                                      VNET_HOST_BAN_GONE};
+    return result < sizeof results ? results[result] : VNET_HOST_REFUSED;
+}
+
+void vnet__host_ack(vnet_host_state *hs, uint16_t seq, uint8_t result) {
+    // Any answer says that the relay knows these: a stall is not an old relay.
     hs->answered = 1;
+    hs->unsupported = 0;
+    if (hs->out && seq == hs->seq) {
+        at(hs, hs->done++)->result = result_of(result);
+        hs->out = 0;
+        return;
+    }
+    for (int i = 0; i < hs->done; i++) {  // one that was given up
+        host_op *op = at(hs, i);
+        if (op->result == VNET_HOST_UNSUPPORTED && op->sent && op->seq == seq) op->result = result_of(result);
+    }
 }
 
 int vnet__host_next_due(const vnet_host_state *hs, uint64_t *due) {

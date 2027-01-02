@@ -1066,7 +1066,9 @@ int vnet_next_member_event(vnet *v, vnet_member_event *out);
  * address it comes from is refused as long as the room lasts. VNET_EINVAL also
  * for a NULL `who`, one that is no member address, and for removing oneself.
  * Somebody who has gone by then is "done", and nobody else is touched: not the
- * next player at that address, and nothing is banned.
+ * next player at that address. With `ban`, the one that has gone is banned all
+ * the same if it is among the latest eight to leave; longer gone it is
+ * VNET_HOST_BAN_GONE.
  *
  * The removed player's context is FAILED with VNET_EREMOVED. The others are
  * told it left with VNET_LEFT_REMOVED, and vnet closes any direct path to it.
@@ -1077,8 +1079,10 @@ int vnet_clear_bans(vnet *v);
 /*
  * Remove everybody else (their contexts are FAILED with VNET_ECLOSED), refuse
  * new joiners (VNET_ELOCKED) and take the room off the relay's page. The host
- * stays in the room; vnet_destroy() leaves and so ends it. vnet_status() still
- * says of a listing what it said before: the relay just no longer shows it.
+ * stays in the room; vnet_destroy() leaves and so ends it. Only the latest
+ * eight departures carry a reason: in a fuller room the host's notices for the
+ * rest say VNET_LEFT_UNKNOWN. vnet_status() still says of a listing what it
+ * said before: the relay just no longer shows it.
  */
 int vnet_close_room(vnet *v);
 
@@ -1095,11 +1099,18 @@ int vnet_close_room(vnet *v);
 #define VNET_HOST_BAN_OWN     2 /* removed, not banned: it is the host's own
                                    address */
 #define VNET_HOST_BAN_FULL    3 /* removed, not banned: 64 addresses already */
-#define VNET_HOST_UNSUPPORTED 4 /* no answer to five tries: this relay is older
-                                   than 0.10.0 and nothing was done. (Or, over
-                                   UDP, every answer was lost.) A relay that
-                                   has answered before is asked until it does */
+#define VNET_HOST_UNSUPPORTED 4 /* no answer to five tries. A relay older than
+                                   0.10.0 gives none, and has done nothing. A
+                                   connection that stalls for five seconds
+                                   looks the same, and then it may have been
+                                   done: an answer that still comes before
+                                   this result is collected replaces it. A
+                                   relay that has answered before is asked
+                                   until it does */
 #define VNET_HOST_REFUSED     5 /* the relay would not */
+#define VNET_HOST_BAN_GONE    6 /* asked to ban somebody who had left longer ago
+                                   than the relay remembers (the latest eight to
+                                   leave): not banned */
 
 typedef struct vnet_host_result {
     int what;              /* VNET_HOST_REMOVE ... */

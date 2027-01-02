@@ -19,6 +19,8 @@ typedef struct host_op {
     uint8_t octet;   // REMOVE: whom
     uint8_t result;  // VNET_HOST_DONE ..., once answered
     uint16_t id;
+    uint8_t sent;  // it was on its way, with
+    uint16_t seq;  // this number
 } host_op;
 
 // All zeros to begin with.
@@ -39,7 +41,8 @@ int vnet__host_add(vnet_host_state *hs, int what, const vnet_member *who, int ba
 // The frame to send now, if one is due: its length (type byte first, no token)
 // or 0. `out` holds RELAY_HOST_LEN_MAX bytes. Only while in a room.
 size_t vnet__host_poll(vnet_host_state *hs, uint64_t now, uint8_t *out);
-// A HOST_ACK.
+// A HOST_ACK. One that comes after the tries were given up still counts, for
+// the result it belongs to if that has not been collected.
 void vnet__host_ack(vnet_host_state *hs, uint16_t seq, uint8_t result);
 // When vnet__host_poll() next has something to do. 0 if never.
 int vnet__host_next_due(const vnet_host_state *hs, uint64_t *due);

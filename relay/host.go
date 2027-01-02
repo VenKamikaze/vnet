@@ -16,6 +16,10 @@ import (
 const (
 	// maxBans is the most addresses a room bans; no old one is ever dropped.
 	maxBans = 64
+	// goneTTL is how long a removed UDP member is answered with the reason. Then
+	// it is NO_SESSION, which also a vnet before 0.10.0 understands: it ignores
+	// the reasons it does not know.
+	goneTTL = 3 * time.Second
 	// HOST frames a room takes, after the member's own limits.
 	hostPerSec = 10
 	hostBurst  = 20
@@ -48,10 +52,10 @@ func banKeys(s *session) []netip.Addr {
 	return keys
 }
 
-// banLocked bans t's address, unless the host has it, or the list is full. The
-// caller holds h.mu for writing.
-func (h *Hub) banLocked(rm *room, host, t *session) (result byte) {
-	keys, mine := banKeys(t), banKeys(host)
+// banLocked bans the keys of a member (t; nil if it has left), unless the host
+// has one of them, or the list is full. The caller holds h.mu for writing.
+func (h *Hub) banLocked(rm *room, host, t *session, keys []netip.Addr) (result byte) {
+	mine := banKeys(host)
 	banned := func(k netip.Addr) bool { return slices.Contains(keys, k) }
 	if slices.ContainsFunc(mine, banned) {
 		h.stats.bansRefused.Add(1)
@@ -94,7 +98,7 @@ func (h *Hub) expelLocked(out []expelled, t *session, reason byte, now time.Time
 	h.stats.membersRemoved.Add(1)
 	if t.conn == nil {
 		if a := t.udpAddr.Load(); a != nil {
-			h.gone[t.token] = goneSession{addr: *a, reason: reason, nonce: t.nonce, until: now.Add(h.cfg.NonceTTL)}
+			h.gone[t.token] = goneSession{addr: *a, reason: reason, nonce: t.nonce, until: now.Add(goneTTL)}
 		}
 	}
 	return append(out, expelled{t, reason})
@@ -115,12 +119,23 @@ func (h *Hub) hostOpLocked(s *session, p []byte, now time.Time) (result byte, ou
 		if octet == s.octet && id == s.list.id {
 			return hostBad, nil // the host does not remove itself
 		}
+		ban := flags&hostRemoveAndBan != 0
 		if t == nil || t == s || t.list.id != id {
-			return hostDone, nil // it has gone; whoever has the address now stays
+			// It has gone; whoever has the address now stays.
+			if !ban {
+				return hostDone, nil
+			}
+			// Leaving ahead of a ban does not escape it.
+			for _, d := range rm.list.gone[:rm.list.ngone] {
+				if d.octet == octet && d.id == id {
+					return h.banLocked(rm, s, nil, d.keys), nil
+				}
+			}
+			return hostBanGone, nil
 		}
 		result = hostDone
-		if flags&hostRemoveAndBan != 0 {
-			result = h.banLocked(rm, s, t) // before t goes: both lists see it
+		if ban {
+			result = h.banLocked(rm, s, t, banKeys(t)) // before t goes: both lists see it
 		}
 		return result, h.expelLocked(nil, t, ErrRemoved, now)
 	case op == hostClearBans && len(args) == 0:

@@ -68,12 +68,18 @@ int vnet__members_frame(vnet_members_state *ms, uint8_t self, const uint8_t *p, 
     ms->quiet = 0;
     memset(ms->here, 0, sizeof ms->here);
     ms->ngone = 0;
+    uint8_t named[256] = {0};  // removed, in this list
     for (const uint8_t *e = p + RELAY_MEMBERS_HDR; e < p + n; e += RELAY_MEMBER_ENTRY_LEN) {
         if (e[1] == 0) ms->here[e[0]] = get16(e + 2);
         else memcpy(ms->gone + RELAY_MEMBER_ENTRY_LEN * ms->ngone++, e, RELAY_MEMBER_ENTRY_LEN);
-        if (e[1] == VNET_LEFT_REMOVED && ms->removed_id[e[0]] != get16(e + 2)) {
-            ms->removed_id[e[0]] = get16(e + 2);
-            ms->removed_now[e[0]] = 1;
+        // Departures come newest first: one address can be named twice, and only
+        // the newer one says anything new.
+        if (e[1] == VNET_LEFT_REMOVED && !named[e[0]]) {
+            named[e[0]] = 1;
+            if (ms->removed_id[e[0]] != get16(e + 2)) {
+                ms->removed_id[e[0]] = get16(e + 2);
+                ms->removed_now[e[0]] = 1;
+            }
         }
     }
     if (first) memcpy(ms->first, ms->here, sizeof ms->first);

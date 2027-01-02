@@ -4,6 +4,7 @@ package relay
 
 import (
 	"encoding/binary"
+	"net/netip"
 	"time"
 )
 
@@ -42,6 +43,7 @@ const (
 type departure struct {
 	octet, how byte
 	id         uint16
+	keys       []netip.Addr // what a ban of it takes (banKeys); in no frame, log or page
 }
 
 // roomMembers is what a room keeps for the lists.
@@ -92,7 +94,7 @@ func (rm *room) joinedLocked(s *session) {
 func (rm *room) departedLocked(s *session, how byte) {
 	l := &rm.list
 	copy(l.gone[1:], l.gone[:])
-	l.gone[0] = departure{octet: s.octet, how: how, id: s.list.id}
+	l.gone[0] = departure{octet: s.octet, how: how, id: s.list.id, keys: banKeys(s)}
 	if l.ngone < maxDepartures {
 		l.ngone++
 	}

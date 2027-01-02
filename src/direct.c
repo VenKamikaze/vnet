@@ -122,6 +122,10 @@ typedef struct path {
     uint64_t last_traffic;   // the last game datagram to or from the peer (has_traffic)
 
     uint8_t why;  // VNET_WHY_*: how the latest attempt or path ended
+    // The list says that nobody is at the address, but what there is here was
+    // too young to be closed: it goes once it is not, unless a list says that
+    // somebody is there after all (vnet__direct_gone).
+    uint8_t orphan;
 
     // The round trip.
     uint8_t echo_out;  // an echo is out and may still be answered
@@ -313,6 +317,7 @@ static void teardown(vnet_direct *d, path *p) {
     p->agreed = p->open = p->remote_set = p->desc_made = p->hellos = 0;
     p->routed = p->hearing = p->peer_hears = p->silences = p->tails = p->relay_seen = p->heard = 0;
     p->rx_done = 0;
+    p->orphan = 0;  // (whatever comes next is another connection)
 }
 
 static void failed_again(path *p, uint64_t now) {
@@ -327,6 +332,26 @@ static void start_down(vnet_direct *d, uint8_t octet, path *p, uint32_t session,
     p->down_seq = seq;
     p->down_sends = 0;
     send_down(d, octet, p, now);
+}
+
+// Close what there is to a member that has gone, a path or an attempt. `tell`
+// the address to start again: what was closed may be a newcomer's.
+static void close_gone(vnet_direct *d, uint8_t octet, path *p, int tell, int removed, int occupied, uint64_t now) {
+    if (p->state == D_DIRECT) d->v->stats.direct_down++;
+    uint32_t session = p->session;
+    uint16_t seq = p->next_seq;
+    teardown(d, p);
+    // (The member that has gone cannot be told: the relay takes nothing to it.)
+    if (tell) start_down(d, octet, p, session, seq, now);
+    p->has_traffic = 0;  // (what was sent to the one that has gone is no reason to ask)
+    vnet__logf(d->v, VNET_LOG_INFO, "10.0.0.%u %s: closing the direct path", (unsigned)octet,
+               removed ? "was removed from the room" : "has left the room");
+    // With somebody else there, ask afresh as soon as there is traffic; with
+    // nobody, not for a while.
+    p->state = occupied ? D_RELAY : D_FAILED;
+    p->retry_at = now + DIRECT_HELLO_START_MS;
+    p->why = VNET_WHY_NONE;
+    p->fails = 0;
 }
 
 // The reason for an attempt that ran its course, or whose connection failed.
@@ -1091,6 +1116,8 @@ void vnet__direct_poll(vnet_direct *d, uint64_t now) {
             if (p->down_sends >= DIRECT_MAX_SENDS) p->down_session = 0;
             else send_down(d, octet, p, now);
         }
+        // (Lists are taken before this: one that is late has had its say.)
+        if (p->orphan && now > p->started + DIRECT_LATE_LIST_MS) close_gone(d, octet, p, 1, 0, 0, now);
         if (p->state == D_PROBING) {
             if (gap > 1000 && p->started + gap <= now) p->deadline += gap - 1000;
             probing_timers(d, octet, p, now);
@@ -1258,24 +1285,13 @@ void vnet__direct_gone(vnet_direct *d, uint8_t octet, int removed, int occupied,
         // after its first messages (DIRECT_LATE_LIST_MS). The list is looked at
         // before vnet__direct_poll(), hence the poll before.
         int young = d->last_poll <= p->started + DIRECT_LATE_LIST_MS;
-        if (young && !removed) return;
-        if (p->state == D_DIRECT) d->v->stats.direct_down++;
-        uint32_t session = p->session;
-        uint16_t seq = p->next_seq;
-        teardown(d, p);
-        // The member that has gone cannot be told: the relay takes nothing to it.
-        // A young attempt may have been the new one's, which is then asked to
-        // start again.
-        if (young && occupied) start_down(d, octet, p, session, seq, now);
-        p->has_traffic = 0;  // (what was sent to the one that has gone is no reason to ask)
-        vnet__logf(d->v, VNET_LOG_INFO, "10.0.0.%u %s: closing the direct path", (unsigned)octet,
-                   removed ? "was removed from the room" : "has left the room");
-        // With somebody else there, ask afresh as soon as there is traffic; with
-        // nobody, not for a while.
-        p->state = occupied ? D_RELAY : D_FAILED;
-        p->retry_at = now + DIRECT_HELLO_START_MS;
-        p->why = VNET_WHY_NONE;
-        p->fails = 0;
+        if (young && !removed) {
+            // With nobody there it is the one's that has gone, or a newcomer's
+            // that the next list names.
+            p->orphan = !occupied;
+            return;
+        }
+        close_gone(d, octet, p, young && occupied, removed, occupied, now);
     }
     p->owed = 0;
     p->hello_start_ok = 0;

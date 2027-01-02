@@ -52,6 +52,7 @@
 #define RELAY_HOST_BAN_SHARED 3
 #define RELAY_HOST_BAN_OWN 4
 #define RELAY_HOST_BAN_FULL 5
+#define RELAY_HOST_BAN_GONE 6
 
 // MEMBERS_QUERY is type rev[2]; MEMBERS has at most an entry for each of 253
 // members and the latest 8 departures.

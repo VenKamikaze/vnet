@@ -19,9 +19,14 @@ struct HostTp {
     std::deque<Bytes> in;
     std::vector<Bytes> out;
     int state = RELAY_TP_OPEN;
+    int waited = -1;  // the timeout vnet_wait() passed down
 };
 
 int TpState(void *p) { return static_cast<HostTp *>(p)->state; }
+int TpWait(void *p, int timeout_ms) {
+    static_cast<HostTp *>(p)->waited = timeout_ms;
+    return 0;
+}
 int TpSend(void *p, const uint8_t *f, size_t n) {
     static_cast<HostTp *>(p)->out.emplace_back(f, f + n);
     return 0;
@@ -42,6 +47,8 @@ const relay_transport_ops kWs = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestr
 const relay_transport_ops kUdpStyle = {"relay-udp", RELAY_TPF_UDP_STYLE, TpState, TpSend, TpRecv, TpDestroy,
                                        nullptr, nullptr, nullptr};
 const relay_transport_ops kProbing = {"relay-wt", 0, TpState, TpSend, TpRecv, TpDestroy, TpShort, nullptr, nullptr};
+
+const relay_transport_ops kWaits = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, TpWait, nullptr};
 
 Bytes Ack(uint16_t seq, int result) {
     return Bytes{RELAY_T_HOST_ACK, (uint8_t)(seq >> 8), (uint8_t)seq, (uint8_t)result};
@@ -223,7 +230,7 @@ TEST_F(Host, TheRelaysResults) {
     Start();
     vnet_member m = Who(2, 7);
     const int expect[] = {VNET_HOST_DONE,       VNET_HOST_REFUSED,  VNET_HOST_REFUSED, VNET_HOST_BAN_SHARED,
-                          VNET_HOST_BAN_OWN,    VNET_HOST_BAN_FULL, VNET_HOST_REFUSED, VNET_HOST_REFUSED};
+                          VNET_HOST_BAN_OWN,    VNET_HOST_BAN_FULL, VNET_HOST_BAN_GONE, VNET_HOST_REFUSED};
     const int relay[] = {0, 1, 2, 3, 4, 5, 6, 255};
     for (int i = 0; i < 8; i++) {
         ASSERT_EQ(vnet_remove_member(v, &m, 1), VNET_OK);
@@ -293,9 +300,11 @@ TEST_F(Host, ARelayThatHasAnsweredIsAskedUntilItAnswers) {
 }
 
 TEST_F(Host, WaitKnowsTheNextTry) {
-    Start();
+    Start(1, &kWaits);
     ASSERT_EQ(vnet_clear_bans(v), VNET_OK);
     Poll();
+    EXPECT_EQ(vnet_wait(v, 4000), 0);
+    EXPECT_EQ(tp.waited, 1000);
     uint64_t due = 0;
     vnet_host_state hs{};
     ASSERT_EQ(vnet__host_add(&hs, VNET_HOST_CLEAR, nullptr, 0), 0);
@@ -305,6 +314,44 @@ TEST_F(Host, WaitKnowsTheNextTry) {
     ASSERT_GT(vnet__host_poll(&hs, 5000, out), 0u);
     ASSERT_EQ(vnet__host_next_due(&hs, &due), 1);
     EXPECT_EQ(due, 6000u);
+}
+
+// A connection that stalls for five seconds is not an old relay.
+TEST_F(Host, ALateAnswerAfterTheTriesWereGivenUp) {
+    for (bool collected : {false, true}) {
+        SCOPED_TRACE(collected);
+        Start();
+        ASSERT_EQ(vnet_clear_bans(v), VNET_OK);
+        ASSERT_EQ(vnet_close_room(v), VNET_OK);
+        Poll();
+        for (int i = 0; i < 5; i++) Poll(1000);
+        if (collected) {
+            EXPECT_EQ(Results(v), "4:4 5:4");
+            EXPECT_EQ(Take(Ack(1, 0)), V{});
+            EXPECT_EQ(Results(v), "");
+        } else {
+            Take(Ack(2, 0));  // nothing was sent under this number
+            Take(Ack(1, 0));
+            EXPECT_EQ(Results(v), "4:0 5:4") << "the one behind was never sent";
+        }
+        // The relay knows these after all: asked again, and until it answers.
+        ASSERT_EQ(vnet_close_room(v), VNET_OK);
+        EXPECT_EQ(Results(v), "");
+        EXPECT_EQ(Poll(), V{Frame(2, kClose)});
+        for (int i = 0; i < 8; i++) EXPECT_EQ(Poll(1000), V{Frame(2, kClose)}) << i;
+        Take(Ack(2, 0));
+        EXPECT_EQ(Results(v), "5:0");
+    }
+}
+
+// Before the room is entered, nothing but an ERROR counts from a transport that
+// has failed.
+TEST_F(Host, AFailedTransportsRoomIsNotEntered) {
+    Dial(2);
+    tp.in.push_back(RoomFrame(tp.out.at(0), 2, "WXYZ23"));
+    tp.state = RELAY_TP_FAILED;
+    vnet_poll(v);
+    EXPECT_EQ(Error(), VNET_ECONNREFUSED);
 }
 
 TEST_F(Host, OverUdpTheFrameCarriesTheToken) {

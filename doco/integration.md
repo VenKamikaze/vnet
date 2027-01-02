@@ -214,7 +214,7 @@ vnet sends a small echo every 2 s for each of these players (at most 10 a second
 
 **Keep polling.** A player whose game does not call `vnet_poll()` for over a second (a level loads, a debugger) looks dead to the others: they send through the relay meanwhile and return to the direct path about half a second after the game goes on; after 15 s they give the path up, and it is set up again later. A page in the background gets no animation frames, so with a main loop driven by those alone the same happens. With the wake callback ([above](#hidden-browser-tabs)) every ping wakes the page and the path stays in use. vnet does not take its own standstill for silence of the others. The price: a page that polls only about once a second needs several seconds, not one, to notice that a path has gone silent, and what it sends until then is lost.
 
-**A player who has left has no direct path.** Since 0.10.0, on a relay of 0.9.0 or newer, vnet closes its path to a player the relay says has gone: at once to one the [host removed](#the-hosts-controls), also one running a modified client, and to others once the list says so (a path set up in the last three seconds is left, as it may be the next player's at that address). It asks the relay for the list for this, also with `vnet_config.members` off. With an older relay nothing says who has left, and a modified client that keeps its path can pass for the next player at its address: a game that cares should put its own session id or authentication inside its datagrams.
+**A player who has left has no direct path.** Since 0.10.0, on a relay of 0.9.0 or newer, vnet closes its path to a player the relay says has gone: at once to one the [host removed](#the-hosts-controls), also one running a modified client, and to others once the list says so (a path set up in the last three seconds may be the next player's at that address, so where the list shows nobody there it is closed once it is three seconds old, unless a list names somebody first; where it shows a new player, it is left). It asks the relay for the list for this, also with `vnet_config.members` off. With an older relay nothing says who has left, and a modified client that keeps its path can pass for the next player at its address: a game that cares should put its own session id or authentication inside its datagrams.
 
 For the lobby or a debug screen, `vnet_get_stats()` counts `direct_tx_datagrams`, `direct_rx_datagrams`, `direct_up`, `direct_failed` and `direct_down`. `VNET_IMPAIR` applies to direct datagrams too. Native builds accept `VNET_DIRECT_AUTO` and stay on the relay, so one config serves every build; a backend without a relay refuses it (`VNET_EINVAL`).
 
@@ -317,10 +317,11 @@ while (vnet_next_host_result(v, &r))
 | `VNET_HOST_BAN_SHARED` | banned; others in the room share the address and cannot come back if they drop out (lifting the bans lets them) |
 | `VNET_HOST_BAN_OWN` | removed, but not banned: it is the host's own address (a household, a LAN, a relay that cannot tell players apart) |
 | `VNET_HOST_BAN_FULL` | removed, but not banned: 64 bans already |
-| `VNET_HOST_UNSUPPORTED` | this relay is older: nothing was done |
+| `VNET_HOST_BAN_GONE` | not banned: they had left too long ago |
+| `VNET_HOST_UNSUPPORTED` | no answer: an older relay, where nothing was done, or a stalled connection |
 | `VNET_HOST_REFUSED` | the relay would not |
 
-A relay up to 0.9.0 does not answer: after five tries, a second apart, the waiting calls are `UNSUPPORTED`, and later ones at once. A relay that has answered before is asked for as long as it takes.
+A relay up to 0.9.0 does not answer: after five tries, a second apart, the waiting calls are `UNSUPPORTED`, and later ones at once. That says there was no answer, not that nothing was done: a connection that stalls for five seconds looks like an old relay. An answer that comes after all replaces the result if the game has not collected it, and ends the "at once". A relay that has answered before is asked for as long as it takes.
 
 **Offer remove before ban.** What the others see:
 
@@ -336,7 +337,9 @@ A relay up to 0.9.0 does not answer: after five tries, a second apart, the waiti
 - It does not tell players apart where the relay cannot: a proxy without [`-trust-forwarded-for`](../relay/README.md#tls-wss-in-front-of-the-relay), Docker's port forwarding. There the host shares the address and nobody is banned.
 - If the host reaches the relay another way than the rest (a native program over UDP, the browsers behind a proxy that hides them), one ban shuts out every newcomer, until the bans are lifted.
 
-Somebody who has left by the time the relay gets the call is "done": nothing is banned.
+Somebody who has left by the time the relay gets the call is "done", and the next player at that address is not touched. A ban still takes them if they are among the latest eight to leave, so leaving first does not dodge it; longer gone than that it is `VNET_HOST_BAN_GONE`.
+
+Closing a room with more than nine players: only the latest eight departures carry a reason, so the host's notices for the others say `VNET_LEFT_UNKNOWN`.
 
 ## Showing your room on the relay's page
 
