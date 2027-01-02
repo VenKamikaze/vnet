@@ -217,7 +217,11 @@ async function stalled(browser, relay, webOrigin) {
   const end = Date.now() + 5000;
   while (await listed() && Date.now() < end) await new Promise((x) => setTimeout(x, 250));
   check(!(await listed()), 'and its room is off the list');
-  check(p.errors.length === 0, 'no page errors ' + p.errors);
+  // The page closes its WebSocket, but the relay's answer to that does not get
+  // through, only the end of the connection: Firefox sometimes reports it so.
+  const cut = /^(Error: )?The connection to ws:\/\/127\.0\.0\.1:\d+\/vnet was interrupted while the page was loading\.$/;
+  const errors = p.errors.filter((e) => BROWSER !== 'firefox' || !cut.test(e));
+  check(errors.length === 0, 'no page errors ' + errors.join('; '));
   await p.ctx.close();
   sockets.forEach((s) => s.destroy());
   proxy.close();
