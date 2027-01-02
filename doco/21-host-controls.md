@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** draft, 1 Jan 2027. Asked for by the user ("host controls brief with banning"). The [decisions](#decisions) are proposals until the user has agreed to them. Not started.
+- **Status:** approved by the user on 2 Jan 2027, being built. Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -16,13 +16,13 @@
 
 ## Decisions
 
-*Proposed.*
+Settled with the user, 2 Jan 2027 (5 is the user's choice, against the draft, which refused a ban of any shared address):
 
 1. **Only the room's creator, `10.0.0.1`, may do any of this.** No other member, and nobody takes it over when the creator has gone.
 2. **The host never learns an address.** It names a member (address in the room and id); the relay looks up where that member comes from. No address is in any frame, in the API, or on the room page.
 3. **Remove and ban are two things.** Remove takes somebody out, who may come back. Ban also refuses that address from then on. Games should offer remove first.
 4. **A ban lasts as long as the room,** and is kept in memory only.
-5. **The relay refuses a ban that would hit others** it can see: the host's own address, or one that another member of the room has too. The player is removed all the same, and the host is told that the ban did not take.
+5. **A shared address is banned all the same.** Only the host's own is not: that player is removed, and the host is told that the ban did not take. Others in the room who have the banned address stay in, but cannot come back if they leave or lose the connection, and the host is told that there are some.
 6. **The operator can ban addresses for the whole relay,** in a file. Hosts cannot add to it.
 7. **The password is no secret from the network.** It goes to the relay as the code does: readable on the way over UDP and `ws://`, encrypted over `wss://` and WebTransport. The relay keeps it in memory and never logs or shows it. Games tell players not to reuse one.
 8. **No list of names, no accounts, no votes.** Those are the game's.
@@ -33,12 +33,9 @@
 
 The key is the one the relay's limits use (`ipKey`): an IPv4 address as it is, an IPv6 address as its /64. A banned member is refused by the key it joined with and, over UDP, by the one it has moved to since.
 
-**A ban is refused** (decision 5) if one of these keys is
+**A ban of the host's own address is refused** (decision 5). That covers a household or LAN that the host is in, and most relays that cannot tell players apart: behind a proxy without `-trust-forwarded-for`, or behind Docker's port forwarding, where everybody has one address, the host too.
 
-- the host's own, or
-- that of another member who is in the room at that moment.
-
-One rule so covers a household, a LAN that the relay sees as one address, and a relay that cannot tell players apart: behind a proxy without `-trust-forwarded-for`, or behind Docker's port forwarding, where a ban would otherwise shut everybody out. Two troublemakers from one address are still dealt with: removing and banning both, one after the other, bans at the second, when the first is no longer there.
+**If another member who is in the room has the banned address too,** the ban stands and the answer says so. That member is not removed. The case to warn of in the docs: a host who reaches the relay another way than the rest (a native program over UDP, with the browsers behind a proxy that hides them). One ban then shuts out every newcomer, until the host clears the bans.
 
 At most **64** bans per room; the next one is refused, never an old one dropped.
 
@@ -62,7 +59,7 @@ At most **64** bans per room; the next one is refused, never an old one dropped.
 | 4 | clear the bans | none |
 | 5 | close | none |
 
-`result`: **0** done; **1** refused, the sender is not the host; **2** refused, the frame makes no sense (an unknown `op`, a bad length); **3** removed, but the ban was refused because others have that address; **4** removed, but the ban was refused because the list is full.
+`result`: **0** done; **1** refused, the sender is not the host; **2** refused, the frame makes no sense (an unknown `op`, a bad length); **3** removed and banned, and others in the room have that address; **4** removed, but not banned: it is the host's own address; **5** removed, but not banned: the list is full.
 
 - **One at a time.** The client sends the next only when the last is answered, and repeats an unanswered one each second, five times in all, over every transport (over the limit below nothing is answered). `seq` counts up as a 16-bit serial number. The relay keeps the last `seq` and its result per session: the same again is answered with the same result and **does nothing again**, an older one is ignored. So a late copy of "lock" cannot undo an "unlock".
 - **Removing somebody who is not there** (that id has gone) is done, result 0, and never touches whoever has the address now.
@@ -154,10 +151,12 @@ int vnet_close_room(vnet *v);
 #define VNET_HOST_CLOSE    5
 
 #define VNET_HOST_DONE        0
-#define VNET_HOST_BAN_SHARED  1  /* removed, not banned: others have that address */
-#define VNET_HOST_BAN_FULL    2  /* removed, not banned: 64 bans already */
-#define VNET_HOST_UNSUPPORTED 3  /* this relay is older than 0.10.0: nothing was done */
-#define VNET_HOST_REFUSED     4  /* the relay would not */
+#define VNET_HOST_BAN_SHARED  1  /* removed and banned; others in the room have the same
+                                    address and cannot come back if they drop out */
+#define VNET_HOST_BAN_OWN     2  /* removed, not banned: it is the host's own address */
+#define VNET_HOST_BAN_FULL    3  /* removed, not banned: 64 bans already */
+#define VNET_HOST_UNSUPPORTED 4  /* this relay is older than 0.10.0: nothing was done */
+#define VNET_HOST_REFUSED     5  /* the relay would not */
 
 typedef struct vnet_host_result {
     int what;              /* VNET_HOST_REMOVE ... */
@@ -188,13 +187,13 @@ int vnet_next_host_result(vnet *v, vnet_host_result *out);
 
 **0.9.0's client throws away a whole `MEMBERS` list that has a `how` above 3** (`check()` in `src/members.c`; `relay-protocol.md` says so too). The relay keeps the latest eight departures in every list, so after one removal a 0.9.0 player in the room would hear of nobody coming or going until eight more had left.
 
-0.9.0 is in `claude` and not released. The change is small there: take an unknown `how` as "gone", and report it as `VNET_LEFT_UNKNOWN`. With a test, the sentence in `relay-protocol.md`, and one in `vnet.h` that `why` can have new values. Should 0.9.0 be released without it, the relay has to send `how` 1 to members that have not shown that they know 4, which needs a way to show it.
+0.9.0 is in `claude` and not released. The user has agreed (2 Jan 2027) to make the change there first: take an unknown `how` as "gone", and report it as `VNET_LEFT_UNKNOWN`. With a test, the sentence in `relay-protocol.md`, and one in `vnet.h` that `why` can have new values. The relay then sends `how` 4 to everybody.
 
 ## Tests
 
-- **Go:** each `op` over UDP, WebSocket and WebTransport; from a joiner, from a stranger's address and without a session nothing happens; the same `seq` twice acts once, an older one not at all; the wrong id removes nobody; a removed member gets the reason **before** the connection ends, and nothing of its is forwarded in between; bans by IPv4, by /64, after a UDP move, refused for the host's address and for a shared one, both removed then banned, 64 of them; the order of the checks; a repeated join that had succeeded, into a room locked since; wrong passwords from one address do not hinder another; the ban file: bad lines, a change, members removed; the page with lock and password; the race detector with removals, joins and data at once. The fuzz targets know the new type and the password.
+- **Go:** each `op` over UDP, WebSocket and WebTransport; from a joiner, from a stranger's address and without a session nothing happens; the same `seq` twice acts once, an older one not at all; the wrong id removes nobody; a removed member gets the reason **before** the connection ends, and nothing of its is forwarded in between; bans by IPv4, by /64, after a UDP move, refused for the host's address, standing for a shared one whose other member stays in and cannot come back, 64 of them; the order of the checks; a repeated join that had succeeded, into a room locked since; wrong passwords from one address do not hinder another; the ban file: bad lines, a change, members removed; the page with lock and password; the race detector with removals, joins and data at once. The fuzz targets know the new type and the password.
 - **C, native:** the queue: order, full, results, repeats, no answer; the errors for each reason; `how` 4; the frames before the dead connection; `password` in every handshake and its repeats, and after the fallback; `LISTING` held back; direct paths closed for a removed member whatever their age, and for one who has gone, not for a new one; the list asked for with `members` off and `direct` on; against the real relay over UDP.
-- **Browser:** Chromium and Firefox, WebSocket and WebTransport: a removed page says so and not "closed"; the others see it within 2 s; a banned one is refused (its address is that of everybody on one machine, so this needs the network namespaces of `scripts/test-lan-direct.sh`, or a proxy with `X-Forwarded-For`); a removed page with a modified client sends nothing more over a direct path; 0.9.0 pages in a room where somebody is removed.
+- **Browser:** Chromium and Firefox, WebSocket and WebTransport: a removed page says so and not "closed"; the others see it within 2 s; a banned one is refused (on one machine everybody has the host's address, so this needs the network namespaces of `scripts/test-lan-direct.sh`, or a proxy with `X-Forwarded-For`); a removed page with a modified client sends nothing more over a direct path; 0.9.0 pages in a room where somebody is removed.
 - `examples/relay_peer` gets `--password`, and as a host `--remove`, `--ban`, `--lock`, `--close`.
 - Each test fails without the change. No existing test is loosened.
 
@@ -217,7 +216,7 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 ## Acceptance
 
 - A removed player is out, knows why, and is known to be out by the others within 2 s, in both browsers and over every transport.
-- A banned player cannot come back from the same address, and nobody else in the room is ever shut out by a ban.
+- A banned player cannot come back from the same address; nobody else is removed by a ban, and the host is told when others share the address.
 - No player's address is in any frame, API, page or log, but for the log line with `-ban-file`.
 - Nothing changes for a room whose host uses none of it.
 - All seven CI jobs green.
