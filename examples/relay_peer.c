@@ -49,11 +49,23 @@
  *
  * Who is in the room (a relay of vnet 0.9.0 or newer):
  *   --members              print the notices, "JOINED 10.0.0.N id=I before=0|1" and
- *                          "LEFT 10.0.0.N id=I why=bye|closed|timeout|unknown", and
+ *                          "LEFT 10.0.0.N id=I why=bye|closed|timeout|removed|unknown", and
  *                          "MEMBERS <count>" (or "MEMBERS unsupported") when that
  *                          changes. The program then stays in the room, printing
  *                          them, until --timeout is over, also after its RESULT.
  *   --leave-after MS       leave the room (vnet_destroy) MS after entering it
+ *
+ * The host's controls (the creator, on a relay of vnet 0.10.0 or newer; like
+ * --members, which they imply, they keep it in the room):
+ *   --remove N[:MS]        remove the player at 10.0.0.N, MS (1000) after it is
+ *                          first seen; another who gets the address later too
+ *   --ban N[:MS]           the same, and ban its address
+ *   --close MS             close the room MS after entering it
+ *   --lock MS              lock the room MS after entering it
+ *   --unlock MS            open it again MS after entering it
+ * Each prints "HOST remove|close|lock|password result=N" when the relay has
+ * answered, a removal with " 10.0.0.N id=I" after it. A context that fails after its RESULT prints
+ * "FAILED <error> (sentence)".
  *
  * The other player (vnet_get_peer_info):
  *   --peer-info            measure the round trip (vnet_config.peer_rtt) and print
@@ -62,6 +74,11 @@
  *                          or the round trip becomes known or unknown, and once a
  *                          second besides. Like --members, it then stays in the room
  *                          until --timeout is over.
+ *
+ * --password P is the room's password: the creator's is set with the room, and a
+ * joiner gives it to get in. A creator with one prints "ROOM ..." only when the
+ * relay has it ("HOST password result=0"), as a game should before it shows the
+ * code; else it fails, and the room, which is open, is not told to anybody.
  *
  * After entering the room it prints "ROOM <code> <virtual address>". The guest
  * sends HELLO to "room-host:5000" until the host answers WELCOME; then each
@@ -122,6 +139,15 @@ typedef struct peer {
     int peer_info;                /* --peer-info */
     vnet_peer_info info;          /* as last printed */
     uint64_t next_info;
+    uint64_t remove_after, close_after; /* --remove, --ban, --close */
+    uint64_t lock_after, unlock_after;  /* --lock, --unlock */
+    int locked, unlocked;
+    const char *password;               /* --password */
+    int password_in;                    /* the creator's: the relay has it */
+    unsigned remove_octet;       /* --remove, --ban: 10.0.0.<this>, 0 = none */
+    int ban, closed, failed_printed;
+    uint32_t seen_id;            /* the player there, */
+    uint64_t remove_at;          /* and when it goes; 0 = asked already */
 } peer;
 
 #define MAX_COUNT 100000
@@ -256,7 +282,7 @@ static void on_message(peer *p, const uint8_t *m, size_t n, const vnet_addr *fro
 
 /* --members: what has changed in the room. */
 static void print_members(peer *p) {
-    static const char *const why[] = {"unknown", "bye", "closed", "timeout"};
+    static const char *const why[] = {"unknown", "bye", "closed", "timeout", "removed"};
     vnet_member_event e;
     while (vnet_next_member_event(p->v, &e)) {
         char addr[40];
@@ -294,6 +320,55 @@ static void print_peer(peer *p) {
     fflush(stdout);
 }
 
+/* "N[:MS]" of --remove and --ban. */
+static void parse_remove(peer *p, const char *val) {
+    char *end;
+    p->remove_octet = (unsigned)strtoul(val, &end, 10);
+    p->remove_after = *end == ':' ? (uint64_t)atoll(end + 1) : 1000;
+    p->members = 1;
+}
+
+/* --remove, --ban, --close: what is due, and what has become of it. */
+static void host_step(peer *p) {
+    uint64_t now = vnet_time(p->v);
+    if (p->remove_octet) {
+        vnet_member m[16];
+        int n = vnet_members(p->v, m, 16);
+        for (int i = 0; i < n && i < 16; i++) {
+            if (m[i].addr.bytes[3] != p->remove_octet) continue;
+            if (p->seen_id != m[i].id) {
+                p->seen_id = m[i].id;
+                p->remove_at = now + p->remove_after;
+            } else if (p->remove_at && now >= p->remove_at && vnet_remove_member(p->v, &m[i], p->ban) == VNET_OK) {
+                p->remove_at = 0;
+            }
+        }
+    }
+    if (p->close_after && !p->closed && p->entered && now - p->entered_at >= p->close_after &&
+        vnet_close_room(p->v) == VNET_OK)
+        p->closed = 1;
+    if (p->lock_after && !p->locked && p->entered && now - p->entered_at >= p->lock_after &&
+        vnet_lock_room(p->v, 1) == VNET_OK)
+        p->locked = 1;
+    if (p->unlock_after && !p->unlocked && p->entered && now - p->entered_at >= p->unlock_after &&
+        vnet_lock_room(p->v, 0) == VNET_OK)
+        p->unlocked = 1;
+    vnet_host_result r;
+    while (vnet_next_host_result(p->v, &r)) {
+        if (r.what == VNET_HOST_REMOVE)
+            printf("HOST remove result=%d 10.0.0.%u id=%u\n", r.result, r.member.addr.bytes[3], (unsigned)r.member.id);
+        else {
+            static const char *const names[] = {"", "remove", "lock", "password", "clear", "close"};
+            printf("HOST %s result=%d\n", r.what >= 1 && r.what <= 5 ? names[r.what] : "?", r.result);
+        }
+        fflush(stdout);
+        if (r.what == VNET_HOST_PASSWORD) {
+            if (r.result == VNET_HOST_DONE) p->password_in = 1;
+            else if (!p->entered) finish(p, 0, "the room could not be given its password");
+        }
+    }
+}
+
 /* The two players' exchange. */
 static void exchange(peer *p) {
     uint64_t now = vnet_time(p->v);
@@ -321,6 +396,7 @@ static void exchange(peer *p) {
     }
 
     if (!p->entered) {
+        if (p->is_host && p->password && !p->password_in) return; /* no code to show yet */
         p->entered = 1;
         p->entered_at = now;
         snprintf(p->room, sizeof p->room, "%s", st.room);
@@ -380,6 +456,7 @@ static void step(peer *p) {
     if (p->over) return;
     vnet_poll(p->v);
     if (p->members) print_members(p);
+    host_step(p);
     if (p->peer_info) print_peer(p);
     uint64_t now = vnet_time(p->v);
     if (p->leave_after && p->entered && now - p->entered_at >= p->leave_after) {
@@ -391,6 +468,12 @@ static void step(peer *p) {
         return;
     }
     if (!p->done) exchange(p);
+    vnet_status_info status;
+    if (p->done && !p->failed_printed && vnet_status(p->v, &status) == VNET_STATUS_FAILED) {
+        p->failed_printed = 1;
+        printf("FAILED %d (%s)\n", status.error, vnet_strerror(status.error));
+        fflush(stdout);
+    }
     /* With --members or --peer-info it stays in the room, to print what happens
      * there. The game's datagrams, which the round trip needs, go on. */
     if (p->done && p->peer_info && p->have_other && now >= p->next_finished) {
@@ -465,6 +548,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--members")) p.members = 1;
         else if (!strcmp(a, "--peer-info")) p.peer_info = 1;
         else if (!strcmp(a, "--leave-after") && val) p.leave_after = (uint64_t)atoll(argv[++i]);
+        else if (!strcmp(a, "--remove") && val) parse_remove(&p, argv[++i]);
+        else if (!strcmp(a, "--ban") && val) parse_remove(&p, argv[++i]), p.ban = 1;
+        else if (!strcmp(a, "--close") && val) p.close_after = (uint64_t)atoll(argv[++i]), p.members = 1;
+        else if (!strcmp(a, "--lock") && val) p.lock_after = (uint64_t)atoll(argv[++i]), p.members = 1;
+        else if (!strcmp(a, "--unlock") && val) p.unlock_after = (uint64_t)atoll(argv[++i]), p.members = 1;
+        else if (!strcmp(a, "--password") && val) p.password = argv[++i];
         else if (!strcmp(a, "--direct")) p.direct = 1;
         else if (!strcmp(a, "--verbose")) verbose = 1;
         else {
@@ -472,7 +561,8 @@ int main(int argc, char **argv) {
                     "usage: %s --relay HOST:PORT|ws://HOST:PORT/vnet [--relay-udp HOST:PORT] [--room CODE] [--count N] [--port P] [--timeout MS]\n"
                     "          [--maxlen N] [--verbose] [--backend ws|wt|auto] [--relay-wt URL] [--cert-hash HEX] [--wt-timeout MS] [--direct] [--stun URL|none]\n"
                     "          [--list GAME] [--info TEXT] [--max-players N] [--join-url URL] [--members] [--leave-after MS]\n"
-                    "          [--peer-info]\n",
+                    "          [--peer-info] [--remove N[:MS]] [--ban N[:MS]] [--close MS]\n"
+                    "          [--password P] [--lock MS] [--unlock MS]\n",
                     argv[0]);
             return 2;
         }
@@ -513,6 +603,8 @@ int main(int argc, char **argv) {
         cfg.ice_server_count = strcmp(stun, "none") != 0;
     }
     cfg.members = p.members;
+    if (p.password && !*p.password) p.password = NULL;
+    cfg.password = p.password;
     cfg.peer_rtt = p.peer_info;
     if (verbose) cfg.log = log_line;
     cfg.room = room;

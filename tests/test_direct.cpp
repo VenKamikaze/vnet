@@ -711,6 +711,10 @@ TEST_F(Direct, ASuspendedPageDoesNotLoseItsAttempt) {
 
 TEST_F(Direct, WaitDoesNotSleepPastATimer) {
     Start(1);
+    // (The room's list, which direct paths ask for: answered, the next query is
+    // 30 s off and no timer of this test.)
+    tp.in.push_back(Bytes{RELAY_T_MEMBERS, 0, 1, 0, 2, 1, 0, 0, 1, 2, 0, 0, 2});
+    Poll();
     SendTo(2);
     EXPECT_EQ(vnet_wait(v, 1000), 0);
     EXPECT_EQ(tp.waited, 0) << "the attempt starts at the next poll";
@@ -3200,6 +3204,7 @@ const Bytes kLan6{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10};
 
 class DirectStun : public Direct {
 protected:
+    const Bytes kList{RELAY_T_MEMBERS_QUERY, 0, 0};  // asked for since 0.10.0
     void Answer(const Bytes &frame) {
         tp.in.push_back(frame);
         Poll();
@@ -3230,10 +3235,11 @@ TEST_F(DirectStun, AsksOnceWhenTheRoomIsEnteredAndBeforeAnyHello) {
     // A HELLO that is already there when the ROOM is read.
     with_room = {DataToClient(1, 0, 0, CtlBytes(Ctl{1, DIRECT_T_HELLO, 7, 0, 0, 1, kCaps}))};
     Start(2);
-    ASSERT_EQ(first_out.size(), 2u);
+    ASSERT_EQ(first_out.size(), 3u);
     EXPECT_EQ(first_out[0], kQuery);
+    EXPECT_EQ(first_out[1], kList) << "direct paths need to know who leaves";
     Ctl c;
-    ASSERT_TRUE(ParseCtl(first_out[1], &c));
+    ASSERT_TRUE(ParseCtl(first_out[2], &c));
     EXPECT_EQ(c.type, DIRECT_T_HELLO);
     Answer(Servers({Entry(0, 3478)}));
     Run(10000);
@@ -3242,8 +3248,7 @@ TEST_F(DirectStun, AsksOnceWhenTheRoomIsEnteredAndBeforeAnyHello) {
 
 TEST_F(DirectStun, ThreeTimesTwoSecondsApartWithoutAnAnswer) {
     Start(1);
-    ASSERT_EQ(first_out.size(), 1u);
-    EXPECT_EQ(first_out[0], kQuery);
+    EXPECT_EQ(first_out, (std::vector<Bytes>{kQuery, kList}));
     Run(1950);
     EXPECT_EQ(Queries(), 0);
     Run(50);
@@ -3297,7 +3302,7 @@ TEST_F(DirectStun, AContextThatCannotMakeConnectionsNeverAsks) {
     v = nullptr;
     use_rtc = true;
     Start(1);
-    EXPECT_EQ(first_out, std::vector<Bytes>{kQuery});
+    EXPECT_EQ(first_out, (std::vector<Bytes>{kQuery, kList}));
 }
 
 TEST_F(DirectStun, TheRelaysServersAreAddedToTheGames) {
@@ -4524,27 +4529,19 @@ TEST_F(PeerInfo, TheNextOwnerOfAnAddressInheritsNothing) {
         ASSERT_EQ(Info(2).rtt_ms, 30);
         Run(DIRECT_LATE_LIST_MS);  // (a path this old is the former member's)
         tp.in.push_back(Members::Frame(2, {{1, 1}, {2, 7}}));
+        peers_ping = false;
+        if (dropped) rtc.Event(rtc.created(), DIRECT_EV_DOWN);  // with the list
         Poll();
         EXPECT_EQ(Why(2), VNET_WHY_NONE);
         EXPECT_EQ(Info(2).rtt_ms, -1);
-        // What the old channel answers is not the new member.
-        seq = ChanEcho(20);
-        rtc.Event(rtc.created(), DIRECT_EV_MESSAGE, EchoPing(DIRECT_PING_HEARING | DIRECT_PING_REPLY, seq));
-        Poll();
-        ASSERT_EQ(Path(2), VNET_PATH_DIRECT);
-        EXPECT_EQ(Info(2).rtt_ms, -1);
-        peers_ping = false;
-        if (dropped) rtc.Event(rtc.created(), DIRECT_EV_DOWN);
+        // The old path is closed (since 0.10.0): nothing is said on it or heard.
+        EXPECT_TRUE(rtc.last().closed);
+        EXPECT_EQ(Path(2), VNET_PATH_RELAY);
         Run(DIRECT_SILENT_MS + 100);
         EXPECT_EQ(Why(2), VNET_WHY_NONE) << "not the former member's LOST";
         EXPECT_EQ(Info(2).attempts, 0);
         // The next attempt is with the new one, and says what it says.
         peers_ping = true;
-        if (!dropped) {
-            rtc.Event(rtc.created(), DIRECT_EV_DOWN);
-            Poll();
-            EXPECT_EQ(Why(2), VNET_WHY_NONE);
-        }
         Run(DIRECT_BACKOFF_FIRST_MS);
         ASSERT_EQ(Fail(2, {{kMdns, kPublic}, {kMdns, kPublic}}), VNET_WHY_SAME_SITE);
         EXPECT_EQ(Info(2).attempts, 1);
@@ -4732,6 +4729,245 @@ TEST_F(Handover, LeavingAndRejoiningDoesNotRemoveTheBackoff) {
     }
     EXPECT_GE(rtc.created(), 1);
     EXPECT_LE(rtc.created(), 3);
+}
+
+// ---- brief 21: no direct path to a member who has gone
+
+class Gone : public Handover {
+protected:
+    // A list on which `octet` #id is among the departed, with `how`.
+    void Left(int how, int id = 2, const std::vector<std::pair<int, int>> &here = {{1, 1}}) {
+        Bytes f = Members::Frame(++rev, here);
+        f[4] = (uint8_t)(here.size() + 1);
+        for (uint8_t x : {2, how, 0, id}) f.push_back(x);
+        tp.in.push_back(f);
+        Poll();
+    }
+};
+
+TEST_F(Gone, TheListIsAskedForWithoutMembersWhereDirectPathsAre) {
+    cfg.members = 0;
+    Start(1);
+    int queries = 0;
+    for (auto &f : first_out) queries += f == Bytes{RELAY_T_MEMBERS_QUERY, 0, 0};
+    EXPECT_EQ(queries, 1);
+    tp.in.push_back(Members::Frame(1, {{1, 1}, {2, 2}}));
+    Poll();
+    vnet_member who[8];
+    EXPECT_EQ(vnet_members(v, who, 8), VNET_ENOTSUP) << "the game did not ask";
+    vnet_member_event e;
+    EXPECT_EQ(vnet_next_member_event(v, &e), 0);
+
+    // Without direct paths nothing is asked for, until they are turned on.
+    Start(1, VNET_DIRECT_OFF);
+    EXPECT_TRUE(first_out.empty());
+    tp.out.clear();
+    ASSERT_EQ(vnet_set_direct(v, VNET_DIRECT_AUTO), VNET_OK);
+    Poll();
+    EXPECT_NE(std::find(tp.out.begin(), tp.out.end(), Bytes{RELAY_T_MEMBERS_QUERY, 0, 0}), tp.out.end());
+}
+
+TEST_F(Gone, APathToAMemberThatIsRemovedIsClosedWhateverItsAge) {
+    for (int members : {0, 1}) {
+        for (bool old : {false, true}) {
+            SCOPED_TRACE(testing::Message() << members << old);
+            Room();
+            cfg.members = members;
+            Start(1);
+            rev = 0;
+            List({{1, 1}, {2, 2}});
+            Up(2);
+            if (old) Run(DIRECT_LATE_LIST_MS + 100);
+            vnet_stats was;
+            vnet_get_stats(v, &was);
+            tp.out.clear();
+            Left(VNET_LEFT_REMOVED);
+            EXPECT_TRUE(rtc.last().closed);
+            EXPECT_EQ(Path(2), VNET_PATH_RELAY);
+            EXPECT_TRUE(Sent(DIRECT_T_DOWN).empty()) << "nobody to tell";
+            vnet_stats now;
+            vnet_get_stats(v, &now);
+            EXPECT_EQ(now.direct_down, was.direct_down + 1);
+            // Nothing is asked on the strength of what was sent to it.
+            Run(DIRECT_HELLO_START_MS + 100);
+            EXPECT_TRUE(Sent(DIRECT_T_HELLO).empty());
+        }
+    }
+}
+
+TEST_F(Gone, AnAttemptWithARemovedMemberEnds) {
+    Room();
+    SendTo(2);
+    Poll();
+    Agree(2);
+    ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+    Left(VNET_LEFT_REMOVED);
+    EXPECT_TRUE(rtc.last().closed);
+    EXPECT_EQ(Path(2), VNET_PATH_RELAY);
+}
+
+// The removed member's address has a new owner in the same list, and what is
+// there is young: it may be the new one's, which is then asked to start again.
+TEST_F(Gone, AYoungPathAtARemovedAddressIsClosedAndThePeerTold) {
+    Room();
+    Up(2);
+    tp.out.clear();
+    Left(VNET_LEFT_REMOVED, 2, {{1, 1}, {2, 7}});
+    EXPECT_TRUE(rtc.last().closed);
+    EXPECT_EQ(Sent(DIRECT_T_DOWN).size(), 1u);
+}
+
+// The same list again, and a later one that still names the departure, close
+// nothing that has been set up since.
+TEST_F(Gone, ARemovalIsActedOnOnce) {
+    Room();
+    Up(2);
+    Left(VNET_LEFT_REMOVED);
+    Left(VNET_LEFT_REMOVED, 2, {{1, 1}, {2, 7}});
+    Run(DIRECT_HELLO_START_MS, 2);
+    Up(2);
+    int pc = rtc.created();
+    Left(VNET_LEFT_REMOVED, 2, {{1, 1}, {2, 7}});
+    EXPECT_FALSE(rtc.pcs.at(pc).closed);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+TEST_F(Gone, APathToAMemberThatLeftIsClosedUnlessItCanBeTheNextOnes) {
+    for (bool old : {false, true}) {
+        for (bool replaced : {false, true}) {
+            SCOPED_TRACE(testing::Message() << old << replaced);
+            Room();
+            Up(2);
+            if (old) Run(DIRECT_LATE_LIST_MS + 100);
+            Left(VNET_LEFT_BYE, 2, replaced ? std::vector<std::pair<int, int>>{{1, 1}, {2, 7}}
+                                            : std::vector<std::pair<int, int>>{{1, 1}});
+            EXPECT_EQ(rtc.last().closed, old);
+            EXPECT_EQ(Path(2), old ? VNET_PATH_RELAY : VNET_PATH_DIRECT);
+        }
+    }
+}
+
+// One who leaves just after setting the path up: the one list that says so finds
+// it too young to close, and no other may come.
+TEST_F(Gone, APathOfOneWhoLeavesAtOnceIsClosedOnceItIsOldEnough) {
+    for (bool up : {false, true}) {
+        SCOPED_TRACE(up);
+        Room();
+        if (up) Up(2);
+        else Agree(2);
+        int pc = rtc.created();
+        Left(VNET_LEFT_BYE);
+        EXPECT_FALSE(rtc.pcs.at(pc).closed) << "it could be a newcomer's";
+        tp.out.clear();
+        Run(DIRECT_LATE_LIST_MS + 100);
+        EXPECT_TRUE(rtc.pcs.at(pc).closed);
+        EXPECT_NE(Path(2), VNET_PATH_DIRECT);
+        EXPECT_FALSE(Sent(DIRECT_T_DOWN).empty());
+    }
+}
+
+TEST_F(Gone, ANewcomerWhoseListIsLateKeepsItsPath) {
+    Room();
+    Up(2);
+    Left(VNET_LEFT_BYE);
+    Run(1000);
+    List({{1, 1}, {2, 7}});
+    Run(DIRECT_LATE_LIST_MS * 2);
+    EXPECT_FALSE(rtc.last().closed);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+// One who leaves, or is removed, can have sent a whole attempt just before. The
+// list goes ahead of it here, and nothing we send has to reach them for it to
+// succeed (a modified client takes what it needs from the network).
+TEST_F(Gone, AnAttemptTheListOvertookIsClosedOnceItIsOldEnough) {
+    for (int how : {VNET_LEFT_BYE, VNET_LEFT_REMOVED}) {
+        for (bool before : {false, true}) {
+            SCOPED_TRACE(testing::Message() << how << before);
+            Room();
+            if (before) Up(2);  // or it is the first there is
+            Left(how);
+            Run(DIRECT_LATE_LIST_MS + 100);
+            for (int i = 0; i < 2; i++) {  // and so is the next one
+                Run(DIRECT_HELLO_START_MS);
+                Up(2);
+                int pc = rtc.created();
+                EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+                Run(DIRECT_LATE_LIST_MS + 100);
+                EXPECT_TRUE(rtc.pcs.at(pc).closed);
+                EXPECT_NE(Path(2), VNET_PATH_DIRECT);
+            }
+        }
+    }
+}
+
+// The same is so of a newcomer whose first messages are ahead of the list, until
+// the list names it.
+TEST_F(Gone, AnAttemptOfANewcomerAheadOfItsListIsKept) {
+    Room();
+    Left(VNET_LEFT_BYE);
+    Up(2);
+    int pc = rtc.created();
+    Run(1000);
+    List({{1, 1}, {2, 7}});
+    Run(DIRECT_LATE_LIST_MS * 2);
+    EXPECT_FALSE(rtc.pcs.at(pc).closed);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+// An address at which no list ever had anybody is no other.
+TEST_F(Gone, NorDoesAnythingStayWithAnAddressThatNeverHadAnybody) {
+    Start(1);
+    rev = 0;
+    List({{1, 1}});
+    Up(2);
+    int pc = rtc.created();
+    Run(DIRECT_LATE_LIST_MS + 100);
+    EXPECT_TRUE(rtc.pcs.at(pc).closed);
+}
+
+// Two removals at one address in one list: only the newer says anything new.
+TEST_F(Gone, TwoRemovalsAtOneAddressAreEachActedOnOnce) {
+    Room();
+    auto list = [&](int id) {  // 2#id is here; 2#7 and before it 2#2 were removed
+        Bytes f = Members::Frame(++rev, {{1, 1}, {2, id}});
+        f[4] = 4;
+        for (uint8_t x : {2, 4, 0, 7, 2, 4, 0, 2}) f.push_back(x);
+        tp.in.push_back(f);
+        Poll();
+    };
+    list(9);
+    Up(2);
+    int pc = rtc.created();
+    for (int i = 0; i < 3; i++) list(9);
+    EXPECT_FALSE(rtc.pcs.at(pc).closed);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+// A new member at an address is not held up by what the former one asked for.
+TEST_F(Gone, TheNextMembersHelloStartsAnAttemptAtOnce) {
+    Room();
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    ASSERT_EQ(Path(2), VNET_PATH_PROBING);
+    Run(DIRECT_LATE_LIST_MS + 100);
+    List({{1, 1}, {2, 7}});
+    int before = rtc.created();
+    tp.out.clear();
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+    EXPECT_TRUE(Sent(DIRECT_T_NOPE).empty()) << before;
+}
+
+// Nor is one asked for on behalf of a member who has gone.
+TEST_F(Gone, NothingIsOwedToAMemberWhoHasGone) {
+    Room();
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);
+    Rx(2, DIRECT_T_NOPE, Sent(DIRECT_T_HELLO).at(0).session);
+    Rx(2, DIRECT_T_HELLO, 0, 0, kCaps);  // too soon: we shall ask
+    ASSERT_EQ(Sent(DIRECT_T_NOPE).size(), 1u);
+    List({{1, 1}});
+    Run(DIRECT_HELLO_START_MS * 2);
+    EXPECT_TRUE(Sent(DIRECT_T_HELLO).empty());
 }
 
 // The first list says who is here, not that anybody is new.

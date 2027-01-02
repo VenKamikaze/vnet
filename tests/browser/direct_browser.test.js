@@ -550,7 +550,7 @@ const scenarios = {
     noErrors(t, a, b);
     await close(a, b);
     relay.child.kill('SIGTERM');
-    // New pages on the 0.7.0 relay: the question goes unanswered, three times.
+    // New pages on the 0.7.0 relay: the questions go unanswered, and stop.
     relay = await startStunRelay([], V070_RELAY_BIN);
     for (const backend of ['ws', 'wt']) {
       const before = await getJSON(relay.stats, '/stats');
@@ -559,10 +559,12 @@ const scenarios = {
       await Promise.all([a.direct(2), b.direct(1)]);
       await sleep(5000);
       s = await getJSON(relay.stats, '/stats');
-      check(s.malformed - before.malformed === 6, `${t} ${backend}: the 0.7.0 relay ignores the three queries of each (${s.malformed - before.malformed})`);
+      // (Three STUN_QUERY, and since 0.10.0 five MEMBERS_QUERY, as direct paths
+      // need the list of who is in the room.)
+      check(s.malformed - before.malformed === 16, `${t} ${backend}: the 0.7.0 relay ignores the eight queries of each (${s.malformed - before.malformed})`);
       await sleep(2500);
       const later = await getJSON(relay.stats, '/stats');
-      check(later.malformed === s.malformed, `${t} ${backend}: and there is no fourth`);
+      check(later.malformed === s.malformed, `${t} ${backend}: and there is no more`);
       check((await a.state()).peers[2].path === 'direct' && (await arrivals(a, 2, 1000)) > 15, `${t} ${backend}: the direct path is there and stays`);
       check(JSON.stringify(await iceOf(a)) === '[[]]', `${t} ${backend}: with the game's servers alone`);
       noErrors(`${t} ${backend}`, a, b);

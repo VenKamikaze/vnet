@@ -32,6 +32,7 @@ type wsConn struct {
 	lost     atomic.Bool // the connection failed for want of the client, not because it was closed
 
 	out       chan []byte
+	last      chan []byte  // expel: the frame that goes before anything else, and ends it
 	qbytes    atomic.Int64 // bytes in out
 	done      chan struct{}
 	closeOnce sync.Once
@@ -98,6 +99,25 @@ func (c *wsConn) enqueue(b []byte) {
 	}
 }
 
+// expel sends frame ahead of what is queued and closes the connection a moment
+// later: closed at once, the frame could be lost with it. It does not block.
+func (c *wsConn) expel(frame []byte) {
+	select {
+	case c.last <- frame:
+		go cutOff(c.hub, c.done, c.close)
+	default:
+	}
+}
+
+// writeLast writes the frame of expel and waits for the connection to end.
+func (c *wsConn) writeLast(b []byte) {
+	if err := c.write(websocket.BinaryMessage, b, c.hub.cfg.WSWriteTimeout); err != nil {
+		c.close()
+		return
+	}
+	<-c.done
+}
+
 // close ends the connection without blocking the caller: the close frame is
 // sent (and the socket closed) from a goroutine with a short deadline, so a
 // client that has stopped reading cannot stall whoever is closing (the
@@ -118,7 +138,16 @@ func (c *wsConn) writeLoop() {
 	ping := time.NewTicker(c.hub.cfg.PingInterval)
 	defer ping.Stop()
 	for {
+		select { // first, whatever else is ready
+		case b := <-c.last:
+			c.writeLast(b)
+			return
+		default:
+		}
 		select {
+		case b := <-c.last:
+			c.writeLast(b)
+			return
 		case b := <-c.out:
 			c.qbytes.Add(-int64(len(b)))
 			if err := c.write(websocket.BinaryMessage, b, c.hub.cfg.WSWriteTimeout); err != nil {
@@ -211,6 +240,8 @@ func (c *wsConn) handle(msg []byte, now time.Time, scratch *[]byte) bool {
 		h.stunQuery(s, len(msg), now)
 	case TypeMembersQuery:
 		h.membersQuery(s, msg[1:], len(msg), now)
+	case TypeHost:
+		h.hostFrame(s, msg[1:], len(msg), now)
 	default:
 		h.stats.malformed.Add(1)
 	}
@@ -244,7 +275,7 @@ func (h *Hub) connHandshake(c clientConn, msg []byte, now time.Time) bool {
 		send(encodeError(ErrBadVersion, nonce))
 		return true
 	}
-	req := hsReq{kind: msg[0], nonce: nonce, conn: c, ip: ipKey(c.clientIP())}
+	req := hsReq{kind: msg[0], nonce: nonce, conn: c, ip: ipKey(c.clientIP()), addr: c.clientIP()}
 	if msg[0] == TypeJoin {
 		code, ok := normaliseCode(msg[createLen : createLen+CodeLen])
 		if !ok {
@@ -253,6 +284,8 @@ func (h *Hub) connHandshake(c clientConn, msg []byte, now time.Time) bool {
 			return true
 		}
 		req.code = code
+		req.pw = parsePassword(msg[joinLen:]) // (a vnet before 0.10.0 sends nothing here)
+		clear(msg[joinLen:])
 	}
 	if cur := c.getSession(); cur != nil && cur.nonce != nonce {
 		send(encodeError(ErrAlreadyInRoom, nonce))
@@ -380,13 +413,17 @@ func (s *Server) originAllowed(r *http.Request) bool {
 
 func (s *Server) clientIP(r *http.Request) netip.Addr {
 	if s.cfg.TrustForwardedFor {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
 			// The rightmost entry is the one our own proxy appended; the
-			// ones before it were written by the client.
-			parts := strings.Split(xff, ",")
+			// ones before it were written by the client. A proxy may append
+			// it as a header line of its own, and with the port.
+			parts := strings.Split(lines[len(lines)-1], ",")
 			last := strings.TrimSpace(parts[len(parts)-1])
 			if a, err := netip.ParseAddr(last); err == nil {
 				return a.Unmap()
+			}
+			if a, err := netip.ParseAddrPort(last); err == nil {
+				return a.Addr().Unmap()
 			}
 		}
 	}
@@ -420,6 +457,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 		accepted: h.now(),
 		out:      make(chan []byte, h.cfg.WSSendQueue),
 		done:     make(chan struct{}),
+		last:     make(chan []byte, 1),
 	}
 	c.pendingHeld.Store(true)
 	if err == nil {

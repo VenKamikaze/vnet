@@ -1475,6 +1475,12 @@ func FuzzHandleUDP(f *testing.F) {
 	f.Add(append([]byte{TypeRoomLink}, make([]byte, 40)...))
 	f.Add(append([]byte{TypeStunQuery}, make([]byte, 16)...))
 	f.Add(append([]byte{TypeMembersQuery}, make([]byte, 18)...))
+	f.Add(append([]byte{TypeHost}, make([]byte, 18)...))
+	f.Add([]byte{TypeHost, 0, 1, hostRemove, 2, 0, 2, hostRemoveAndBan})
+	f.Add([]byte{TypeHost, 0, 1, hostClose})
+	f.Add([]byte{TypeHost, 0, 1, hostLock, 1})
+	f.Add([]byte{TypeHost, 0, 1, hostPassword, 2, 'p', 'w'})
+	f.Add(joinFrame(3, "ABCDEF", "pw", true))
 	f.Fuzz(func(t *testing.T, p []byte) {
 		th := newTestHub(t, func(c *Config) {
 			c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9
@@ -1484,6 +1490,21 @@ func FuzzHandleUDP(f *testing.F) {
 		host := th.mustCreate(ap("192.0.2.1", 1), 1)
 		guest := th.mustJoin(ap("192.0.2.2", 1), 2, host.room.code)
 		th.drain()
+		// A JOIN is also tried on a room that has a password: as it stands,
+		// with the room's code put in.
+		if len(p) >= joinLen && p[0] == TypeJoin {
+			shut := th.mustCreate(ap("192.0.2.9", 1), 9)
+			th.feed(shut.addr, shut.udpFrame(TypeHost, hostBody(1, hostPassword, 2, 'p', 'w')))
+			q := append([]byte(nil), p...)
+			copy(q[createLen:], shut.room.code)
+			th.drain()
+			th.hsFeed(ap("203.0.113.6", 6), q)
+			for _, s := range th.drain() {
+				if s.b[0] == TypeRoom && (len(p) < joinLen+CookieLen+3 || string(p[joinLen+CookieLen:joinLen+CookieLen+3]) != "\x02pw") {
+					t.Fatalf("let in without the password: % x", p)
+				}
+			}
+		}
 		// The room list's frames are also tried with the host's token, after
 		// a LISTING that announces both parts.
 		if len(p) > 0 && isListingFrame(p[0]) {
@@ -1492,6 +1513,18 @@ func FuzzHandleUDP(f *testing.F) {
 			th.page("/rooms")
 			th.listed("")
 			th.drain()
+		}
+		// The host's controls, with the host's token and with a member's.
+		if len(p) > 0 && p[0] == TypeHost {
+			for _, c := range []*vclient{guest, host} {
+				th.feed(c.addr, c.udpFrame(p[0], p[1:]))
+				th.h.Sweep()
+				for _, s := range th.drain() {
+					if s.to != host.addr && s.to != guest.addr {
+						t.Fatalf("HOST drew a frame to %v", s.to)
+					}
+				}
+			}
 		}
 		// And the query with a member's token.
 		if len(p) > 0 && p[0] == TypeMembersQuery {
@@ -1654,6 +1687,22 @@ func TestForwardedForUsesTheEntryOurProxyAdded(t *testing.T) {
 	r.Header.Set("X-Forwarded-For", "garbage")
 	if got := srv.clientIP(r); got != netip.MustParseAddr("127.0.0.1") {
 		t.Fatalf("unparsable header: %v", got)
+	}
+	// A proxy may add a line of its own after the client's.
+	r.Header.Set("X-Forwarded-For", "6.6.6.6")
+	r.Header.Add("X-Forwarded-For", "7.7.7.7, 198.51.100.4")
+	if got := srv.clientIP(r); got != netip.MustParseAddr("198.51.100.4") {
+		t.Fatalf("two header lines: %v", got)
+	}
+	// And write the port beside the address.
+	for entry, want := range map[string]string{
+		"192.0.2.66:4711": "192.0.2.66", "[2001:db8::1]:4711": "2001:db8::1",
+		"[::ffff:192.0.2.66]:1": "192.0.2.66", "192.0.2.66:x": "127.0.0.1",
+	} {
+		r.Header.Set("X-Forwarded-For", "6.6.6.6, "+entry)
+		if got := srv.clientIP(r); got != netip.MustParseAddr(want) {
+			t.Errorf("%s: %v", entry, got)
+		}
 	}
 	srv2, _ := New(Config{})
 	r.Header.Set("X-Forwarded-For", "6.6.6.6")

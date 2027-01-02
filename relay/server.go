@@ -33,6 +33,7 @@ type Server struct {
 	once     sync.Once
 
 	roomsWriteTimeout time.Duration // for one answer of the room list
+	ban               *banFile      // nil without Config.BanFile
 }
 
 // New validates cfg and returns a server that is not yet listening.
@@ -43,6 +44,13 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, hub: newHub(cfg), stop: make(chan struct{}),
 		roomsWriteTimeout: roomsWriteTimeout}
+	if cfg.BanFile != "" {
+		b, l, err := loadBanFile(cfg.BanFile)
+		if err != nil {
+			return nil, err
+		}
+		s.ban, s.hub.banned = b, l
+	}
 	return s, nil
 }
 
@@ -125,8 +133,14 @@ func (s *Server) StatsHandler() http.Handler {
 	return mux
 }
 
-// Run sweeps once a second until ctx is cancelled, then closes the server.
+// Run sweeps once a second until ctx is cancelled, then closes the server. It
+// also watches the ban file.
 func (s *Server) Run(ctx context.Context) {
+	if s.ban != nil {
+		// A goroutine of its own, as a read may hang with its file system:
+		// neither the sweep nor Close waits for it.
+		go s.watchBanFile()
+	}
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -144,7 +158,23 @@ func (s *Server) Run(ctx context.Context) {
 
 func (s *Server) sweep() {
 	defer s.hub.recoverPanic("sweep")
-	s.hub.Sweep()
+	s.Sweep()
+}
+
+func (s *Server) watchBanFile() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-t.C:
+			func() {
+				defer s.hub.recoverPanic("ban file")
+				s.lookAtBanFile()
+			}()
+		}
+	}
 }
 
 // Close stops the UDP reader and closes every WebSocket.

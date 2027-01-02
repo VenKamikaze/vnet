@@ -15,6 +15,8 @@
 # test runs the relay and the direct_probe page of 0.7.0 against the new ones,
 # tests/browser/peer_info_browser.test.js (round trips and reasons) runs the
 # direct_probe pages of v0.6.0 and 0.8.0 against new ones,
+# tests/browser/host_browser.test.js (the host removes, bans and closes), which
+# also runs the pages of 0.9.0 in such a room,
 # and tests/browser/members_browser.test.js (join and leave notices), which also
 # runs the relays and clients of v0.5.0, v0.6.0, 0.7.0 and 0.8.0 against the new
 # ones, and the pages of v0.6.0 and 0.8.0.
@@ -86,6 +88,15 @@ old_build v0.7.0 "$v070"
 v080=df48f22a56195c530a2060f980ebeaeaab60e77b
 echo "== relay and native relay_peer of 0.8.0"
 old_build v0.8.0 "$v080"
+# 0.9.0 as released has the fix for ways of leaving it does not know: this is
+# that commit. Make it v0.9.0 once there is one.
+v090=d86e97cdd97b09b17bc0cba8f460a4b8e0b3b64e
+echo "== relay and native relay_peer of 0.9.0"
+old_build v0.9.0 "$v090"
+echo "== wasm relay_peer of 0.9.0"
+emcmake cmake -S "$out/old-v0.9.0/src" -B "$out/old-v0.9.0/wasm" -DCMAKE_BUILD_TYPE=Release \
+    -DVNET_BUILD_TESTS=OFF -DVNET_BUILD_RELAY=OFF -DVNET_INSTALL=OFF >/dev/null
+cmake --build "$out/old-v0.9.0/wasm" --target relay_peer -j 4
 echo "== native direct_probe with vnet 0.5.0"
 "${CC:-cc}" -std=c11 -O2 -I "$out/old-v0.5.0/src/include" "$root/examples/direct_probe.c" \
     "$out/old-v0.5.0/build/libvnet.a" -o "$out/old-v0.5.0/direct_probe"
@@ -142,6 +153,12 @@ rooms chromium
 
 echo "== Chromium: join and leave notices"
 members chromium
+hosts() {  # hosts BROWSER
+    node "$root/tests/browser/host_browser.test.js" --browser "$1" --firefox-bin "$firefox" \
+        --relay-bin "$out/vnet-relay" --web-dir "$out/wasm" --old "v0.9.0=$out/old-v0.9.0" "${@:2}"
+}
+echo "== Chromium: the host's controls"
+hosts chromium "${@:2}"
 
 info() {  # info FIRST[,SECOND]
     node "$root/tests/browser/peer_info_browser.test.js" --browsers "$1" --firefox-bin "$firefox" \
@@ -176,6 +193,8 @@ echo "== Firefox: the room list"
 rooms firefox
 echo "== Firefox: join and leave notices"
 members firefox
+echo "== Firefox: the host's controls"
+hosts firefox "${@:2}"
 echo "== Firefox: connection details"
 info firefox
 echo "== Firefox and Chromium: connection details"

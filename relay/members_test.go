@@ -53,7 +53,7 @@ func entries(es []entry) string {
 		if e.how == memberHere {
 			here = append(here, s)
 		} else {
-			gone = append(gone, s+":"+[]string{"", "bye", "closed", "timeout"}[e.how])
+			gone = append(gone, s+":"+[]string{"", "bye", "closed", "timeout", "removed"}[e.how])
 		}
 	}
 	s := strings.Join(here, " ")

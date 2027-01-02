@@ -46,6 +46,7 @@ static int check(uint8_t self, const uint8_t *p, size_t n) {
 
 int vnet__members_frame(vnet_members_state *ms, uint8_t self, const uint8_t *p, size_t n) {
     if (!ms->on || !check(self, p, n)) return 0;
+    memset(ms->removed_now, 0, sizeof ms->removed_now);
     uint16_t rev = get16(p + 1);
     // An older list (16-bit serial numbers) was overtaken on the way. But one
     // also looks older when more than 32768 have passed us by, and then it is
@@ -67,9 +68,19 @@ int vnet__members_frame(vnet_members_state *ms, uint8_t self, const uint8_t *p, 
     ms->quiet = 0;
     memset(ms->here, 0, sizeof ms->here);
     ms->ngone = 0;
+    uint8_t named[256] = {0};  // removed, in this list
     for (const uint8_t *e = p + RELAY_MEMBERS_HDR; e < p + n; e += RELAY_MEMBER_ENTRY_LEN) {
         if (e[1] == 0) ms->here[e[0]] = get16(e + 2);
         else memcpy(ms->gone + RELAY_MEMBER_ENTRY_LEN * ms->ngone++, e, RELAY_MEMBER_ENTRY_LEN);
+        // Departures come newest first: one address can be named twice, and only
+        // the newer one says anything new.
+        if (e[1] == VNET_LEFT_REMOVED && !named[e[0]]) {
+            named[e[0]] = 1;
+            if (ms->removed_id[e[0]] != get16(e + 2)) {
+                ms->removed_id[e[0]] = get16(e + 2);
+                ms->removed_now[e[0]] = 1;
+            }
+        }
     }
     if (first) memcpy(ms->first, ms->here, sizeof ms->first);
     return 1;
@@ -90,7 +101,7 @@ static void member(vnet_member *m, uint8_t octet, uint16_t id) {
 }
 
 int vnet__members_list(const vnet_members_state *ms, vnet_member *out, int cap) {
-    if (!ms->on) return VNET_ENOTSUP;
+    if (!ms->api) return VNET_ENOTSUP;
     if (!ms->rev) return ms->quiet ? VNET_ENOTSUP : VNET_EAGAIN;
     int n = 0;
     for (int o = 1; o < 256; o++) {
@@ -106,7 +117,7 @@ int vnet__members_list(const vnet_members_state *ms, vnet_member *out, int cap) 
 // than are there. Nothing is queued, so nothing can overflow: a game that looks
 // late hears only where things stand.
 int vnet__members_event(vnet_members_state *ms, vnet_member_event *out) {
-    if (!ms->on || !ms->rev) return 0;
+    if (!ms->api || !ms->rev) return 0;
     for (int o = 1; o < 256; o++) {
         uint16_t told = ms->told[o];
         if (!told || told == ms->here[o]) continue;
@@ -117,7 +128,7 @@ int vnet__members_event(vnet_members_state *ms, vnet_member_event *out) {
         for (int i = 0; i < ms->ngone; i++) {
             const uint8_t *e = ms->gone + RELAY_MEMBER_ENTRY_LEN * i;
             if (e[0] == o && get16(e + 2) == told) {
-                if (e[1] <= VNET_LEFT_TIMED_OUT) out->why = e[1];
+                if (e[1] <= VNET_LEFT_REMOVED) out->why = e[1];
                 break;
             }
         }

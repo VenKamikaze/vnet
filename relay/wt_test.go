@@ -909,6 +909,9 @@ func FuzzHandleWT(f *testing.F) {
 	f.Add(append([]byte{0}, create...))
 	f.Add(append(append([]byte{1, 9, TypeData, 10, 0, 0, 1, 0, 1, 0, 1}, create...), ctlFrame([]byte{TypeKeepalive})...))
 	f.Add(append([]byte{0}, ctlFrame([]byte{TypeLeave})...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeHost, 0, 1, hostPassword, 2, 'p', 'w'})...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeHost, 0, 1, hostLock, 1})...))
+	f.Add(append([]byte{0}, ctlFrame(joinFrame(2, "ABCDEF", "pw", false))...))
 	f.Add([]byte{0, 0, 0})
 	f.Add([]byte{2, 3, TypeCreate, 1, 2, 4, TypeKeepalive, 0, 0, 0xff, 0xff, 1})
 	f.Add(append(append([]byte{0}, create...), ctlFrame(handshakeFrame(2, "ZZZZZZ", 0))...))
@@ -917,6 +920,8 @@ func FuzzHandleWT(f *testing.F) {
 	f.Add(append(append([]byte{0}, create...), ctlFrame(append([]byte{TypeRoomLink}, partBody(1, "https://a.example/{code}")...))...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeStunQuery})...))
 	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeMembersQuery, 0, 0})...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeHost, 0, 1, hostRemove, 2, 0, 2, hostRemoveAndBan})...))
+	f.Add(append(append([]byte{0}, create...), ctlFrame([]byte{TypeHost, 0, 1, hostClose})...))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		if len(in) == 0 {
 			return
@@ -964,6 +969,10 @@ func FuzzHandleWT(f *testing.F) {
 					}
 				case TypeMembers:
 					parseMembers(t, b[2:])
+				case TypeHostAck:
+					if len(b)-2 != 4 {
+						t.Fatalf("HOST_ACK of %d bytes", len(b)-2)
+					}
 				case TypeListingAck:
 					if len(b)-2 != listingAckLen {
 						t.Fatalf("LISTING_ACK of %d bytes", len(b)-2)

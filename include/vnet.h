@@ -82,7 +82,7 @@ extern "C" {
 #endif
 
 #define VNET_VERSION_MAJOR 0
-#define VNET_VERSION_MINOR 9
+#define VNET_VERSION_MINOR 10
 #define VNET_VERSION_PATCH 0
 
 /* The version of the library that is linked in, e.g. "0.4.0": for logs and bug
@@ -135,6 +135,13 @@ const char *vnet_version(void);
 #define VNET_ECLOSED     (-18)  /* the session ended: the relay dropped us
                                    (timeout, room closed, restart) */
 #define VNET_ECONNREFUSED (-19) /* the relay could not be reached */
+/* Since 0.10.0, on a relay of 0.10.0 or newer (see "The host's controls"). */
+#define VNET_ELOCKED      (-20) /* the host has locked the room */
+#define VNET_EPASSWORD    (-21) /* the room has a password, and this is not it:
+                                   ask for it, and make a new context. After ten
+                                   wrong ones: VNET_ELIMIT for a while */
+#define VNET_EREMOVED     (-22) /* the host has removed this player */
+#define VNET_EBANNED      (-23) /* this address is banned, by the room's host or the relay's operator */
 
 /* Human-readable text for a VNET_* code (never NULL; static storage). */
 const char *vnet_strerror(int err);
@@ -580,6 +587,13 @@ typedef struct vnet_config {
                                      to each player, for vnet_get_peer_info();
                                      0 (the default) = send nothing for it.
                                      Ignored by other backends */
+
+    /* Added in 0.10.0 (again at the end). */
+    const char *password;         /* relay backends. Making a room: its password
+                                     (see vnet_set_password). Joining: what the
+                                     player typed. 1 to 24 bytes (UTF-8 is bytes);
+                                     NULL or "" = none; longer is VNET_EINVAL.
+                                     Copied. Ignored by other backends */
 } vnet_config;
 
 /* Set `cfg` to defaults (equivalent to zeroing it). */
@@ -991,6 +1005,7 @@ void vnet_get_stats(const vnet *v, vnet_stats *out);
 #define VNET_LEFT_CLOSED    2 /* its connection closed: a closed or crashed page */
 #define VNET_LEFT_TIMED_OUT 3 /* the relay gave it up: it heard nothing from it, or
                                  it stopped taking what was sent to it */
+#define VNET_LEFT_REMOVED   4 /* the host removed it, or closed the room */
 
 typedef struct vnet_member {
     vnet_addr addr;           /* 10.0.0.N, port 0 */
@@ -1033,6 +1048,122 @@ int vnet_members(vnet *v, vnet_member *out, int cap);
  * not reported.
  */
 int vnet_next_member_event(vnet *v, vnet_member_event *out);
+
+/* ------------------------------------------------------------------ */
+/* The host's controls                                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The player who made the room, 10.0.0.1, decides who is in it (see "The host's
+ * controls" in doco/integration.md). Nobody else can, also not once the creator
+ * has gone. They need a relay of 0.10.0 or newer. The host is never given an
+ * address: it names a member, and the relay knows where that one comes from.
+ *
+ * The calls below only queue what is asked: it goes out from vnet_poll(), one at
+ * a time and in the order of the calls, and vnet_next_host_result() says what
+ * became of it (what is still unanswered when the context fails has no result).
+ * Each returns 0 when it has been taken, or:
+ *   VNET_EINVAL    v is NULL, or a bad argument
+ *   VNET_ENOTSUP   not a relay backend, or this context joined the room
+ *   VNET_ENOTCONN  not in a room: still connecting, or the session has failed
+ *   VNET_EAGAIN    16 wait already, or their results have not been collected
+ */
+
+/*
+ * Take `who` out of the room, as vnet_members() or a notice gave it (so the host
+ * wants vnet_config.members). A removed player may come back. With `ban` the
+ * address it comes from is refused as long as the room lasts. VNET_EINVAL also
+ * for a NULL `who`, one that is no member address, and for removing oneself.
+ * Somebody who has gone by then is "done", and nobody else is touched: not the
+ * next player at that address. With `ban`, the one that has gone is banned all
+ * the same if it is among the latest eight to leave; longer gone it is
+ * VNET_HOST_BAN_GONE.
+ *
+ * The removed player's context is FAILED with VNET_EREMOVED. The others are
+ * told it left with VNET_LEFT_REMOVED, and vnet closes any direct path to it.
+ */
+int vnet_remove_member(vnet *v, const vnet_member *who, int ban);
+/* Lift every ban of the room. */
+int vnet_clear_bans(vnet *v);
+/*
+ * Remove everybody else (their contexts are FAILED with VNET_ECLOSED), refuse
+ * new joiners (VNET_ELOCKED) and take the room off the relay's page. The host
+ * stays in the room; vnet_destroy() leaves and so ends it. Only the latest
+ * eight departures carry a reason: in a fuller room the host's notices for the
+ * rest say VNET_LEFT_UNKNOWN. vnet_status() still says of a listing what it
+ * said before: the relay just no longer shows it.
+ */
+int vnet_close_room(vnet *v);
+
+/*
+ * Let nobody new in (`locked` not 0: they get VNET_ELOCKED), or open the room
+ * again. Who is in stays in. Who loses the connection is out too, so a game that
+ * locks at the start should offer the host to unlock. The relay's page says that
+ * the room is locked and gives no link. After vnet_close_room() an unlock is
+ * VNET_HOST_REFUSED: a closed room stays closed.
+ */
+int vnet_lock_room(vnet *v, int locked);
+/*
+ * Ask every new joiner for `password` (VNET_EPASSWORD without it or with another
+ * one), or for none any more (NULL or ""). Nobody who is in is put out, and a
+ * removed player that was not banned needs the new one to come back. 1 to 24
+ * bytes, else VNET_EINVAL.
+ *
+ * It is no secret from the network: it goes to the relay as the room code does,
+ * readable on the way over UDP and ws://. Tell players not to use one that they
+ * use elsewhere.
+ *
+ * A PRIVATE ROOM: give vnet_config.password when making it, and show the code
+ * only when the result of that (what = VNET_HOST_PASSWORD, the first one) is
+ * VNET_HOST_DONE. The room exists, open, from the moment it is made, and on a
+ * relay older than 0.10.0 it stays open (VNET_HOST_UNSUPPORTED). The room is
+ * not put on the relay's page before it has its password: until then
+ * vnet_status() says VNET_LISTING_PENDING of a listing, and
+ * VNET_LISTING_UNSUPPORTED once the password has failed.
+ */
+int vnet_set_password(vnet *v, const char *password);
+
+/* vnet_host_result.what */
+#define VNET_HOST_REMOVE   1
+#define VNET_HOST_LOCK     2
+#define VNET_HOST_PASSWORD 3
+#define VNET_HOST_CLEAR    4
+#define VNET_HOST_CLOSE    5
+
+/* vnet_host_result.result */
+#define VNET_HOST_DONE        0
+#define VNET_HOST_BAN_SHARED  1 /* removed and banned; others in the room have the
+                                   same address and cannot come back if they drop
+                                   out */
+#define VNET_HOST_BAN_OWN     2 /* removed, not banned: it is the host's own
+                                   address */
+#define VNET_HOST_BAN_FULL    3 /* removed, not banned: 64 addresses already */
+#define VNET_HOST_UNSUPPORTED 4 /* no answer to five tries. A relay older than
+                                   0.10.0 gives none, and has done nothing. A
+                                   connection that stalls for five seconds
+                                   looks the same, and then it may have been
+                                   done: an answer that still comes before
+                                   this result is collected replaces it. A
+                                   relay that has answered before is asked
+                                   until it does */
+#define VNET_HOST_REFUSED     5 /* the relay would not */
+#define VNET_HOST_BAN_GONE    6 /* asked to ban somebody who had left longer ago
+                                   than the relay remembers (the latest eight to
+                                   leave): not banned */
+
+typedef struct vnet_host_result {
+    int what;              /* VNET_HOST_REMOVE ... */
+    int result;            /* VNET_HOST_DONE ... */
+    vnet_member member;    /* REMOVE: who; else all zeros */
+} vnet_host_result;
+
+/*
+ * The next result, in the order of the calls: returns 1 and fills `out`, or 0
+ * (also for a NULL argument). Drain it each frame after vnet_poll(). Once a
+ * relay has turned out not to know these, every later call has UNSUPPORTED as
+ * its result at once.
+ */
+int vnet_next_host_result(vnet *v, vnet_host_result *out);
 
 /* ------------------------------------------------------------------ */
 /* Loopback network                                                    */

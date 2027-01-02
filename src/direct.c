@@ -121,8 +121,14 @@ typedef struct path {
     uint64_t answer_from;    // the last answer to it, plus DIRECT_ANSWER_MS
     uint64_t last_traffic;   // the last game datagram to or from the peer (has_traffic)
 
-    uint8_t why;     // VNET_WHY_*: how the latest attempt or path ended
-    uint8_t former;  // what there is here was with a member who has gone (until the next attempt)
+    uint8_t why;  // VNET_WHY_*: how the latest attempt or path ended
+    // The latest list says that nobody is at the address (vnet__direct_gone). What
+    // there is, or is begun while it says so, may be with a newcomer that the
+    // next list names, and is closed if none does in DIRECT_LATE_LIST_MS. So
+    // this is not reset with the connection: one who leaves, or is removed, can
+    // have sent us a whole attempt just before, which we look at after the list
+    // (the relay's frames go first), and as a modified client it needs no answer.
+    uint8_t orphan;
 
     // The round trip.
     uint8_t echo_out;  // an echo is out and may still be answered
@@ -330,6 +336,26 @@ static void start_down(vnet_direct *d, uint8_t octet, path *p, uint32_t session,
     send_down(d, octet, p, now);
 }
 
+// Close what there is to a member that has gone, a path or an attempt. `tell`
+// the address to start again: what was closed may be a newcomer's.
+static void close_gone(vnet_direct *d, uint8_t octet, path *p, int tell, int removed, int occupied, uint64_t now) {
+    if (p->state == D_DIRECT) d->v->stats.direct_down++;
+    uint32_t session = p->session;
+    uint16_t seq = p->next_seq;
+    teardown(d, p);
+    // (The member that has gone cannot be told: the relay takes nothing to it.)
+    if (tell) start_down(d, octet, p, session, seq, now);
+    p->has_traffic = 0;  // (what was sent to the one that has gone is no reason to ask)
+    vnet__logf(d->v, VNET_LOG_INFO, "10.0.0.%u %s: closing the direct path", (unsigned)octet,
+               removed ? "was removed from the room" : "has left the room");
+    // With somebody else there, ask afresh as soon as there is traffic; with
+    // nobody, not for a while.
+    p->state = occupied ? D_RELAY : D_FAILED;
+    p->retry_at = now + DIRECT_HELLO_START_MS;
+    p->why = VNET_WHY_NONE;
+    p->fails = 0;
+}
+
 // The reason for an attempt that ran its course, or whose connection failed.
 static uint8_t verdict(const path *p, uint64_t now) {
     const attempt *a = p->att;
@@ -397,7 +423,6 @@ static int start_attempt(vnet_direct *d, uint8_t octet, path *p, uint32_t sessio
     if (!att) return -1;
     p->att = att;
     p->state = D_PROBING;
-    if (p->former) p->former = p->fails = 0;
     d->probing++;
     p->owed = 0;
     p->session = session;
@@ -1093,6 +1118,8 @@ void vnet__direct_poll(vnet_direct *d, uint64_t now) {
             if (p->down_sends >= DIRECT_MAX_SENDS) p->down_session = 0;
             else send_down(d, octet, p, now);
         }
+        // (Lists are taken before this: one that is late has had its say.)
+        if (p->orphan && (p->state == D_PROBING || p->state == D_DIRECT) && now > p->started + DIRECT_LATE_LIST_MS) close_gone(d, octet, p, 1, 0, 0, now);
         if (p->state == D_PROBING) {
             if (gap > 1000 && p->started + gap <= now) p->deadline += gap - 1000;
             probing_timers(d, octet, p, now);
@@ -1226,16 +1253,14 @@ int vnet__direct_path(const vnet_direct *d, uint8_t octet) {
 void vnet__direct_info(const vnet_direct *d, uint8_t octet, uint64_t now, vnet_peer_info *out) {
     if (!is_peer(d, octet)) return;
     const path *p = &d->paths[octet];
-    // A channel that was made with a former member measures that one, if anything.
-    if (p->rtt_known && now - p->rtt_at <= DIRECT_RTT_STALE_MS && !(p->former && on_channel(p)))
+    if (p->rtt_known && now - p->rtt_at <= DIRECT_RTT_STALE_MS)
         out->rtt_ms = (int)((p->rtt16 + 8) / 16);
     // Attempts that failed in a row: none to speak of with a path.
-    if (!p->former && p->state != D_DIRECT) out->attempts = p->fails;
+    if (p->state != D_DIRECT) out->attempts = p->fails;
     if (on_channel(p)) return;
     // What is so of us comes before anything found out about them.
     if (!d->on) out->why = VNET_WHY_OFF_HERE;
     else if (!d->ops) out->why = VNET_WHY_NO_WEBRTC_HERE;
-    else if (p->former) return;  // what there is says nothing of the member now at this address
     else if (p->state == D_DIRECT) out->why = VNET_WHY_LOST;  // silent: on the relay meanwhile
     else out->why = p->why;
 }
@@ -1249,11 +1274,25 @@ void vnet__direct_forget(vnet_direct *d, uint8_t octet) {
     p->retry_at = p->started ? p->started + DIRECT_HELLO_START_MS : 0;
     // Who refused has gone: ask again.
     if (p->state == D_REFUSED) p->state = D_FAILED;
-    // A HELLO still unanswered is for whoever has the address, and what was
-    // agreed just now may be the new member's (DIRECT_LATE_LIST_MS).
-    p->former = (p->state == D_PROBING || p->state == D_DIRECT) && p->agreed &&
-                d->last_poll > p->started + DIRECT_LATE_LIST_MS;  // (it may have begun in this poll)
     forget_rtt(p);
+}
+
+int vnet__direct_wants_list(const vnet_direct *d) { return our_caps(d) != 0; }
+
+void vnet__direct_gone(vnet_direct *d, uint8_t octet, int removed, int occupied, uint64_t now) {
+    if (!is_peer(d, octet)) return;
+    path *p = &d->paths[octet];
+    p->orphan = !occupied;
+    if (p->state == D_PROBING || p->state == D_DIRECT) {
+        // What was begun just now may be with the new member: the list can come
+        // after its first messages (DIRECT_LATE_LIST_MS). The list is looked at
+        // before vnet__direct_poll(), hence the poll before.
+        int young = d->last_poll <= p->started + DIRECT_LATE_LIST_MS;
+        if (young && !removed) return;  // (with nobody there, until it is not: orphan)
+        close_gone(d, octet, p, young && occupied, removed, occupied, now);
+    }
+    p->owed = 0;
+    p->hello_start_ok = 0;
 }
 
 // -------------------------------------------------- the relay's STUN servers

@@ -15,6 +15,11 @@
 #   docker run --rm -p 7777:7777/udp -p 8080:8080 -p 4433:4433/udp \
 #       -v /etc/letsencrypt/live/relay.example.org:/certs:ro vnet-relay \
 #       -wt :4433 -wt-cert /certs/fullchain.pem -wt-key /certs/privkey.pem
+#
+# A ban list (-ban-file, see relay/README.md) is read again when it changes:
+# mount its directory, as a mounted single file does not follow a rename:
+#   docker run ... -v /etc/vnet-relay:/etc/vnet-relay:ro vnet-relay \
+#       -ban-file /etc/vnet-relay/banned
 
 FROM golang:1.24-alpine AS build
 WORKDIR /src
