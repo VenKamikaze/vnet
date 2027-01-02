@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** part 1 built and reviewed, the findings fixed, second review under way (approved 2 Jan 2027). Merging waits for the user's go-ahead.
+- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 being built (approved 2 Jan 2027). Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -113,9 +113,9 @@ A room made with a password is not announced before the password is in force: th
 A removed player with a modified client could go on sending straight to everybody it has a direct path with. So **vnet closes its direct path to a removed member at once**, whatever state it is in.
 
 - That needs the list. A context with direct paths on asks for it for its own use, also with `vnet_config.members` off; `vnet_members()` then still says `VNET_ENOTSUP`.
-- A path to a member who has gone in another way, with the id changed or nobody at the address, is closed too, unless it is so young that it can be the new member's (`DIRECT_LATE_LIST_MS`). A young one with nobody at the address is closed once it is older than that, unless a list has named somebody there by then: no other list may ever come. That ends the case "A player who has left can linger" in `integration.md`; correct the text.
+- A path to a member who has gone in another way, with the id changed or nobody at the address, is closed too, unless it is so young that it can be the new member's (`DIRECT_LATE_LIST_MS`). A young one with nobody at the address is closed once it is older than that, unless a list has named somebody there by then: no other list may ever come. The same goes for one that begins while the list shows nobody there. That ends the case "A player who has left can linger" in `integration.md`; correct the text.
 - For a **removed** member the age does not count. At worst a new member's first attempt is made once more.
-- It cannot come back: the signalling goes through the room.
+- It cannot come back: the signalling goes through the room. What the removed player sent just before can still be looked at after the list, and a modified client needs no answer to it: such a path lasts three seconds at most.
 
 ### 7. The operator's list
 
@@ -255,7 +255,7 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 
 **Review fixes** (2 Jan 2027). An independent review found the part ready after fixes. Each of these has a test that fails without it.
 
-- A modified client that left within three seconds of setting a direct path up kept it: such a path, with nobody at the address in the list, is now closed once it is three seconds old.
+- A modified client that left within three seconds of setting a direct path up kept it: such a path, with nobody at the address in the list, is now closed once it is three seconds old. The second review got round the first version of this, also as a removed player, with an attempt that the list overtakes: "nobody there" now holds for whatever begins later, too.
 - A list naming one address twice as removed closed the path of whoever had it at every later list.
 - Leaving ahead of a ban dodged it: the latest eight departures are now banned all the same, and an older one is answered with result 6, `VNET_HOST_BAN_GONE`.
 - A removed 0.9.0 player over UDP waited 15 s and "timed out": the reason is given for three seconds from its next frame on, then `NO_SESSION`. Checked with `relay_peer` built from `d86e97c`.

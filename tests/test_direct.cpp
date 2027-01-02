@@ -4877,30 +4877,52 @@ TEST_F(Gone, ANewcomerWhoseListIsLateKeepsItsPath) {
     EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
 }
 
-// An attempt begun since the list is another one: it needs the relay both ways,
-// so somebody is there.
-TEST_F(Gone, AnAttemptBegunAfterTheListIsLeftAlone) {
-    Start(3);
-    rev = 0;
-    List({{2, 2}, {3, 3}});
-    Up(2);
-    Left(VNET_LEFT_BYE, 2, {{3, 3}});
-    Rx(2, DIRECT_T_HELLO, 99, 0, kCaps);
-    ASSERT_EQ(Path(2), VNET_PATH_PROBING);
-    Run(DIRECT_LATE_LIST_MS + 100);
-    EXPECT_EQ(Path(2), VNET_PATH_PROBING);
+// One who leaves, or is removed, can have sent a whole attempt just before. The
+// list goes ahead of it here, and nothing we send has to reach them for it to
+// succeed (a modified client takes what it needs from the network).
+TEST_F(Gone, AnAttemptTheListOvertookIsClosedOnceItIsOldEnough) {
+    for (int how : {VNET_LEFT_BYE, VNET_LEFT_REMOVED}) {
+        for (bool before : {false, true}) {
+            SCOPED_TRACE(testing::Message() << how << before);
+            Room();
+            if (before) Up(2);  // or it is the first there is
+            Left(how);
+            Run(DIRECT_LATE_LIST_MS + 100);
+            for (int i = 0; i < 2; i++) {  // and so is the next one
+                Run(DIRECT_HELLO_START_MS);
+                Up(2);
+                int pc = rtc.created();
+                EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+                Run(DIRECT_LATE_LIST_MS + 100);
+                EXPECT_TRUE(rtc.pcs.at(pc).closed);
+                EXPECT_NE(Path(2), VNET_PATH_DIRECT);
+            }
+        }
+    }
 }
 
-// What is set up with an address after the list said it was empty goes at the
-// next list that still says so.
-TEST_F(Gone, ALaterListClosesWhatWasBegunAtAnEmptyAddress) {
+// The same is so of a newcomer whose first messages are ahead of the list, until
+// the list names it.
+TEST_F(Gone, AnAttemptOfANewcomerAheadOfItsListIsKept) {
     Room();
+    Left(VNET_LEFT_BYE);
+    Up(2);
+    int pc = rtc.created();
+    Run(1000);
+    List({{1, 1}, {2, 7}});
+    Run(DIRECT_LATE_LIST_MS * 2);
+    EXPECT_FALSE(rtc.pcs.at(pc).closed);
+    EXPECT_EQ(Path(2), VNET_PATH_DIRECT);
+}
+
+// An address at which no list ever had anybody is no other.
+TEST_F(Gone, NorDoesAnythingStayWithAnAddressThatNeverHadAnybody) {
+    Start(1);
+    rev = 0;
     List({{1, 1}});
     Up(2);
     int pc = rtc.created();
     Run(DIRECT_LATE_LIST_MS + 100);
-    EXPECT_FALSE(rtc.pcs.at(pc).closed);
-    List({{1, 1}});
     EXPECT_TRUE(rtc.pcs.at(pc).closed);
 }
 

@@ -330,7 +330,7 @@ TEST_F(Host, ALateAnswerAfterTheTriesWereGivenUp) {
             EXPECT_EQ(Take(Ack(1, 0)), V{});
             EXPECT_EQ(Results(v), "");
         } else {
-            Take(Ack(2, 0));  // nothing was sent under this number
+            Take(Ack(2, 3));  // nothing was sent under this number
             Take(Ack(1, 0));
             EXPECT_EQ(Results(v), "4:0 5:4") << "the one behind was never sent";
         }
