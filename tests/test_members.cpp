@@ -216,6 +216,19 @@ TEST_F(Members_, BeforeIsAboutTheFirstList) {
     EXPECT_EQ(Events(v), "+1#1b +3#4 +5#5");
 }
 
+// A newer relay may know other ways to go. The list counts all the same.
+TEST_F(Members_, AWayOfLeavingItDoesNotKnowIsUnknown) {
+    for (int how : {VNET_LEFT_TIMED_OUT + 1, 255}) {
+        SCOPED_TRACE(how);
+        Start();
+        Take(Members(1, {{1, 0, 1}, {2, 0, 2}, {3, 0, 3}}));
+        EXPECT_EQ(Events(v), "+1#1b +3#3b");
+        Take(Members(2, {{1, 0, 1}, {2, 0, 2}, {4, 0, 4}, {3, how, 3}}));
+        EXPECT_EQ(vnet_members(v, nullptr, 0), 3);
+        EXPECT_EQ(Events(v), "-3#3:0 +4#4");
+    }
+}
+
 TEST_F(Members_, MoreGoneThanTheListSays) {
     Start();
     std::vector<E> many{{2, 0, 2}};
@@ -328,8 +341,6 @@ TEST_F(Members_, AMalformedListChangesNothing) {
     add("octet 254", Members(7, {{2, 0, 2}, {254, 0, 1}}));
     add("octet 255 gone", Members(7, {{2, 0, 2}, {255, 1, 1}}));
     add("here twice", Members(7, {{2, 0, 2}, {3, 0, 3}, {3, 0, 4}}));
-    add("how 4", Members(7, {{2, 0, 2}, {3, 4, 3}}));
-    add("how 255", Members(7, {{2, 0, 2}, {3, 255, 3}}));
     add("id 0", Members(7, {{2, 0, 2}, {3, 0, 0}}));
     add("id 0 gone", Members(7, {{2, 0, 2}, {3, 1, 0}}));
     add("without this context", Members(7, {{1, 0, 1}, {3, 0, 3}}));

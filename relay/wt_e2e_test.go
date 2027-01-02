@@ -87,8 +87,32 @@ type wtC struct {
 	stop  context.CancelFunc
 }
 
+// dialLoopback is quic.DialAddrEarly from a socket of 127.0.0.1 itself. quic-go's
+// own is bound to every address, and macOS lets such a socket (IPv6 and IPv4 in
+// one) have a port that another has on 127.0.0.1 already: what the relay then
+// sends goes to that other one, and the client hears nothing.
+func dialLoopback(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+	ua, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return nil, err
+	}
+	tr := &quic.Transport{Conn: pc}
+	done := func() { _ = tr.Close(); _ = pc.Close() }
+	conn, err := tr.DialEarly(ctx, ua, tc, qc)
+	if err != nil {
+		done()
+		return nil, err
+	}
+	context.AfterFunc(conn.Context(), done)
+	return conn, nil
+}
+
 func dialWTRaw(t *testing.T, addr net.Addr, hash string, hdr http.Header) (*http.Response, *webtransport.Session, error) {
-	d := &webtransport.Dialer{TLSClientConfig: pinnedTLS(hash), QUICConfig: quicClientConfig()}
+	d := &webtransport.Dialer{TLSClientConfig: pinnedTLS(hash), QUICConfig: quicClientConfig(), DialAddr: dialLoopback}
 	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
 	defer cancel()
 	return d.Dial(ctx, "https://"+addr.String()+wtPath, hdr)
@@ -416,7 +440,7 @@ func TestWebTransportOriginAndPath(t *testing.T) {
 	}
 	_ = sess.CloseWithError(0, "")
 	// A wrong path is a 404, not a session.
-	d := &webtransport.Dialer{TLSClientConfig: pinnedTLS(e.certHash), QUICConfig: quicClientConfig()}
+	d := &webtransport.Dialer{TLSClientConfig: pinnedTLS(e.certHash), QUICConfig: quicClientConfig(), DialAddr: dialLoopback}
 	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
 	defer cancel()
 	rsp, _, err := d.Dial(ctx, "https://"+e.wt.String()+"/elsewhere", nil)
@@ -452,27 +476,12 @@ func quicOnly(t *testing.T, e *env) (*quic.Conn, error) {
 	tc.NextProtos = []string{http3.NextProtoH3}
 	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
 	defer cancel()
-	conn, err := quic.DialAddr(ctx, e.wt.String(), tc, quicClientConfig())
+	conn, err := dialLoopback(ctx, e.wt.String(), tc, quicClientConfig())
 	if err != nil {
 		return nil, err
 	}
 	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
 	return conn, nil
-}
-
-// refusalOver waits until nothing more comes from a client that was refused. Its
-// first flight is more than one packet, and each is refused by itself: one that
-// is still on its way when a slot becomes free takes the slot, until the
-// handshake times out.
-func refusalOver(t *testing.T, e *env) {
-	t.Helper()
-	n, since := e.srv.Stats().WTRefused, time.Now()
-	waitFor(t, "the end of a refusal", func() bool {
-		if now := e.srv.Stats().WTRefused; now != n {
-			n, since = now, time.Now()
-		}
-		return n >= 1 && time.Since(since) >= 100*time.Millisecond
-	})
 }
 
 // slotsHeld reports whether n WebTransport connections are there and hold a
@@ -510,7 +519,6 @@ func TestWebTransportConnectionsWithoutASessionAreCappedPerAddress(t *testing.T)
 		t.Fatalf("%d connections held", n)
 	}
 	// Closing one gives its slot back.
-	refusalOver(t, e)
 	_ = conns[0].CloseWithError(0, "")
 	waitFor(t, "the slot to be released", func() bool { return slotsHeld(e, 2) })
 	c, err := quicOnly(t, e)
@@ -547,13 +555,11 @@ func TestWebTransportSessionsArePerAddressCappedAndEnteringARoomFreesPendingSlot
 	if _, _, err := dialWTRaw(t, e.wt, e.certHash, nil); err == nil {
 		t.Fatal("a second pending session was admitted")
 	}
-	refusalOver(t, e)
 	first.create() // in a room: no longer pending
 	second := dialWT(t, e.wt, e.certHash)
 	if _, _, err := dialWTRaw(t, e.wt, e.certHash, nil); err == nil {
 		t.Fatal("the cap of 2 connections was exceeded")
 	}
-	refusalOver(t, e)
 	second.stop()
 	_ = second.sess.CloseWithError(0, "")
 	waitFor(t, "a slot to be given back", func() bool { return slotsHeld(e, 1) })
