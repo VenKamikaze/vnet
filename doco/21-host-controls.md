@@ -282,7 +282,7 @@ After them: 539 ctest cases with gcc and 538 (without the Go one) under ASan and
 
 - **A closed room is kept apart from a locked one.** Lock on it is done, unlock is refused (relay result 2, `VNET_HOST_REFUSED`), and it stays off the page.
 - **A repeated wrong password is recognised by the password itself,** not by the nonce: the last wrong one of each address is kept. That covers a repeated UDP request and also the try over WebSocket after WebTransport, which has a new nonce.
-- A room keeps count of wrong passwords for 256 addresses; with more, the one with the most tries left is forgotten.
+- A room keeps count of wrong passwords for 256 addresses; with more, the one with the most tries left is forgotten. That bounds the memory, at a price: **somebody with more than 256 addresses gets past "ten, then one every 10 s"** and is held only by the handshake limit (20 a second per address). Refusing newcomers instead would let them keep everybody out.
 - `vnet_status().listing` of a room whose password failed is `UNSUPPORTED`, not `PENDING` for ever. The listing goes out once a password operation is done after all (a late answer, or the game setting or removing one).
 - Only a password of `vnet_config` holds the listing back, not one set in a running room.
 - `vnet_config.password` is ignored by backends without rooms, as `members` is; its length is checked for relay backends.

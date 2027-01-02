@@ -138,7 +138,8 @@ const char *vnet_version(void);
 /* Since 0.10.0, on a relay of 0.10.0 or newer (see "The host's controls"). */
 #define VNET_ELOCKED      (-20) /* the host has locked the room */
 #define VNET_EPASSWORD    (-21) /* the room has a password, and this is not it:
-                                   ask for it, and make a new context */
+                                   ask for it, and make a new context. After ten
+                                   wrong ones: VNET_ELIMIT for a while */
 #define VNET_EREMOVED     (-22) /* the host has removed this player */
 #define VNET_EBANNED      (-23) /* this address is banned from the room */
 
