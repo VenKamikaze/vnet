@@ -137,7 +137,8 @@ const char *vnet_version(void);
 #define VNET_ECONNREFUSED (-19) /* the relay could not be reached */
 /* Since 0.10.0, on a relay of 0.10.0 or newer (see "The host's controls"). */
 #define VNET_ELOCKED      (-20) /* the host has locked the room */
-/* -21 is reserved for a room password */
+#define VNET_EPASSWORD    (-21) /* the room has a password, and this is not it:
+                                   ask for it, and make a new context */
 #define VNET_EREMOVED     (-22) /* the host has removed this player */
 #define VNET_EBANNED      (-23) /* this address is banned from the room */
 
@@ -585,6 +586,13 @@ typedef struct vnet_config {
                                      to each player, for vnet_get_peer_info();
                                      0 (the default) = send nothing for it.
                                      Ignored by other backends */
+
+    /* Added in 0.10.0 (again at the end). */
+    const char *password;         /* relay backends. Making a room: its password
+                                     (see vnet_set_password). Joining: what the
+                                     player typed. 1 to 24 bytes (UTF-8 is bytes);
+                                     NULL or "" = none; longer is VNET_EINVAL.
+                                     Copied. Ignored by other backends */
 } vnet_config;
 
 /* Set `cfg` to defaults (equivalent to zeroing it). */
@@ -1086,8 +1094,38 @@ int vnet_clear_bans(vnet *v);
  */
 int vnet_close_room(vnet *v);
 
-/* vnet_host_result.what. (2 and 3 are reserved.) */
+/*
+ * Let nobody new in (`locked` not 0: they get VNET_ELOCKED), or open the room
+ * again. Who is in stays in. Who loses the connection is out too, so a game that
+ * locks at the start should offer the host to unlock. The relay's page says that
+ * the room is locked and gives no link. After vnet_close_room() an unlock is
+ * VNET_HOST_REFUSED: a closed room stays closed.
+ */
+int vnet_lock_room(vnet *v, int locked);
+/*
+ * Ask every new joiner for `password` (VNET_EPASSWORD without it or with another
+ * one), or for none any more (NULL or ""). Nobody who is in is put out, and a
+ * removed player that was not banned needs the new one to come back. 1 to 24
+ * bytes, else VNET_EINVAL.
+ *
+ * It is no secret from the network: it goes to the relay as the room code does,
+ * readable on the way over UDP and ws://. Tell players not to use one that they
+ * use elsewhere.
+ *
+ * A PRIVATE ROOM: give vnet_config.password when making it, and show the code
+ * only when the result of that (what = VNET_HOST_PASSWORD, the first one) is
+ * VNET_HOST_DONE. The room exists, open, from the moment it is made, and on a
+ * relay older than 0.10.0 it stays open (VNET_HOST_UNSUPPORTED). The room is
+ * not put on the relay's page before it has its password: until then
+ * vnet_status() says VNET_LISTING_PENDING of a listing, and
+ * VNET_LISTING_UNSUPPORTED once the password has failed.
+ */
+int vnet_set_password(vnet *v, const char *password);
+
+/* vnet_host_result.what */
 #define VNET_HOST_REMOVE   1
+#define VNET_HOST_LOCK     2
+#define VNET_HOST_PASSWORD 3
 #define VNET_HOST_CLEAR    4
 #define VNET_HOST_CLOSE    5
 

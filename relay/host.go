@@ -150,11 +150,21 @@ func (h *Hub) hostOpLocked(s *session, p []byte, now time.Time) (result byte, ou
 			result = h.banLocked(rm, s, t, banKeys(t)) // before t goes: both lists see it
 		}
 		return result, h.expelLocked(nil, t, ErrRemoved, now)
+	case op == hostLock && len(args) == 1 && args[0] <= 1:
+		if args[0] == 0 && rm.closed {
+			return hostBad, nil // a closed room stays so
+		}
+		rm.locked = args[0] == 1
+		return hostDone, nil
+	case op == hostPassword && len(args) >= 1 && args[0] <= maxPassword && len(args) == 1+int(args[0]):
+		rm.password = parsePassword(args)
+		clear(args)
+		return hostDone, nil
 	case op == hostClearBans && len(args) == 0:
 		rm.bans = nil
 		return hostDone, nil
 	case op == hostClose && len(args) == 0:
-		rm.locked = true
+		rm.closed = true
 		rm.listing = nil
 		for _, t := range rm.members {
 			if t != nil && t != s {

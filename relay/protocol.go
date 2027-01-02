@@ -69,15 +69,16 @@ const (
 	ErrTimeout       = 10 // evicted for inactivity
 	ErrAlreadyInRoom = 11 // WebSocket connection already has a session
 	ErrLocked        = 12 // JOIN_ROOM: the host has locked the room
-	// 13 is reserved: a missing or wrong room password.
-	ErrRemoved = 14 // the host has removed this member
-	ErrBanned  = 15 // JOIN_ROOM: this address is banned
+	ErrPassword      = 13 // JOIN_ROOM: the room has a password, and this is not it
+	ErrRemoved       = 14 // the host has removed this member
+	ErrBanned        = 15 // JOIN_ROOM: this address is banned
 )
 
-// HOST operations and the results in HOST_ACK. Ops 2 (lock) and 3 (password)
-// are reserved and answered as unknown.
+// HOST operations and the results in HOST_ACK.
 const (
 	hostRemove    = 1 // octet id[2] flags
+	hostLock      = 2 // 1 locked, 0 open
+	hostPassword  = 3 // len bytes[len]
 	hostClearBans = 4
 	hostClose     = 5
 

@@ -75,7 +75,10 @@ type room struct {
 	list      roomMembers  // who is in it, and who has gone (members.go); under the hub's lock
 
 	// What the host has decided (host.go); under the hub's lock.
-	locked   bool                    // no more joiners
+	locked   bool                    // no more joiners, until the host opens it
+	closed   bool                    // no more joiners, ever, and off the page
+	password roomPassword            // what a joiner has to give
+	guessers map[netip.Addr]*guesser // addresses that gave a wrong one
 	bans     map[netip.Addr]struct{} // limiter keys; at most maxBans
 	removed  [256]bool               // addresses of removed members: handed out again last
 	hostRate bucket                  // of the HOST frames
@@ -179,7 +182,8 @@ type hsReq struct {
 	code  string // normalised; only for TypeJoin with a valid code
 	udp   *netip.AddrPort
 	conn  clientConn
-	ip    netip.Addr // limiter key of the requester
+	ip    netip.Addr   // limiter key of the requester
+	pw    roomPassword // only for TypeJoin
 }
 
 // keysFor lists the counters an address (already a limiter key) is charged to.
@@ -319,10 +323,15 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 			h.stats.joinsRefusedBanned.Add(1)
 			return encodeError(ErrBanned, r.nonce), nil
 		}
-		if rm.locked {
+		if rm.locked || rm.closed {
 			h.stats.handshakeRejected.Add(1)
 			h.stats.joinsRefusedLocked.Add(1)
 			return encodeError(ErrLocked, r.nonce), nil
+		}
+		if reason := rm.passwordLocked(r.ip, &r.pw, now); reason != 0 {
+			h.stats.handshakeRejected.Add(1)
+			h.stats.joinsRefusedPassword.Add(1)
+			return encodeError(reason, r.nonce), nil
 		}
 		if octet = rm.freeOctet(); octet == 0 {
 			h.stats.handshakeRejected.Add(1)
@@ -571,6 +580,9 @@ func (h *Hub) udpHandshake(p []byte, src netip.AddrPort, now time.Time) {
 			return
 		}
 		req.code = code
+		pw := p[joinLen+CookieLen:] // (at least 32 of the 64 bytes)
+		req.pw = parsePassword(pw)
+		clear(pw)
 	}
 	req.udp = &src
 	reply, sess := h.handshake(req, now)

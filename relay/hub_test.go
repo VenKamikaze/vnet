@@ -1478,6 +1478,9 @@ func FuzzHandleUDP(f *testing.F) {
 	f.Add(append([]byte{TypeHost}, make([]byte, 18)...))
 	f.Add([]byte{TypeHost, 0, 1, hostRemove, 2, 0, 2, hostRemoveAndBan})
 	f.Add([]byte{TypeHost, 0, 1, hostClose})
+	f.Add([]byte{TypeHost, 0, 1, hostLock, 1})
+	f.Add([]byte{TypeHost, 0, 1, hostPassword, 2, 'p', 'w'})
+	f.Add(joinFrame(3, "ABCDEF", "pw", true))
 	f.Fuzz(func(t *testing.T, p []byte) {
 		th := newTestHub(t, func(c *Config) {
 			c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9
@@ -1487,6 +1490,21 @@ func FuzzHandleUDP(f *testing.F) {
 		host := th.mustCreate(ap("192.0.2.1", 1), 1)
 		guest := th.mustJoin(ap("192.0.2.2", 1), 2, host.room.code)
 		th.drain()
+		// A JOIN is also tried on a room that has a password: as it stands,
+		// with the room's code put in.
+		if len(p) >= joinLen && p[0] == TypeJoin {
+			shut := th.mustCreate(ap("192.0.2.9", 1), 9)
+			th.feed(shut.addr, shut.udpFrame(TypeHost, hostBody(1, hostPassword, 2, 'p', 'w')))
+			q := append([]byte(nil), p...)
+			copy(q[createLen:], shut.room.code)
+			th.drain()
+			th.hsFeed(ap("203.0.113.6", 6), q)
+			for _, s := range th.drain() {
+				if s.b[0] == TypeRoom && (len(p) < joinLen+CookieLen+3 || string(p[joinLen+CookieLen:joinLen+CookieLen+3]) != "\x02pw") {
+					t.Fatalf("let in without the password: % x", p)
+				}
+			}
+		}
 		// The room list's frames are also tried with the host's token, after
 		// a LISTING that announces both parts.
 		if len(p) > 0 && isListingFrame(p[0]) {

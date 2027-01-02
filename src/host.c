@@ -5,21 +5,34 @@
 
 static host_op *at(vnet_host_state *hs, int i) { return &hs->q[(hs->head + i) % HOST_QUEUE]; }
 
+void vnet__wipe(void *p, size_t n) {
+    for (volatile uint8_t *b = p; n; n--) *b++ = 0;
+}
+
 // Nothing was done with anything that waits.
 static void give_up(vnet_host_state *hs) {
-    for (; hs->done < hs->n; hs->done++) at(hs, hs->done)->result = VNET_HOST_UNSUPPORTED;
+    for (; hs->done < hs->n; hs->done++) {
+        host_op *op = at(hs, hs->done);
+        op->result = VNET_HOST_UNSUPPORTED;
+        vnet__wipe(op->pw, sizeof op->pw);
+    }
+    if (hs->hold == HOST_HOLD_WAIT) hs->hold = HOST_HOLD_FAILED;
     hs->out = 0;
 }
 
-int vnet__host_add(vnet_host_state *hs, int what, const vnet_member *who, int ban) {
+int vnet__host_add(vnet_host_state *hs, int what, const vnet_member *who, int on, const char *password) {
     if (hs->n == HOST_QUEUE) return VNET_EAGAIN;
     host_op *op = at(hs, hs->n++);
     memset(op, 0, sizeof *op);
     op->what = (uint8_t)what;
+    op->on = on != 0;
     if (who) {
         op->octet = who->addr.bytes[3];
         op->id = (uint16_t)who->id;
-        op->ban = ban != 0;
+    }
+    if (password) {
+        op->pw[0] = (uint8_t)strlen(password);
+        memcpy(op->pw + 1, password, op->pw[0]);
     }
     if (hs->unsupported) give_up(hs);
     return 0;
@@ -54,7 +67,12 @@ size_t vnet__host_poll(vnet_host_state *hs, uint64_t now, uint8_t *out) {
         out[n++] = op->octet;
         out[n++] = (uint8_t)(op->id >> 8);
         out[n++] = (uint8_t)op->id;
-        out[n++] = op->ban ? RELAY_HOST_BAN : 0;
+        out[n++] = op->on ? RELAY_HOST_BAN : 0;
+    } else if (op->what == VNET_HOST_LOCK) {
+        out[n++] = op->on;
+    } else if (op->what == VNET_HOST_PASSWORD) {
+        memcpy(out + n, op->pw, 1u + op->pw[0]);
+        n += 1u + op->pw[0];
     }
     return n;
 }
@@ -70,7 +88,15 @@ void vnet__host_ack(vnet_host_state *hs, uint16_t seq, uint8_t result) {
     // Any answer says that the relay knows these: a stall is not an old relay.
     hs->answered = 1;
     hs->unsupported = 0;
-    if (hs->out && seq == hs->seq) {
+    // The password given when the room was made is the first operation, number 1;
+    // and any later one that is done puts the room's password right too.
+    int current = hs->out && seq == hs->seq;
+    if (hs->hold && (seq == 1 || (current && at(hs, hs->done)->what == VNET_HOST_PASSWORD))) {
+        if (result == RELAY_HOST_DONE) hs->hold = HOST_HOLD_NONE;
+        else hs->hold = HOST_HOLD_FAILED;
+    }
+    if (current) {
+        vnet__wipe(at(hs, hs->done)->pw, sizeof at(hs, hs->done)->pw);
         at(hs, hs->done++)->result = result_of(result);
         hs->out = 0;
         return;

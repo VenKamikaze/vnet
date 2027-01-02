@@ -70,6 +70,7 @@ protected:
         cfg.clock = TestClockFn;
         cfg.clock_user = &clk;
         cfg.keepalive_ms = keepalive_ms;
+        cfg.password = password;
         Fallback *fp = &fb;
         int err = 0;
         if (with_fallback)
@@ -104,6 +105,7 @@ protected:
         return e;
     }
 
+    const char *password = nullptr;
     ScriptTp wt{"relay-wt"}, ws{"relay-ws"};
     Fallback fb{&ws, 0, 0};
     TestClockState clk;
@@ -240,6 +242,41 @@ TEST_F(RelayFallback, AnAnswerFromTheRelayIsFinalNotAReasonToFallBack) {
         EXPECT_STREQ(st.transport, "relay-wt");
         vnet_destroy(v);
         v = nullptr;
+    }
+}
+
+// A locked room and a wrong password are answers, not failures of the
+// transport: no second try over the other one.
+TEST_F(RelayFallback, LockedAndPasswordAreNotTriedAgain) {
+    for (int reason : {RELAY_E_LOCKED, RELAY_E_PASSWORD}) {
+        wt = ScriptTp("relay-wt");
+        Make(true, "WXYZ23");
+        wt.state = RELAY_TP_OPEN;
+        Poll();
+        wt.in.push_back(ErrorFrame(wt.out.at(0), reason));
+        wt.state = RELAY_TP_FAILED;  // and the relay closes
+        Poll();
+        for (int i = 0; i < 10; i++) Poll(1000);
+        EXPECT_EQ(Status().error, reason == RELAY_E_LOCKED ? VNET_ELOCKED : VNET_EPASSWORD);
+        EXPECT_EQ(fb.calls, 0);
+        vnet_destroy(v);
+        v = nullptr;
+    }
+}
+
+TEST_F(RelayFallback, TheFallbacksHandshakeHasThePasswordToo) {
+    password = "secret";
+    Make(true, "WXYZ23");
+    wt.state = RELAY_TP_OPEN;
+    Poll();
+    wt.state = RELAY_TP_FAILED;
+    Poll();
+    ws.state = RELAY_TP_OPEN;
+    Poll();
+    for (const ScriptTp *t : {&wt, &ws}) {
+        const Bytes &f = t->out.at(0);
+        ASSERT_EQ(f.size(), 2u + RELAY_NONCE_LEN + RELAY_CODE_LEN + 7u) << t->name;
+        EXPECT_EQ(Bytes(f.end() - 7, f.end()), Bytes({6, 's', 'e', 'c', 'r', 'e', 't'})) << t->name;
     }
 }
 

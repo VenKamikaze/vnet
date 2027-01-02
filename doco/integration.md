@@ -294,12 +294,14 @@ What a game has to know:
 
 ## The host's controls
 
-Since 0.10.0, on a relay of 0.10.0 or newer, the player who made the room (`10.0.0.1`) can remove a player, ban one, and close the room. Nobody else can, and nobody can once the host has gone. The host names a player as the [list of who is in the room](#who-is-in-the-room) does, so it wants `cfg.members = 1`; it is never given anybody's IP address.
+Since 0.10.0, on a relay of 0.10.0 or newer, the player who made the room (`10.0.0.1`) can remove a player, ban one, lock the room, put a password on it and close it. Nobody else can, and nobody can once the host has gone. The host names a player as the [list of who is in the room](#who-is-in-the-room) does, so it wants `cfg.members = 1`; it is never given anybody's IP address.
 
 ```c
 vnet_remove_member(v, &player, 0);   /* out, may come back */
 vnet_remove_member(v, &player, 1);   /* out, and their address is refused */
 vnet_clear_bans(v);
+vnet_lock_room(v, 1);                /* nobody new in; 0 opens it again */
+vnet_set_password(v, "swordfish");   /* new joiners must give it; NULL: none */
 vnet_close_room(v);                  /* everybody else out, and nobody in */
 ```
 
@@ -319,15 +321,50 @@ while (vnet_next_host_result(v, &r))
 | `VNET_HOST_BAN_FULL` | removed, but not banned: 64 bans already |
 | `VNET_HOST_BAN_GONE` | not banned: they had left too long ago |
 | `VNET_HOST_UNSUPPORTED` | no answer: an older relay, where nothing was done, or a stalled connection |
-| `VNET_HOST_REFUSED` | the relay would not |
+| `VNET_HOST_REFUSED` | the relay would not (also: unlocking a closed room) |
 
 A relay up to 0.9.0 does not answer: after five tries, a second apart, the waiting calls are `UNSUPPORTED`, and later ones at once. That says there was no answer, not that nothing was done: a connection that stalls for five seconds looks like an old relay. An answer that comes after all replaces the result if the game has not collected it, and ends the "at once". A relay that has answered before is asked for as long as it takes.
+
+### A lock
+
+A lock refuses joiners (`VNET_ELOCKED`); nobody who is in is put out. **Who loses the connection is out too**: there is no rejoin yet, so a game that locks at the start of a match must offer the host to unlock. A removed player who was not banned can come back whenever the room is open.
+
+### A private room
+
+Give the password when the room is made, and **show the room code only once the result is in**:
+
+```c
+cfg.password = host_password;        /* 1 to 24 bytes; NULL or "" = none */
+vnet *v = vnet_create(&cfg, &err);
+
+/* each frame, after vnet_poll() */
+vnet_host_result r;
+while (vnet_next_host_result(v, &r))
+    if (r.what == VNET_HOST_PASSWORD) {
+        if (r.result == VNET_HOST_DONE) show_room_code();
+        else private_room_failed();  /* the room exists, and it is open */
+    }
+```
+
+The room exists, without a password, from the moment it is made; vnet sends the password as the first thing after that. A relay up to 0.9.0 never has one (`UNSUPPORTED`): a game that promised a private room must then not show the code, and should offer to carry on with an open room or to leave. A stalled connection also says `UNSUPPORTED`; leave and make a new room. The room is not put on the relay's page before the password is in force: `vnet_status()` says `VNET_LISTING_PENDING` until then, and `VNET_LISTING_UNSUPPORTED` if it failed.
+
+A joiner gives what the player typed in the same field. `VNET_EPASSWORD` means the room has a password and this was not it (or none was given): ask for it, and make a new context with it. So a game need not know beforehand which rooms have one. After ten wrong ones from one address the relay answers `VNET_ELIMIT`, and then takes one more every 10 s. A password given for a room that has none does no harm.
+
+```c
+if (st.error == VNET_EPASSWORD) {
+    vnet_destroy(v);
+    cfg.password = ask_player_for_password();
+    v = vnet_create(&cfg, &err);
+}
+```
+
+The password can be changed or taken away at any time with `vnet_set_password()`; who is in stays in. It is **no secret from the network**: it goes to the relay as the code does, readable on the way over UDP and `ws://`. Tell players not to use one that they use elsewhere. Never put it in a [join link](#the-join-link): links end up in histories and logs. The relay keeps it in memory only and shows it nowhere.
 
 **Offer remove before ban.** What the others see:
 
 - The removed player's context is `FAILED` with `VNET_EREMOVED`: show that, not "the room closed". With `vnet_close_room()` it is `VNET_ECLOSED`, and a later joiner gets `VNET_ELOCKED`. A banned joiner gets `VNET_EBANNED`.
 - Everybody else gets `VNET_MEMBER_LEFT` with `VNET_LEFT_REMOVED`, and is not told whether it was a ban. vnet closes any direct path to the removed player, at the latest after three seconds.
-- A player whose game is older than 0.10.0 gets `VNET_ECLOSED` when removed and `VNET_EPROTO` when refused.
+- A player whose game is older than 0.10.0 gets `VNET_ECLOSED` when removed and `VNET_EPROTO` when refused. It cannot give a password, so it cannot join a room that has one.
 
 **What a ban cannot do:**
 
@@ -357,7 +394,7 @@ cfg.listing = &l;                      /* at vnet_create() ... */
 vnet_set_listing(v, &l);               /* ... or at any time; NULL takes the room off */
 ```
 
-**A listed room is public.** Anyone who sees the page can join, so it is a setting the player understands, such as *"Show this game on the relay's public page"*, and it is off unless they turn it on.
+**A listed room is public.** Anyone who sees the page can join (unless it is locked, or has a password: the page says which, and a locked room has no link; the page behind the link of a room with a password has to ask for it), so it is a setting the player understands, such as *"Show this game on the relay's public page"*, and it is off unless they turn it on.
 
 Call `vnet_set_listing()` again whenever something changes (the map in the text, the mods in the link), as often as is convenient: the same content does nothing, and changes go out at most one every 2 s, each after the relay has answered the one before. The relay counts the players itself. The text limits are refused, not cut (`VNET_EINVAL`), so cut your own strings first, at a character boundary.
 
@@ -368,7 +405,7 @@ Call `vnet_set_listing()` again whenever something changes (the map in the text,
 | `VNET_LISTING_NONE` | not listed: the relay has confirmed it, or nothing was ever sent |
 | `VNET_LISTING_PENDING` | asked, not yet answered in full. The room may already be on the page, with a change (or its removal) on its way |
 | `VNET_LISTING_LISTED` | on the page, as last asked; see `listing_refused` for parts that are not |
-| `VNET_LISTING_UNSUPPORTED` | this relay has the page off, or has not answered: it is too old, or its answers are being lost. The game goes on as before |
+| `VNET_LISTING_UNSUPPORTED` | this relay has the page off, or has not answered: it is too old, or its answers are being lost. The game goes on as before. Also: the room was to have a [password](#a-private-room) and has none, so it is not announced |
 
 "No answer" does not prove the relay is old, and the room may be on its page, so vnet goes on asking every 30 s and the state recovers when an answer arrives. Do not tell the player "your game is not public" on `UNSUPPORTED` alone; offer the setting to turn it off, which works in every state.
 

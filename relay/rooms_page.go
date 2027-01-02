@@ -42,6 +42,8 @@ type listedRoom struct {
 	Info       string `json:"info,omitempty"`
 	JoinURL    string `json:"join_url,omitempty"`
 	AgeS       int64  `json:"age_s"`
+	Locked     bool   `json:"locked"`   // the host lets nobody in
+	Password   bool   `json:"password"` // a joiner has to give one
 
 	created time.Time
 }
@@ -107,16 +109,17 @@ func (h *Hub) collectRooms(now time.Time) []listedRoom {
 		defer h.mu.RUnlock()
 		for _, rm := range h.rooms {
 			l := rm.listing
-			if l == nil || !l.listed || rm.locked { // (a closed room takes nobody)
+			if l == nil || !l.listed || rm.closed {
 				continue
 			}
 			r := listedRoom{Code: rm.code, Game: l.game, Players: rm.n, MaxPlayers: int(l.maxPlayers),
-				Info: l.info, created: rm.created, AgeS: int64(now.Sub(rm.created) / time.Second)}
+				Info: l.info, created: rm.created, AgeS: int64(now.Sub(rm.created) / time.Second),
+				Locked: rm.locked, Password: !rm.password.none()}
 			if l.hostAway && rm.members[1] != nil {
 				r.Players--
 			}
 			r.Full = rm.freeOctet() == 0 || r.MaxPlayers > 0 && r.Players >= r.MaxPlayers
-			if l.link != "" && !r.Full { // a full room has no link
+			if l.link != "" && !r.Full && !r.Locked { // neither a full nor a locked room has a link
 				r.JoinURL = strings.Replace(l.link, codeMark, rm.code, 1)
 			}
 			rooms = append(rooms, r)
@@ -262,6 +265,7 @@ table+p{margin-top:1rem}
 .code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.08em;white-space:nowrap}
 .join a{display:inline-block;padding:.2rem .9rem;border-radius:.4rem;background:var(--accent);color:var(--on-accent);font-weight:600;text-decoration:none}
 .full{color:var(--dim);font-weight:600}
+.pw{color:var(--dim)}
 @media (max-width:40rem){
 table,tbody{display:block;background:none;border:0}
 thead{display:none}
@@ -304,7 +308,7 @@ var roomsTemplate = template.Must(template.New("rooms").Parse(`<!doctype html>
 {{end}}{{if .Rooms}}<table>
 <thead><tr><th scope="col">Game</th><th scope="col">Players</th><th scope="col">Info</th><th scope="col">Code</th><th scope="col"></th></tr></thead>
 <tbody>
-{{range .Rooms}}<tr><td class="game"><bdi>{{.Game}}</bdi></td><td class="n{{if and (eq .Players 1) (not .MaxPlayers)}} one{{end}}">{{.Players}}{{if .MaxPlayers}} / {{.MaxPlayers}}{{end}}</td><td class="info"><bdi dir="auto">{{.Info}}</bdi></td><td class="code">{{.Code}}</td><td class="join">{{if .Full}}<span class="full">Full</span>{{else if .Href}}<a {{.Href}} rel="noopener noreferrer nofollow ugc">Join</a>{{end}}</td></tr>
+{{range .Rooms}}<tr><td class="game"><bdi>{{.Game}}</bdi></td><td class="n{{if and (eq .Players 1) (not .MaxPlayers)}} one{{end}}">{{.Players}}{{if .MaxPlayers}} / {{.MaxPlayers}}{{end}}</td><td class="info"><bdi dir="auto">{{.Info}}</bdi></td><td class="code">{{.Code}}</td><td class="join">{{if .Password}}<span class="pw">Password</span> {{end}}{{if .Locked}}<span class="full">Locked</span>{{else if .Full}}<span class="full">Full</span>{{else if .Href}}<a {{.Href}} rel="noopener noreferrer nofollow ugc">Join</a>{{end}}</td></tr>
 {{end}}</tbody>
 </table>
 {{else}}<p>No games are listed{{if .Filtered}} under that name{{end}} right now.</p>

@@ -15,13 +15,21 @@
 
 typedef struct host_op {
     uint8_t what;    // VNET_HOST_REMOVE ...
-    uint8_t ban;
+    uint8_t on;      // REMOVE: and ban it. LOCK: locked
     uint8_t octet;   // REMOVE: whom
     uint8_t result;  // VNET_HOST_DONE ..., once answered
     uint16_t id;
     uint8_t sent;  // it was on its way, with
     uint16_t seq;  // this number
+    // PASSWORD: its length and bytes, wiped once it is answered or given up.
+    uint8_t pw[1 + RELAY_PASSWORD_MAX];
 } host_op;
+
+// A room that was made with a password (vnet_config.password) is not announced
+// before the relay has it.
+#define HOST_HOLD_NONE 0
+#define HOST_HOLD_WAIT 1    // no answer yet
+#define HOST_HOLD_FAILED 2  // it has none: refused, or a relay that cannot
 
 // All zeros to begin with.
 typedef struct vnet_host_state {
@@ -33,11 +41,14 @@ typedef struct vnet_host_state {
     uint64_t next_send;
     int answered;           // the relay has answered one: it knows them
     int unsupported;        // it has not, five times
+    int hold;               // HOST_HOLD_*
 } vnet_host_state;
 
-// Queue an operation (`who` for REMOVE only, checked by the caller). 0 or
-// VNET_EAGAIN.
-int vnet__host_add(vnet_host_state *hs, int what, const vnet_member *who, int ban);
+// Queue an operation (`who` for REMOVE only, `password` for PASSWORD only, both
+// checked by the caller; `on` is to ban or to lock). 0 or VNET_EAGAIN.
+int vnet__host_add(vnet_host_state *hs, int what, const vnet_member *who, int on, const char *password);
+// Zero `n` bytes that held a password, in a way that is not optimised away.
+void vnet__wipe(void *p, size_t n);
 // The frame to send now, if one is due: its length (type byte first, no token)
 // or 0. `out` holds RELAY_HOST_LEN_MAX bytes. Only while in a room.
 size_t vnet__host_poll(vnet_host_state *hs, uint64_t now, uint8_t *out);

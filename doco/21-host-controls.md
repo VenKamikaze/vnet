@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 being built (approved 2 Jan 2027). Merging waits for the user's go-ahead.
+- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 built, not yet reviewed. Part 3 (the operator's list) is not started. Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -268,3 +268,21 @@ After them: 539 ctest cases with gcc and 538 (without the Go one) under ASan and
 **Open**
 
 - `scripts/test-browser.sh` builds the 0.9.0 pages from `d86e97c`, on `fixes-0.9.0`: that commit has to be on the server. Change it to the tag once there is one.
+
+### Part 2
+
+*Written by the implementer, 2 Jan 2027, before review.* Lock, room password, and `"locked"` and `"password"` on the room page. The operator's list is not built.
+
+**What landed**
+
+- Relay: `relay/password.go` (keeping, comparing and limiting), ops 2 and 3, reason 13, the password field of `JOIN_ROOM` on all three transports, the counter `joins_refused_password`. The room page's flags are in the server's template: the page has no script.
+- Client: `vnet_config.password`, `vnet_lock_room()`, `vnet_set_password()`, `VNET_EPASSWORD`. `examples/relay_peer` has `--password`, `--lock` and `--unlock`; with `--password` its creator prints the code only when the relay has the password.
+
+**Where the design did not say**
+
+- **A closed room is kept apart from a locked one.** Lock on it is done, unlock is refused (relay result 2, `VNET_HOST_REFUSED`), and it stays off the page.
+- **A repeated wrong password is recognised by the password itself,** not by the nonce: the last wrong one of each address is kept. That covers a repeated UDP request and also the try over WebSocket after WebTransport, which has a new nonce.
+- A room keeps count of wrong passwords for 256 addresses; with more, the one with the most tries left is forgotten.
+- `vnet_status().listing` of a room whose password failed is `UNSUPPORTED`, not `PENDING` for ever. The listing goes out once a password operation is done after all (a late answer, or the game setting or removing one).
+- Only a password of `vnet_config` holds the listing back, not one set in a running room.
+- `vnet_config.password` is ignored by backends without rooms, as `members` is; its length is checked for relay backends.

@@ -280,8 +280,12 @@ func TestHostFramesThatRemoveNobody(t *testing.T) {
 		{"oneself", hostRemove, removeArgs(1, 1, true), hostBad},
 		{"cut short", hostRemove, removeArgs(2, idA, true)[:3], hostBad},
 		{"too long", hostRemove, append(removeArgs(2, idA, true), 0), hostBad},
-		{"lock, not there yet", 2, []byte{1}, hostBad},
-		{"password, not there yet", 3, []byte{0}, hostBad},
+		{"lock, no such value", hostLock, []byte{2}, hostBad},
+		{"lock, no value", hostLock, nil, hostBad},
+		{"password, cut short", hostPassword, []byte{2, 'a'}, hostBad},
+		{"password, too much", hostPassword, []byte{1, 'a', 'b'}, hostBad},
+		{"password, too long", hostPassword, append([]byte{25}, make([]byte, 25)...), hostBad},
+		{"password, nothing", hostPassword, nil, hostBad},
 		{"close with arguments", hostClose, []byte{1}, hostBad},
 		{"clear with arguments", hostClearBans, []byte{1}, hostBad},
 		{"op 0", 0, nil, hostBad},
@@ -651,11 +655,7 @@ func TestOrderOfChecks(t *testing.T) {
 	if r, _ := th.tryJoin(ap("192.0.2.4", 1), code); r != ErrRoomFull {
 		t.Fatalf("full: %d", r)
 	}
-	th.h.mu.Lock()
-	for _, rm := range th.h.rooms {
-		rm.locked = true // (the op comes with part 2)
-	}
-	th.h.mu.Unlock()
+	host.host(2, hostLock, 1)
 	if r, _ := th.tryJoin(ap("192.0.2.4", 1), code); r != ErrLocked {
 		t.Fatalf("locked and full: %d", r)
 	}

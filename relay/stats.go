@@ -49,6 +49,8 @@ type stats struct {
 	bansRefused        atomic.Uint64 // the host's own address, or a full list
 	joinsRefusedBanned atomic.Uint64
 	joinsRefusedLocked atomic.Uint64
+	// (a wrong or missing password, and one too many of the former)
+	joinsRefusedPassword atomic.Uint64
 
 	stunRequests  atomic.Uint64 // Binding requests the STUN server received
 	stunReplies   atomic.Uint64 // and answered
@@ -107,6 +109,8 @@ type Stats struct {
 	BansRefused        uint64 `json:"bans_refused"`
 	JoinsRefusedBanned uint64 `json:"joins_refused_banned"`
 	JoinsRefusedLocked uint64 `json:"joins_refused_locked"`
+	// Nothing of the password is counted, only the refusals.
+	JoinsRefusedPassword uint64 `json:"joins_refused_password"`
 
 	STUNRequests  uint64 `json:"stun_requests"`
 	STUNReplies   uint64 `json:"stun_replies"`
@@ -119,7 +123,7 @@ func (h *Hub) snapshot() Stats {
 	rooms, sessions := len(h.rooms), len(h.byToken)
 	listed := 0
 	for _, rm := range h.rooms {
-		if rm.listing != nil && rm.listing.listed && !rm.locked {
+		if rm.listing != nil && rm.listing.listed && !rm.closed {
 			listed++
 		}
 	}
@@ -157,6 +161,7 @@ func (h *Hub) snapshot() Stats {
 
 		MembersRemoved: s.membersRemoved.Load(), BansMade: s.bansMade.Load(), BansRefused: s.bansRefused.Load(),
 		JoinsRefusedBanned: s.joinsRefusedBanned.Load(), JoinsRefusedLocked: s.joinsRefusedLocked.Load(),
+		JoinsRefusedPassword: s.joinsRefusedPassword.Load(),
 
 		STUNRequests: s.stunRequests.Load(), STUNReplies: s.stunReplies.Load(),
 		STUNRefused: s.stunRefused.Load(), STUNMalformed: s.stunMalformed.Load(),

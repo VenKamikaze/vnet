@@ -17,7 +17,7 @@ On top of a backend:
 |---|---|
 | direct paths over **WebRTC** (`vnet_config.direct`) | two browsers in a room send straight to each other, and through the relay when they cannot; off by default, because it shows players each other's IP address |
 | join and leave notices (`vnet_config.members`) | be told who is in the room and how somebody went: left, closed the page or fell silent; a relay is needed |
-| host controls (`vnet_remove_member()`, `vnet_close_room()`) | the room's creator removes or bans a player, or closes the room; [what a ban cannot do](doco/integration.md#the-hosts-controls) |
+| host controls (`vnet_remove_member()`, `vnet_lock_room()`, `vnet_set_password()`, `vnet_close_room()`) | the room's creator removes or bans a player, locks the room, gives it a password, or closes it; [what a ban cannot do](doco/integration.md#the-hosts-controls) |
 | room list (`vnet_set_listing()`) | show a room, with a link to join it, on the relay's public page; off by default |
 | impairment (`vnet_config.impair`) | latency, jitter, loss, duplication, reordering on any backend, for tests |
 
@@ -43,7 +43,7 @@ FetchContent_MakeAvailable(vnet)
 target_link_libraries(mygame PRIVATE vnet::vnet)
 ```
 
-Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17), `v0.8.0` (a STUN server in the relay, for direct paths inside a LAN, brief 18), `v0.9.0` (join and leave notices, brief 19; each player's round trip and why a path is not direct, brief 20), `v0.10.0` (the host removes, bans and closes, brief 21). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
+Releases are tagged `vMAJOR.MINOR.PATCH`, matching the CMake project version: `v0.1.0` (core, brief 06), `v0.2.0` (relay and WebSocket, brief 10), `v0.3.0` (WebTransport, brief 11), `v0.4.0` (API polish and browser lifecycle, brief 14), `v0.5.0` (WebTransport datagram bursts and `vnet_stats.tx_dropped`, brief 15), `v0.6.0` (direct paths between browsers, brief 16), `v0.7.0` (a page of the games on a relay, brief 17), `v0.8.0` (a STUN server in the relay, for direct paths inside a LAN, brief 18), `v0.9.0` (join and leave notices, brief 19; each player's round trip and why a path is not direct, brief 20), `v0.10.0` (the host removes, bans, locks, sets a password and closes, brief 21). Pin an exact tag: from 0.3.0 on 0.x releases only add to the API, but CMake's `find_package(vnet 0.x)` treats every 0.x as compatible, which is more generous than that (policy in [`doco/integration.md`](doco/integration.md#api-stability)). (Or `add_subdirectory(ext/vnet)` for a submodule.) As a subproject, the tests and install rules are off by default.
 
 Or install it and use `find_package`:
 
@@ -140,7 +140,7 @@ With `VNET_BACKEND_RELAY_AUTO`, the one to pick unless you know better:
 
 The two steps are separate, and so are their fallbacks:
 
-- **WebTransport to WebSocket, once, before the room is entered.** It happens when WebTransport cannot be opened (an older browser, blocked UDP, a relay without `-wt`), when the room is not entered within `wt_timeout_ms` (default 3 s), or when a full-size datagram does not fit. From `READY` on the transport never changes: if it is lost, the context is `FAILED` and the game makes a new one. A refusal by the relay (no such room, room full) is final and is not tried again over WebSocket.
+- **WebTransport to WebSocket, once, before the room is entered.** It happens when WebTransport cannot be opened (an older browser, blocked UDP, a relay without `-wt`), when the room is not entered within `wt_timeout_ms` (default 3 s), or when a full-size datagram does not fit. From `READY` on the transport never changes: if it is lost, the context is `FAILED` and the game makes a new one. A refusal by the relay (no such room, room full, locked, wrong password) is final and is not tried again over WebSocket.
 - **WebRTC to relay, per pair of players, at any time.** Datagrams go through the relay until the direct path works, and again when it stops working: at once if the browser reports the loss, otherwise after about a second of silence. vnet tries again by itself later. The game stays `READY` throughout.
 - **WebRTC never replaces the relay connection.** The players set up their direct paths through the relay and fall back to it, so a player who loses the relay loses the session, direct paths included.
 - **There is no TURN server and no fallback to one.** The relay already does that job.
@@ -199,7 +199,7 @@ vnet_listing l = {.listed = 1, .game = "Doom", .info = "MAP01 co-op",
 vnet_set_listing(v, &l);
 ```
 
-It is off on both sides until asked for: **a listed room is public**, and the relay shows a page only with `-rooms` (links only to the sites named in `-rooms-link-sites`). See [`doco/integration.md`](doco/integration.md#showing-your-room-on-the-relays-page) and [`relay/README.md`](relay/README.md#room-list).
+It is off on both sides until asked for: **a listed room is public** (unless the host [locks it or gives it a password](doco/integration.md#the-hosts-controls)), and the relay shows a page only with `-rooms` (links only to the sites named in `-rooms-link-sites`). See [`doco/integration.md`](doco/integration.md#showing-your-room-on-the-relays-page) and [`relay/README.md`](relay/README.md#room-list).
 
 ## Testing under bad network conditions
 

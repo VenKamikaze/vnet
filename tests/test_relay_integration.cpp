@@ -1017,6 +1017,62 @@ TEST_F(RelayIntegration, TheHostRemovesBansAndCloses) {
     for (vnet *v : {host, a, b, c, late}) vnet_destroy(v);
 }
 
+TEST_F(RelayIntegration, LockAndPassword) {
+    RelayProc relay;
+    auto make = [&](const char *room, const char *password) {
+        vnet_config cfg;
+        vnet_config_init(&cfg);
+        cfg.backend = VNET_BACKEND_RELAY_AUTO;
+        cfg.relay = "wss://relay.example.org/vnet";
+        cfg.relay_udp = relay.udp().c_str();
+        cfg.ignore_env = 1;
+        cfg.room = room;
+        cfg.password = password;
+        return vnet_create(&cfg, nullptr);
+    };
+    vnet *host = make(nullptr, "open sesame");
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(Settle(host), VNET_STATUS_READY);
+    std::string code = RoomOf(host);
+    auto result = [&](int what, int expect) {
+        vnet_host_result r{};
+        for (int i = 0; i < 500 && vnet_next_host_result(host, &r) == 0; i++) {
+            vnet_poll(host);
+            usleep(10000);
+        }
+        EXPECT_EQ(r.what, what);
+        EXPECT_EQ(r.result, expect);
+    };
+    result(VNET_HOST_PASSWORD, VNET_HOST_DONE);
+    auto join = [&](const char *password) {
+        vnet *v = make(code.c_str(), password);
+        EXPECT_NE(v, nullptr);
+        int state = Settle(v);
+        vnet_status_info i;
+        vnet_status(v, &i);
+        vnet_destroy(v);
+        return state == VNET_STATUS_READY ? 0 : i.error;
+    };
+    EXPECT_EQ(join(nullptr), VNET_EPASSWORD);
+    EXPECT_EQ(join("open says me"), VNET_EPASSWORD);
+    EXPECT_EQ(join("open sesame"), 0);
+    ASSERT_EQ(vnet_lock_room(host, 1), VNET_OK);
+    result(VNET_HOST_LOCK, VNET_HOST_DONE);
+    EXPECT_EQ(join("open sesame"), VNET_ELOCKED);
+    ASSERT_EQ(vnet_lock_room(host, 0), VNET_OK);
+    result(VNET_HOST_LOCK, VNET_HOST_DONE);
+    ASSERT_EQ(vnet_set_password(host, nullptr), VNET_OK);
+    result(VNET_HOST_PASSWORD, VNET_HOST_DONE);
+    EXPECT_EQ(join(nullptr), 0);
+    EXPECT_EQ(join("one too many is no harm"), 0);
+    ASSERT_EQ(vnet_close_room(host), VNET_OK);
+    result(VNET_HOST_CLOSE, VNET_HOST_DONE);
+    ASSERT_EQ(vnet_lock_room(host, 0), VNET_OK);
+    result(VNET_HOST_LOCK, VNET_HOST_REFUSED);
+    EXPECT_EQ(join(nullptr), VNET_ELOCKED);
+    vnet_destroy(host);
+}
+
 // A forwarder that can be told to lose everything the relay sends.
 class DeafProxy {
 public:

@@ -99,6 +99,7 @@ typedef struct rc_state {
     vnet_listing_state listing;  // the room list; only a creator's is ever set
     vnet_members_state members;  // who is in the room
     vnet_host_state host;        // the host's controls; only a creator's is used
+    uint8_t pw[1 + RELAY_PASSWORD_MAX];  // a joiner's, until in the room: length, bytes
 } rc_state;
 
 // ---------------------------------------------------------------- helpers
@@ -125,6 +126,7 @@ static void fail(vnet *v, rc_state *st, int err) {
     if (st->phase == RC_FAILED) return;
     st->phase = RC_FAILED;
     st->error = err;
+    vnet__wipe(st->pw, sizeof st->pw);
     vnet__direct_leave(st->direct);
     vnet__logf(v, VNET_LOG_WARN, "relay session failed: %s", vnet_strerror(err));
     if (st->tp) st->ops->destroy(st->tp);
@@ -141,6 +143,7 @@ static int error_from_reason(int reason) {
         case RELAY_E_CLOSED:
         case RELAY_E_TIMEOUT: return VNET_ECLOSED;
         case RELAY_E_LOCKED: return VNET_ELOCKED;
+        case RELAY_E_PASSWORD: return VNET_EPASSWORD;
         case RELAY_E_REMOVED: return VNET_EREMOVED;
         case RELAY_E_BANNED: return VNET_EBANNED;
         default: return VNET_EPROTO;  // BAD_VERSION, MALFORMED, NONCE_REUSED, ALREADY_IN_ROOM, unknown
@@ -179,9 +182,15 @@ static void send_handshake(vnet *v, rc_state *st) {
         // carries it (zeros until then). The datagram is padded so that every
         // reply to it is smaller.
         memcpy(buf + n, st->hs_cookie, RELAY_HS_COOKIE_LEN);
-        n = RELAY_MIN_UDP_HANDSHAKE;
+        n += RELAY_HS_COOKIE_LEN;
     }
+    if (st->pw[0]) {  // (a joiner's; older relays take it for padding)
+        memcpy(buf + n, st->pw, 1u + st->pw[0]);
+        n += 1u + st->pw[0];
+    }
+    if (st->udp_style) n = RELAY_MIN_UDP_HANDSHAKE;
     int rc = st->ops->send(st->tp, buf, n);
+    vnet__wipe(buf, sizeof buf);
     if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "handshake send failed (%d)", rc);
 }
 
@@ -340,10 +349,13 @@ static void send_host(vnet *v, rc_state *st, uint64_t now) {
     n += len - 1;
     int rc = st->ops->send(st->tp, frame, n);  // a failure counts as an attempt, like a lost frame
     if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", body[0], rc);
+    vnet__wipe(body, sizeof body);
+    vnet__wipe(frame, sizeof frame);
 }
 
 static void enter_ready(vnet *v, rc_state *st, uint64_t now) {
     st->phase = RC_READY;
+    vnet__wipe(st->pw, sizeof st->pw);  // no more handshakes
     vnet__direct_enter(st->direct, st->octet, now);
     send_stun_query(v, st, now);  // before the first HELLO, so that the answer is there in time
     send_members_query(v, st, now);
@@ -833,8 +845,9 @@ static void rc_poll(vnet *v) {
         }
         if (st->phase == RC_READY) {
             vnet__direct_poll(st->direct, now);
-            send_listing(v, st, now);  // after the replies above
             send_host(v, st, now);
+            // A room made with a password is not announced before it has it.
+            if (!st->host.hold) send_listing(v, st, now);
             send_members_query(v, st, now);
         }
     }
@@ -862,7 +875,7 @@ static int rc_wait(vnet *v, int timeout_ms) {
             next = st->ka_next < silent ? st->ka_next : silent;
             uint64_t due;
             if (vnet__direct_next_due(st->direct, now, &due) && due < next) next = due ? due : 1;
-            if (vnet__listing_next_due(&st->listing, &due) && due < next) next = due ? due : 1;
+            if (!st->host.hold && vnet__listing_next_due(&st->listing, &due) && due < next) next = due ? due : 1;
             if (vnet__members_next_due(&st->members, &due) && due < next) next = due ? due : 1;
             if (vnet__host_next_due(&st->host, &due) && due < next) next = due ? due : 1;
             break;
@@ -887,6 +900,9 @@ static int rc_status(vnet *v, vnet_status_info *out) {
     out->relay_rtt_ms = -1;  // unknown until a KEEPALIVE has been answered
     if (st->phase != RC_FAILED) {
         out->listing = vnet__listing_status(&st->listing);
+        // Held back for good: the room will not be on the page.
+        if (out->listing == VNET_LISTING_PENDING && st->host.hold == HOST_HOLD_FAILED)
+            out->listing = VNET_LISTING_UNSUPPORTED;
         if (out->listing == VNET_LISTING_PENDING || out->listing == VNET_LISTING_LISTED)
             out->listing_refused = st->listing.refused;
     }
@@ -935,6 +951,8 @@ static int rc_resolve(vnet *v, const char *hp, vnet_addr *out) {
 
 static void rc_destroy(vnet *v) {
     rc_state *st = v->bs;
+    vnet__wipe(st->pw, sizeof st->pw);
+    vnet__wipe(&st->host, sizeof st->host);
     vnet__direct_destroy(st->direct);  // closes the peer connections; sends nothing
     if ((st->phase == RC_READY || st->phase == RC_PROBE) && st->tp) send_simple(v, st, RELAY_T_LEAVE);  // best effort
     if (st->tp) st->ops->destroy(st->tp);
@@ -977,7 +995,7 @@ int vnet__relay_next_member_event(vnet *v, vnet_member_event *out) {
     return st->phase == RC_READY ? vnet__members_event(&st->members, out) : 0;
 }
 
-int vnet__relay_host(vnet *v, int what, const vnet_member *who, int ban) {
+int vnet__relay_host(vnet *v, int what, const vnet_member *who, int on, const char *password) {
     if (v->be != &rc_backend) return VNET_ENOTSUP;
     rc_state *st = v->bs;
     if (st->is_join) return VNET_ENOTSUP;  // only the creator is the host
@@ -985,8 +1003,14 @@ int vnet__relay_host(vnet *v, int what, const vnet_member *who, int ban) {
         (!who || who->addr.family != VNET_AF_IPV4 || who->addr.bytes[0] != 10 || who->addr.bytes[1] != 0 ||
          who->addr.bytes[2] != 0 || who->addr.bytes[3] < 2 || who->id == 0 || who->id > 0xffff))
         return VNET_EINVAL;  // 10.0.0.1 is the host itself
+    if (what == VNET_HOST_PASSWORD) {
+        if (!password) password = "";  // none
+        size_t len = 0;
+        while (len <= RELAY_PASSWORD_MAX && password[len]) len++;
+        if (len > RELAY_PASSWORD_MAX) return VNET_EINVAL;
+    }
     if (st->phase != RC_READY) return VNET_ENOTCONN;
-    return vnet__host_add(&st->host, what, who, ban);  // goes out from vnet_poll()
+    return vnet__host_add(&st->host, what, who, on, password);  // goes out from vnet_poll()
 }
 
 int vnet__relay_next_host_result(vnet *v, vnet_host_result *out) {
@@ -1042,6 +1066,15 @@ int vnet__relay_init_fallback(vnet *v, const vnet_config *cfg, const relay_trans
         st->fb = fb;
         st->primary_timeout_ms = primary_timeout_ms ? primary_timeout_ms : 3000u;
     }
+    if (cfg->password && cfg->password[0]) {  // its length: checked by vnet_create()
+        if (st->is_join) {
+            st->pw[0] = (uint8_t)strlen(cfg->password);
+            memcpy(st->pw + 1, cfg->password, st->pw[0]);
+        } else {  // the first operation of the host's; the game gets its result
+            (void)vnet__host_add(&st->host, VNET_HOST_PASSWORD, NULL, 0, cfg->password);
+            st->host.hold = HOST_HOLD_WAIT;
+        }
+    }
     if (begin_handshake(st) != 0) {
         // No unpredictable nonce, no session: the nonce is a credential.
         vnet__logf(v, VNET_LOG_ERROR, "no secure random source for the handshake nonce");
@@ -1083,6 +1116,7 @@ fail:
     vnet__direct_destroy(st->direct);
     free(st->socks);
     free(st->fb_arg);
+    vnet__wipe(st, sizeof *st);  // (a password may be in it)
     free(st);
     return rc;
 }

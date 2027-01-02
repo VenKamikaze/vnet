@@ -37,13 +37,18 @@
 #define RELAY_T_MEMBERS 0x85      /* relay to client: rev[2] n[2] (octet how id[2])*n */
 #define RELAY_T_HOST_ACK 0x86     /* relay to client: seq[2] result */
 
+// A room's password, in bytes. In JOIN_ROOM it follows the other fields (over
+// UDP the cookie too): len bytes[len].
+#define RELAY_PASSWORD_MAX 24
 // HOST without the token is type seq[2] op args; the longest args are
-// RELAY_HOST_REMOVE's: octet id[2] flags. Ops 2 and 3 are reserved.
+// RELAY_HOST_PASSWORD's: len bytes[len].
 #define RELAY_HOST_REMOVE 1
+#define RELAY_HOST_LOCK 2
+#define RELAY_HOST_PASSWORD 3
 #define RELAY_HOST_CLEAR_BANS 4
 #define RELAY_HOST_CLOSE 5
 #define RELAY_HOST_BAN 0x01  /* a flag of REMOVE */
-#define RELAY_HOST_LEN_MAX 8
+#define RELAY_HOST_LEN_MAX (1 + 2 + 1 + 1 + RELAY_PASSWORD_MAX)
 #define RELAY_HOST_ACK_LEN (1 + 2 + 1)
 // The results of a HOST_ACK.
 #define RELAY_HOST_DONE 0
@@ -92,7 +97,7 @@
 #define RELAY_E_TIMEOUT 10
 #define RELAY_E_ALREADY_IN_ROOM 11
 #define RELAY_E_LOCKED 12
-/* 13 is reserved: a room password */
+#define RELAY_E_PASSWORD 13
 #define RELAY_E_REMOVED 14
 #define RELAY_E_BANNED 15
 

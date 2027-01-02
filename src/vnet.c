@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "direct.h"
 #include "listing.h"
+#include "relay_proto.h"
 #include "vnet_internal.h"
 
 #include <stdio.h>
@@ -36,10 +37,18 @@ const char *vnet_strerror(int err) {
         case VNET_ECLOSED: return "session closed by the relay";
         case VNET_ECONNREFUSED: return "relay unreachable";
         case VNET_ELOCKED: return "the host has locked the room";
+        case VNET_EPASSWORD: return "the room has a password, and this is not it";
         case VNET_EREMOVED: return "the host has removed this player";
         case VNET_EBANNED: return "banned from the room";
         default: return "unknown error";
     }
+}
+
+// strlen(), reading no further than one past `max`.
+static size_t strnlen_up_to(const char *s, size_t max) {
+    size_t n = 0;
+    while (n <= max && s[n]) n++;
+    return n;
 }
 
 void vnet__logf(vnet *v, int level, const char *fmt, ...) {
@@ -155,6 +164,11 @@ static vnet *create(const vnet_config *cfg_in, int *err, const relay_transport_o
     if (cfg.listing && cfg.listing->listed &&
         (!is_relay || (cfg.room && cfg.room[0]) || vnet__listing_check(cfg.listing) != VNET_OK)) {
         vnet__logf(v, VNET_LOG_ERROR, "bad `listing` (only the creator of a relay room can list it; see vnet_listing)");
+        rc = VNET_EINVAL;
+        goto fail;
+    }
+    if (is_relay && cfg.password && strnlen_up_to(cfg.password, RELAY_PASSWORD_MAX) > RELAY_PASSWORD_MAX) {
+        vnet__logf(v, VNET_LOG_ERROR, "`password` is longer than %d bytes", RELAY_PASSWORD_MAX);  // (not shown)
         rc = VNET_EINVAL;
         goto fail;
     }
@@ -391,17 +405,27 @@ int vnet_next_member_event(vnet *v, vnet_member_event *out) {
 
 int vnet_remove_member(vnet *v, const vnet_member *who, int ban) {
     if (!v) return VNET_EINVAL;
-    return vnet__relay_host(v, VNET_HOST_REMOVE, who, ban);
+    return vnet__relay_host(v, VNET_HOST_REMOVE, who, ban, NULL);
 }
 
 int vnet_clear_bans(vnet *v) {
     if (!v) return VNET_EINVAL;
-    return vnet__relay_host(v, VNET_HOST_CLEAR, NULL, 0);
+    return vnet__relay_host(v, VNET_HOST_CLEAR, NULL, 0, NULL);
 }
 
 int vnet_close_room(vnet *v) {
     if (!v) return VNET_EINVAL;
-    return vnet__relay_host(v, VNET_HOST_CLOSE, NULL, 0);
+    return vnet__relay_host(v, VNET_HOST_CLOSE, NULL, 0, NULL);
+}
+
+int vnet_lock_room(vnet *v, int locked) {
+    if (!v) return VNET_EINVAL;
+    return vnet__relay_host(v, VNET_HOST_LOCK, NULL, locked, NULL);
+}
+
+int vnet_set_password(vnet *v, const char *password) {
+    if (!v) return VNET_EINVAL;
+    return vnet__relay_host(v, VNET_HOST_PASSWORD, NULL, 0, password);
 }
 
 int vnet_next_host_result(vnet *v, vnet_host_result *out) {

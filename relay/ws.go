@@ -284,6 +284,8 @@ func (h *Hub) connHandshake(c clientConn, msg []byte, now time.Time) bool {
 			return true
 		}
 		req.code = code
+		req.pw = parsePassword(msg[joinLen:]) // (a vnet before 0.10.0 sends nothing here)
+		clear(msg[joinLen:])
 	}
 	if cur := c.getSession(); cur != nil && cur.nonce != nonce {
 		send(encodeError(ErrAlreadyInRoom, nonce))

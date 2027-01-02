@@ -39,7 +39,7 @@ The WebTransport layouts are the WebSocket ones (no token); `CREATE_ROOM`, `JOIN
 | Type | Name | UDP layout | WebSocket / WebTransport layout |
 |---|---|---|---|
 | `0x01` | `CREATE_ROOM` | `01 ver nonce[8] cookie[16]` + zero padding to **at least 64 bytes** | `01 ver nonce[8]` |
-| `0x02` | `JOIN_ROOM` | `02 ver nonce[8] code[6] cookie[16]` + zero padding to **at least 64 bytes** | `02 ver nonce[8] code[6]` |
+| `0x02` | `JOIN_ROOM` | `02 ver nonce[8] code[6] cookie[16] pwlen pw[pwlen]` + zero padding to **at least 64 bytes** | `02 ver nonce[8] code[6] pwlen pw[pwlen]` |
 | `0x03` | `LEAVE` | `03 token[16]` | `03` (the relay then closes the connection) |
 | `0x04` | `KEEPALIVE` | `04 token[16]` | `04` |
 | `0x06` | `PATH_RESPONSE` | `06 token[16] cookie[8]` | (not used) |
@@ -53,6 +53,7 @@ The WebTransport layouts are the WebSocket ones (no token); `CREATE_ROOM`, `JOIN
 
 - `payload` is 0 to **1100 bytes** (`VNET_MAX_DATAGRAM`). The largest frame in either direction is therefore 1125 bytes (UDP `DATA`). Longer payloads are dropped, never truncated.
 - Padding is zero bytes after the fields and is ignored. A UDP `CREATE_ROOM`/`JOIN_ROOM` shorter than 64 bytes is **dropped without a reply** (see [Security properties](#security-properties)). Trailing bytes beyond the fields are padding, not an error.
+- `pwlen pw` is the room's [password](#the-hosts-controls), 1 to 24 bytes, since vnet 0.10.0. A join without one sends `pwlen` 0 or, on a WebSocket or WebTransport, nothing at all; a `pwlen` above 24 or longer than what follows counts as none. Older relays ignore the field, as they ignore padding. This is the one use ever made of it: see [Versioning](#versioning).
 - Room codes are matched case-insensitively (the relay upper-cases them).
 
 ### Relay to client
@@ -161,10 +162,11 @@ A room's creator can have it shown on the relay's public web page ([brief 17](17
 
 ```json
 {"rooms":[{"code":"K7M2QX","game":"Doom","players":2,"max_players":4,"full":false,
-           "info":"MAP01 co-op","join_url":"https://play.example.org/doom/?file=a.wad&join=K7M2QX","age_s":73}]}
+           "info":"MAP01 co-op","join_url":"https://play.example.org/doom/?file=a.wad&join=K7M2QX","age_s":73,
+           "locked":false,"password":false}]}
 ```
 
-`players` is counted by the relay (without a creator that is not playing). `full` means no free address, or `players` has reached `max_players`; a full room has no `join_url`. `max_players`, `info` and `join_url` are left out when there are none; `age_s` is the room's age. Each address may ask 5 times a second (burst 20), then gets HTTP 429. Without `-rooms` both paths are 404. `/stats` has `rooms_listed`, `listing_changes`, `listing_refused`, `listing_rate_limited` and `rooms_page_refused`.
+`players` is counted by the relay (without a creator that is not playing). `full` means no free address, or `players` has reached `max_players`; a full room has no `join_url`. `locked` and `password` ([the host's controls](#the-hosts-controls)) are always there; a locked room has no `join_url`, one with a password keeps it, and the link never holds the password. A closed room is not listed. `max_players`, `info` and `join_url` are left out when there are none; `age_s` is the room's age. Each address may ask 5 times a second (burst 20), then gets HTTP 429. Without `-rooms` both paths are 404. `/stats` has `rooms_listed`, `listing_changes`, `listing_refused`, `listing_rate_limited` and `rooms_page_refused`.
 
 ## STUN servers
 
@@ -221,8 +223,8 @@ The room's creator, `10.0.0.1`, decides who is in it (since vnet 0.10.0; [brief 
 | `op` | | `args` |
 |---|---|---|
 | 1 | remove | `octet id[2] flags`: flags bit 0, ban its address too; other bits are ignored |
-| 2 | (reserved: lock) | |
-| 3 | (reserved: room password) | |
+| 2 | lock or open the room | `1` locked, `0` open |
+| 3 | set or take away the password | `len bytes[len]`: 1 to 24 bytes, `len` 0 for none |
 | 4 | lift every ban | none |
 | 5 | close the room | none |
 
@@ -230,7 +232,7 @@ The room's creator, `10.0.0.1`, decides who is in it (since vnet 0.10.0; [brief 
 |---|---|
 | 0 | done |
 | 1 | refused: the sender is not the creator |
-| 2 | refused: the frame makes no sense (an unknown `op`, a wrong length, removing oneself) |
+| 2 | refused: the frame makes no sense (an unknown `op`, a wrong length or value, removing oneself), or opening a closed room |
 | 3 | removed and banned, and others in the room have that address |
 | 4 | removed, not banned: it is the host's own address |
 | 5 | removed, not banned: the room has 64 bans already |
@@ -242,13 +244,15 @@ The room's creator, `10.0.0.1`, decides who is in it (since vnet 0.10.0; [brief 
 
 **Being removed.** From the moment the relay takes the member out, nothing of its is forwarded. It is sent `ERROR(REMOVED)` with its nonce, ahead of what was queued for it, and the relay closes its connection a second later, or when the client does. Over UDP, where that `ERROR` can be lost, the same is the answer to anything more from the member's address with its token, for three seconds from the first such frame on; after that, and from any other address, `NO_SESSION`, which also a vnet before 0.10.0, that ignores reason 14, takes as the end. The others see `how` 4 in the list and are not told whether it was a ban.
 
-**Close** does the same to every member but the host, with `ERROR(CLOSED)`. The room is then locked (`JOIN_ROOM` gets `ERROR(LOCKED)`) and off the [room page](#room-listing), and stays so. It ends when the host leaves.
+**Close** does the same to every member but the host, with `ERROR(CLOSED)`. The room then refuses joiners (`ERROR(LOCKED)`) and is off the [room page](#room-listing), and stays so: this is not the lock of op 2, and an unlock is answered 2. It ends when the host leaves.
+
+**Lock and password** refuse joiners only; who is in stays in, and a repeat of a join that has succeeded gets its `ROOM`. The password is kept in memory, compared in constant time, and is in no log, answer, page or counter. An empty or missing one at a room that has one is answered `ERROR(PASSWORD)` and is not counted. **Ten wrong ones from one address** (IPv6: /64), then one every 10 s, per room; beyond that `ERROR(RATE)`, for the right one too. The same wrong one again is not counted again (a repeated request, or the try over another transport). A room keeps count of 256 addresses; with more, the one with the most tries left is forgotten. There is no limit for the room as a whole, which would let one person keep everybody out. Lock, password and bans stay when the host has gone. A room's creator that wants a password sends it as its first `HOST` frame and does not send `LISTING` before the answer is 0.
 
 **A ban** is of the address the member joined from and, over UDP, of the one it is at now: an IPv4 address as it is, an IPv6 address as its /64, as the [limits](#limits) count them. It lasts as long as the room and is kept in memory only. `JOIN_ROOM` from a banned address gets `ERROR(BANNED)`. The host's own address is never banned (result 4). Others in the room with a banned address stay, but cannot come back (result 3). At most 64 addresses; no old one is dropped for a new one.
 
-**The order of the checks** on `JOIN_ROOM`, after the nonce (so a repeat of a join that has succeeded still gets its `ROOM`): does the room exist, is the address banned, is the room locked, is there a place.
+**The order of the checks** on `JOIN_ROOM`, after the nonce (so a repeat of a join that has succeeded still gets its `ROOM`): does the room exist, is the address banned, is the room locked (or closed), does the password match, is there a place.
 
-`HOST` counts against the member's ordinary [limits](#limits), and a room takes 10 a second, burst 20; beyond that nothing is answered and the client repeats. Over UDP it is taken only from the host's proven address: from anywhere else it draws a `PATH_CHALLENGE` and is not acted on. `/stats` counts `members_removed`, `bans_made`, `bans_refused` (results 4 and 5; result 6 is not counted), `joins_refused_banned` and `joins_refused_locked`.
+`HOST` counts against the member's ordinary [limits](#limits), and a room takes 10 a second, burst 20; beyond that nothing is answered and the client repeats. Over UDP it is taken only from the host's proven address: from anywhere else it draws a `PATH_CHALLENGE` and is not acted on. `/stats` counts `members_removed`, `bans_made`, `bans_refused` (results 4 and 5; result 6 is not counted), `joins_refused_banned`, `joins_refused_locked` and `joins_refused_password` (wrong or missing; not those answered `RATE`).
 
 ## Sessions, keepalive and timeouts
 
@@ -387,6 +391,7 @@ All configurable; the defaults are in `relay/config.go`, the flags in `relay/cmd
 | WebTransport receive queue (from a client, before the hub) | 512 datagrams or 512 KiB | datagrams from that client dropped (`wt_rx_queue_drops`) |
 | WebTransport control stream: frame length from a client / queued answers / write | 64 bytes (`ROOM_INFO` 512, `ROOM_LINK` 1029, in a room) / 32 frames / 5 s | the session is closed |
 | [`HOST`](#the-hosts-controls) frames per room / bans per room | 10/s, burst 20 / 64 | not answered / result 5 |
+| wrong [passwords](#the-hosts-controls) per address (IPv6: per /64) and room | 10, then one every 10 s | `ERROR(RATE)` |
 | [room listing](#room-listing): changes per room | one per 2 s, burst 5 | not answered |
 | game name / info text / join link | 32 bytes / 100 code points / 1024 bytes | `LISTING_ACK` result 1 |
 | STUN requests answered per source address (IPv6: per /64) / in all | 20 per second, burst 60 / 5000 per second | dropped (`stun_refused`); allowances of their own, apart from the handshake's |
@@ -412,6 +417,7 @@ The relay is a router for the members of a room, not a proxy and not a gateway t
   - Replies to *authenticated* frames (the one-byte `KEEPALIVE`) are smaller than their request, and need a valid token.
 - **WebTransport.** Every QUIC connection first goes through QUIC's **Retry**: an Initial packet from a source that has not echoed a Retry token gets one small Retry packet (132 bytes against a client Initial of 1280 in the test) and the relay keeps no state, so a forged source address cannot draw a handshake, a certificate, state or data (`TestWebTransportFirstAnswerToAnUnvalidatedAddressIsASmallRetry`). The per-address and relay-wide connection caps are applied when the validated Initial is accepted, before the TLS handshake is built, and given back exactly once when the connection ends, whether or not it ever got a session. Everything the relay sends on a connection goes to the address that completed the QUIC handshake (QUIC's own path validation covers migration). The cost is one extra round trip on connection setup. Not covered by this document: QUIC's own stateless reset and version negotiation packets (RFC 9000 requires them to be smaller than their trigger; not checked in quic-go), its limits on the number of handshakes in flight, and Initial packets from a *real* address at a high rate (each draws one Retry); these are bounded by quic-go's queues, and the network-level defences named under Anti-reflection apply.
 - **The host's controls** are taken from the creator's session only, over UDP from its proven address only. No frame carries a member's address: the host names a member and the relay knows where it comes from. The relay does not log it either. A ban hits everybody behind the address who joins later (a household, a school, many customers of one mobile carrier), and a VPN, mobile data, a new address or the other IP family gets round it. Behind a proxy without `-trust-forwarded-for` everybody has one address, the host too, so nobody can be banned.
+- **A room password** keeps out whoever does not know it, and no more: it goes to the relay as the code does, readable on the way over UDP and `ws://`, encrypted over `wss://` and WebTransport. Guessing is slowed per address, not for the room, so somebody with many addresses can try many; a password of a few random words or more is out of reach all the same.
 - **Tokens.** 128 random bits from `crypto/rand`, one per session. They travel in clear text over UDP, like every UDP game protocol without encryption: anyone who can read a client's traffic can impersonate it. A token is only ever sent to the address that proved, with a cookie, that it receives there, so an attacker who merely forges a source address never learns one. Use `wss://` for browsers; encryption of the UDP path is out of scope.
 - **The nonce.** A repeat of a request's nonce is answered with that session's `ROOM`, token included, but only to the session's own address, so a guessed nonce is not enough to learn a token. Clients should still draw the nonce from a cryptographically secure source (vnet uses `getentropy()`, or `rand_s` on Windows, and **fails to create the context** rather than fall back to something weaker): a predictable nonce lets someone else claim it first.
 - **Capacity per source.** One address (IPv6: one /64) can hold at most 128 members, 16 live rooms (counted until the room dies, not until its creator leaves), 128 open WebSockets and 32 WebSockets that have not entered a room yet; the handshake and reply rates are per the same key. An IPv6 /48 (a whole site; a /56 or /64 from the same provider block sits inside one) is limited to 4 times those numbers in total, so a subscriber with many /64s cannot take the relay's room budget (`-max-rooms`) by itself. Because sessions and rooms exist only for sources that echoed a cookie, forged handshakes use none of these budgets. Everyone behind one NAT shares them, including carrier-grade NAT: 128 members is the cap for all players behind one public address (flags below).
@@ -435,8 +441,8 @@ The relay is a router for the members of a room, not a proxy and not a gateway t
 | 9 | `NONCE_REUSED` | the nonce belongs to a different request | `VNET_EPROTO` |
 | 10 | `TIMEOUT` | the session was dropped for inactivity | `VNET_ECLOSED` |
 | 11 | `ALREADY_IN_ROOM` | WebSocket connection already has a session | `VNET_EPROTO` |
-| 12 | `LOCKED` | `JOIN_ROOM` for a room the host has closed | `VNET_ELOCKED` |
-| 13 | (reserved: room password) | | |
+| 12 | `LOCKED` | `JOIN_ROOM` for a room the host has locked or closed | `VNET_ELOCKED` |
+| 13 | `PASSWORD` | `JOIN_ROOM` without the room's password, or with another one | `VNET_EPASSWORD` |
 | 14 | `REMOVED` | the host has removed this member | `VNET_EREMOVED` |
 | 15 | `BANNED` | `JOIN_ROOM` from an address the room's host has banned | `VNET_EBANNED` |
 
@@ -469,12 +475,12 @@ The vnet backends implement this; another client should:
 
 - The version byte is in `CREATE_ROOM`/`JOIN_ROOM` and echoed in `ROOM`/`ERROR`. This relay speaks **version 1** only; any other value gets `ERROR(BAD_VERSION)` carrying the relay's version.
 - **Protocol version 1 is frozen** as of vnet v0.2.0 (the release that contained it; `RETRY` and `PATH_CHALLENGE`/`PATH_RESPONSE` are part of it). Released clients (v0.2.0 on) and relays interoperate on exactly these frames. From here on version 1 may only be *extended*, in the ways below; anything that changes the meaning of an existing frame is version 2.
-- **What may still be added to version 1** (old clients keep working because they ignore what they do not know): new frame types, new `ERROR` reasons (old clients treat an unknown reason as a protocol error, `VNET_EPROTO`, so a new reason should only be sent in reply to a new frame type that an old client cannot have sent), and more trailing bytes in a `ROOM` that answers one of the new `*_EXT` handshakes below, which only a client that knows them can have sent. **Not allowed:** a longer `ROOM` in answer to a plain `CREATE_ROOM`/`JOIN_ROOM` (corrected Dec 2026: this document used to say old clients ignore the extra bytes, but every vnet client from v0.2.0 to v0.5.0 drops a `ROOM` that is not exactly 38 bytes, so it would never enter the room; send new information in a new frame type instead), a new meaning for the padding, a new field inside an existing frame, a different length for an existing frame's fixed part.
-- **How version 1 is extended (decided in vnet 0.4.0): by new frame types, never by giving meaning to the padding.** The padding bytes of `CREATE_ROOM`/`JOIN_ROOM` (and the 64-byte minimum) exist to bound amplification and stay **zero, and ignored**, forever. A feature that needs options at handshake time takes new frame types: `CREATE_ROOM_EXT` and `JOIN_ROOM_EXT` (type bytes allocated from `0x0E` upward for client frames; `0x87` upward for relay frames), each carrying a length-prefixed list of tagged options, answered by `ROOM` with whatever trailing bytes the feature defines. A relay of this version that is sent a type it does not know drops it silently over UDP (counted as `malformed`) and, over WebSocket and WebTransport, answers `ERROR(MALFORMED)` and closes the connection, as for any malformed first frame; the client sees a handshake timeout or error and can retry with the plain frame. (The type numbers are proposals; the brief that first needs them confirms them.) One mechanism, so two features can never claim the same padding byte.
+- **What may still be added to version 1** (old clients keep working because they ignore what they do not know): new frame types, new `ERROR` reasons (old clients treat an unknown reason as a protocol error, `VNET_EPROTO`, so a new reason should only be sent in reply to a new frame type that an old client cannot have sent), and more trailing bytes in a `ROOM` that answers one of the new `*_EXT` handshakes below, which only a client that knows them can have sent. **Not allowed:** a longer `ROOM` in answer to a plain `CREATE_ROOM`/`JOIN_ROOM` (corrected Dec 2026: this document used to say old clients ignore the extra bytes, but every vnet client from v0.2.0 to v0.5.0 drops a `ROOM` that is not exactly 38 bytes, so it would never enter the room; send new information in a new frame type instead), a new meaning for the padding (`JOIN_ROOM`'s password, below, is the one exception), a new field inside an existing frame, a different length for an existing frame's fixed part.
+- **How version 1 is extended (decided in vnet 0.4.0): by new frame types, never by giving meaning to the padding.** The padding bytes of `CREATE_ROOM`/`JOIN_ROOM` (and the 64-byte minimum) exist to bound amplification and stay **zero, and ignored**, forever. A feature that needs options at handshake time takes new frame types: `CREATE_ROOM_EXT` and `JOIN_ROOM_EXT` (type bytes allocated from `0x0E` upward for client frames; `0x87` upward for relay frames), each carrying a length-prefixed list of tagged options, answered by `ROOM` with whatever trailing bytes the feature defines. A relay of this version that is sent a type it does not know drops it silently over UDP (counted as `malformed`) and, over WebSocket and WebTransport, answers `ERROR(MALFORMED)` and closes the connection, as for any malformed first frame; the client sees a handshake timeout or error and can retry with the plain frame. (The type numbers are proposals; the brief that first needs them confirms them.) One mechanism, so two features can never claim the same padding byte. **Vnet 0.10.0 made one exception**: `JOIN_ROOM`'s password follows its fields ([brief 21](21-host-controls.md)). It needs no new frame type because a relay that ignores it has no room with a password, and no such room can be joined by a client that does not send it. Nothing else may go there.
 - [Room listing](#room-listing) (vnet 0.7.0) added the frame types `0x08` to `0x0A` and `0x83` in this way. An older relay ignores them; an older client never sends them, so it never gets the answer.
 - [STUN servers](#stun-servers) (vnet 0.8.0) added `0x0B` and `0x84` in the same way. An older relay ignores the question; an older client never asks, so it never gets the answer.
 - [Members](#members) (vnet 0.9.0) added `0x0C` and `0x85` in the same way. An older relay ignores the question; an older client never asks, so it never gets a list.
-- [The host's controls](#the-hosts-controls) (vnet 0.10.0) added `0x0D` and `0x86`, the reasons 12, 14 and 15 (13 is reserved) and `how` 4. The reasons answer a plain `JOIN_ROOM` or end a session, so a client up to 0.9.0 can get them; it treats them as said under [Errors](#errors). A 0.9.0 client takes an unknown `how` as gone.
+- [The host's controls](#the-hosts-controls) (vnet 0.10.0) added `0x0D` and `0x86`, the reasons 12 to 15, `how` 4 and `JOIN_ROOM`'s password field. The reasons answer a plain `JOIN_ROOM` or end a session, so a client up to 0.9.0 can get them; it treats them as said under [Errors](#errors). A 0.9.0 client takes an unknown `how` as gone.
 - The WebTransport carriage (control stream with 2-byte lengths, `DATA` in datagrams) is part of version 1; it adds no frame types.
 - [Peer control messages](#peer-control-messages) (vnet 0.6.0) are a convention between clients inside version 1; they have a version byte of their own and change no frame. vnet 0.9.0 added the bodies of `NOPE` and `DOWN`, the types 8 and 9 and two bits of the channel's ping, all of which older clients ignore.
 - Not in version 1, and left to later briefs: broadcast addresses, host migration, rejoin after a drop (Bit Riot brief 13), encryption of the UDP path, and the items under Future extensions.
@@ -483,7 +489,6 @@ The vnet backends implement this; another client should:
 
 Nothing here is implemented. It is written down so that the next consumer starts from the same facts.
 
-- **A room password**, and locking a room without closing it: `HOST` ops 2 and 3 and reason 13 are kept for them ([brief 21](21-host-controls.md)).
 - **A relay UDP gateway** (browser clients join a native server, such as an Odamex server, from an allowlist): the target would be a pseudo-member at the reserved `10.0.0.254`, configured at room creation through `CREATE_ROOM_EXT`. Three facts about today's design shape it:
   - *Packet size.* `VNET_MAX_DATAGRAM` is 1100 and is ABI. Odamex sizes its buffers at 8 KB (`MAX_UDP_PACKET 8192`) and treats 1200 bytes as its "maximum safe size" (`MAX_UDP_SIZE 1200`), so its packetiser must be taught 1100, and anything larger needs fragmentation *above* vnet, in the game's `i_net` or in an optional helper library beside vnet, not in the core (jfbuild's `mmulti.c`, `MAXPAKSIZ 256`, fits with room to spare).
   - *Rate limits are per member.* A server-style member (one Odamex server with 16 clients at 35 Hz sends about 560 packets/s) sits at the edge of the 600/s per-client limit (burst 1200). A gateway needs per-room or per-role limits, or a "server" flag in `CREATE_ROOM_EXT`.
