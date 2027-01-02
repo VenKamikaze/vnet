@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 reviewed, the findings fixed; part 3 reviewed, the findings fixed. Merging waits for the user's go-ahead.
+- **Status:** done, in three parts, each reviewed and the findings fixed (see the Outcome sections at the end).
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why

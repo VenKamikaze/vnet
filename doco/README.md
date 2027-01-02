@@ -23,12 +23,13 @@ Each brief (`NN-*.md`) is one implement → review → merge cycle. Brief number
 | 18 | [Direct paths inside a LAN: a STUN server in the relay](18-lan-stun.md) | 16, 17 | done |
 | 19 | [Who is in the room: join and leave notices](19-member-notices.md) | 10, 17, 18 | done |
 | 20 | [Connection details: each player's ping, path, and why it is not direct](20-peer-info.md) | 16, 18, 19 | done |
-| 21 | [Host controls: remove, ban, lock, password, close](21-host-controls.md) | 17, 19, 20 | built and reviewed |
+| 21 | [Host controls: remove, ban, lock, password, close](21-host-controls.md) | 17, 19, 20 | done |
 
-**State (2 Jan 2027).** Briefs 06 to 20 are done and merged into `claude`.
+**State (2 Jan 2027).** Briefs 06 to 21 are done and merged into `claude`.
 
 | Version | Briefs | Where |
 |---|---|---|
+| 0.10.0 | 21 | `claude` only, not released |
 | 0.9.0 | 19, 20 | `claude` only, not released: the user has not closed its list of features yet |
 | 0.8.0 | 18 | `main` |
 | 0.7.0 | 17 | `main` |
