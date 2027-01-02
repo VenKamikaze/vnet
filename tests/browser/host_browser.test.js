@@ -126,7 +126,7 @@ async function lockAndPassword(browser, webOrigin, relay, transport, url, extra)
   const host = await open(null, { list: 'hosttest' }, ['--password', SECRET, '--lock', '9000', '--unlock', '15000']);
   const { code } = await pageRoom(host);
   check(await count(host, /^HOST password result=0$/) === 1, 'the code is shown once the password is in force');
-  let row = await listedAs(relay, code, (r) => r.password);
+  let row = await listedAs(relay, code, (r) => r.password && r.join_url);  // (the link comes last)
   check(row.locked === false && row.join_url.includes(code) && !/sesame|password/i.test(row.join_url),
     'listed with "password": true, and a link without it');
   const text = await roomsPage(relay);
