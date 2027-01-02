@@ -42,6 +42,7 @@ add_executable(vnet_tests
     test_inbox.cpp
     test_direct.cpp
     test_listing.cpp
+    test_host.cpp
     test_members.cpp
     test_whynot.cpp
     test_util.h

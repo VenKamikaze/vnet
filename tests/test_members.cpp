@@ -196,6 +196,14 @@ TEST_F(Members_, AReusedAddressIsAnotherPlayer) {
     EXPECT_EQ(Events(v), "-1#1:1 +4#5");
 }
 
+TEST_F(Members_, RemovedByTheHostIsAReason) {
+    Start();
+    Take(Members(1, {{1, 0, 1}, {2, 0, 2}, {3, 0, 3}}));
+    Events(v);
+    Take(Members(2, {{1, 0, 1}, {2, 0, 2}, {3, VNET_LEFT_REMOVED, 3}}));
+    EXPECT_EQ(Events(v), "-3#3:4");
+}
+
 // Lists are the whole truth: what was missed, or not looked at, adds up.
 TEST_F(Members_, MissedListsAndALatePoller) {
     Start();
