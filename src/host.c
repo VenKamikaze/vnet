@@ -9,6 +9,10 @@ void vnet__wipe(void *p, size_t n) {
     for (volatile uint8_t *b = p; n; n--) *b++ = 0;
 }
 
+void vnet__host_forget(vnet_host_state *hs) {
+    for (int i = 0; i < HOST_QUEUE; i++) vnet__wipe(hs->q[i].pw, sizeof hs->q[i].pw);
+}
+
 // Nothing was done with anything that waits.
 static void give_up(vnet_host_state *hs) {
     for (; hs->done < hs->n; hs->done++) {

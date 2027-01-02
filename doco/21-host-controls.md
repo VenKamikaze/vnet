@@ -98,7 +98,7 @@ The relay checks, in this order, after the nonce (so a repeat of a join that has
 | 14 | `REMOVED` | `VNET_EREMOVED` |
 | 15 | `BANNED`, by the host or the operator | `VNET_EBANNED` |
 
-- The password is compared in constant time. **Ten wrong ones from one address** (`ipKey`), then one every 10 s, per room; beyond that `ERROR(RATE)`. No limit for the room as a whole: that would let one person keep everybody out.
+- The password is compared in constant time. **Ten wrong ones from one address** (`ipKey`), then one every 10 s, per room; an IPv6 /48 has `PrefixFactor` (4) times that in all, as with the relay's other caps; beyond either, `ERROR(RATE)`. No limit for the room as a whole: that would let one person keep everybody out.
 - A lock refuses joiners only. Who is in stays in. **Who loses the connection is out too**: until there is a rejoin, a game that locks at the start must offer the host to unlock.
 - Lock, password and bans stay when the host has gone. Nobody can lift them any more, and the room ends with its last member.
 
@@ -282,7 +282,7 @@ After them: 539 ctest cases with gcc and 538 (without the Go one) under ASan and
 
 - **A closed room is kept apart from a locked one.** Lock on it is done, unlock is refused (relay result 2, `VNET_HOST_REFUSED`), and it stays off the page.
 - **A repeated wrong password is recognised by the password itself,** not by the nonce: the last wrong one of each address is kept. That covers a repeated UDP request and also the try over WebSocket after WebTransport, which has a new nonce.
-- A room keeps count of wrong passwords for 256 addresses; with more, the one with the most tries left is forgotten. That bounds the memory, at a price: **somebody with more than 256 addresses gets past "ten, then one every 10 s"** and is held only by the handshake limit (20 a second per address). Refusing newcomers instead would let them keep everybody out.
+- A guess is charged to the address and, over IPv6, to its /48 (added after review: /64s are free to somebody with a /48). A room keeps 256 of each, in tables of their own; with more, the one with the most tries left is forgotten. That bounds the memory, at a price: **somebody with more than 256 IPv4 addresses gets past "ten, then one every 10 s"** and is held only by the handshake limit (20 a second per address), and somebody with several /48s has the allowance of each. Refusing newcomers instead would let them keep everybody out.
 - `vnet_status().listing` of a room whose password failed is `UNSUPPORTED`, not `PENDING` for ever. The listing goes out once a password operation is done after all (a late answer, or the game setting or removing one).
 - Only a password of `vnet_config` holds the listing back, not one set in a running room.
 - `vnet_config.password` is ignored by backends without rooms, as `members` is; its length is checked for relay backends.

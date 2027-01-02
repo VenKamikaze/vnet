@@ -47,6 +47,8 @@ typedef struct vnet_host_state {
 // Queue an operation (`who` for REMOVE only, `password` for PASSWORD only, both
 // checked by the caller; `on` is to ban or to lock). 0 or VNET_EAGAIN.
 int vnet__host_add(vnet_host_state *hs, int what, const vnet_member *who, int on, const char *password);
+// Wipe every password that waits: the context has failed, and none goes out.
+void vnet__host_forget(vnet_host_state *hs);
 // Zero `n` bytes that held a password, in a way that is not optimised away.
 void vnet__wipe(void *p, size_t n);
 // The frame to send now, if one is due: its length (type byte first, no token)

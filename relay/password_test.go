@@ -248,6 +248,10 @@ func TestWrongPasswordsAreLimited(t *testing.T) {
 	if r := d.try("192.0.2.2", "one more"); r != ErrRate {
 		t.Fatal("only one:", r)
 	}
+	before := d.th.h.snapshot().JoinsRefusedPassword
+	if r := d.try("192.0.2.2", "counted"); r != ErrRate || d.th.h.snapshot().JoinsRefusedPassword != before+1 {
+		t.Fatal("RATE is a refusal for the password too:", r)
+	}
 	// Per room.
 	other := newDoor(t, nil)
 	other.set("right")
@@ -264,6 +268,75 @@ func TestWrongPasswordsAreLimited(t *testing.T) {
 	}
 	if r := d.try("2001:db8:1:2::1", "right"); r != 0 {
 		t.Fatal("the next /64:", r)
+	}
+}
+
+// The /64s of one /48 are one subscriber's: together they get four times what
+// one address gets, however many there are.
+func TestWrongPasswordsOfOnePrefix(t *testing.T) {
+	d := newDoor(t, func(c *Config) { c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9 })
+	d.set("right")
+	// 1024 /64s, a guess every 58 ms for a minute.
+	judged := 0
+	for i := range 1024 {
+		switch r := d.try(fmt.Sprintf("2001:db8:1:%x::1", i), fmt.Sprint("wrong", i)); r {
+		case ErrPassword:
+			judged++
+		case ErrRate:
+		default:
+			t.Fatal(r)
+		}
+		d.th.clock.Advance(58 * time.Millisecond)
+	}
+	if judged < 40+22 || judged > 40+25 { // 40, then 0.4 a second
+		t.Fatal("judged:", judged)
+	}
+	if r := d.try("2001:db8:1:9999::1", "right"); r != ErrRate {
+		t.Fatal("the right one from the used up /48:", r)
+	}
+	// Another /48 and an IPv4 address are not held up.
+	for _, from := range []string{"2001:db8:2::1", "192.0.2.9"} {
+		if r := d.try(from, "right"); r != 0 {
+			t.Fatal(from, r)
+		}
+	}
+	d.th.h.mu.RLock()
+	rm := d.th.h.rooms[d.code]
+	addrs, nets := len(rm.guessers[0]), len(rm.guessers[1])
+	d.th.h.mu.RUnlock()
+	if addrs > judged || nets != 1 {
+		t.Fatal("kept:", addrs, nets)
+	}
+}
+
+// The factor is the relay's, and the /48s have a table of their own: however
+// many addresses there are, they do not push a /48 out.
+func TestTheTableOfPrefixes(t *testing.T) {
+	d := newDoor(t, func(c *Config) {
+		c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9
+		c.PrefixFactor = 2
+	})
+	d.set("right")
+	for i := range 20 {
+		if r := d.try(fmt.Sprintf("2001:db8:1:%x::1", i), fmt.Sprint("wrong", i)); r != ErrPassword {
+			t.Fatal(i, r)
+		}
+	}
+	for i := range 2 * maxGuessers {
+		d.try(fmt.Sprintf("10.1.%d.%d", i/250, i%250+1), "wrong")
+	}
+	if r := d.try("2001:db8:1:ff::1", "right"); r != ErrRate {
+		t.Fatal("the /48 is forgotten:", r)
+	}
+	// The /48s are bounded too.
+	for i := range 2 * maxGuessers {
+		d.try(fmt.Sprintf("2001:%x::1", i+0x1000), "wrong")
+	}
+	d.th.h.mu.RLock()
+	defer d.th.h.mu.RUnlock()
+	rm := d.th.h.rooms[d.code]
+	if a, n := len(rm.guessers[0]), len(rm.guessers[1]); a != maxGuessers || n != maxGuessers {
+		t.Fatal("kept:", a, n)
 	}
 }
 
@@ -302,7 +375,7 @@ func TestTheGuessersOfARoomAreBounded(t *testing.T) {
 		d.try(fmt.Sprintf("10.1.%d.%d", i/250, i%250+1), "wrong")
 	}
 	d.th.h.mu.RLock()
-	n := len(d.th.h.rooms[d.code].guessers)
+	n := len(d.th.h.rooms[d.code].guessers[0])
 	d.th.h.mu.RUnlock()
 	if n != maxGuessers {
 		t.Fatalf("%d kept", n)

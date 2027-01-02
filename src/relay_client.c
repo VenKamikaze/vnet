@@ -100,6 +100,9 @@ typedef struct rc_state {
     vnet_members_state members;  // who is in the room
     vnet_host_state host;        // the host's controls; only a creator's is used
     uint8_t pw[1 + RELAY_PASSWORD_MAX];  // a joiner's, until in the room: length, bytes
+    // Frames that may carry a password are built here, and wiped once sent.
+    uint8_t hs_frame[RELAY_MIN_UDP_HANDSHAKE];
+    uint8_t host_frame[RELAY_TOKEN_LEN + RELAY_HOST_LEN_MAX];
 } rc_state;
 
 // ---------------------------------------------------------------- helpers
@@ -127,6 +130,7 @@ static void fail(vnet *v, rc_state *st, int err) {
     st->phase = RC_FAILED;
     st->error = err;
     vnet__wipe(st->pw, sizeof st->pw);
+    vnet__host_forget(&st->host);
     vnet__direct_leave(st->direct);
     vnet__logf(v, VNET_LOG_WARN, "relay session failed: %s", vnet_strerror(err));
     if (st->tp) st->ops->destroy(st->tp);
@@ -165,8 +169,8 @@ static rc_sock *get_sock(rc_state *st, int s) {
 // ----------------------------------------------------------------- frames
 
 static void send_handshake(vnet *v, rc_state *st) {
-    uint8_t buf[RELAY_MIN_UDP_HANDSHAKE];
-    memset(buf, 0, sizeof buf);
+    uint8_t *buf = st->hs_frame;
+    memset(buf, 0, sizeof st->hs_frame);
     size_t n = 0;
     buf[n++] = st->is_join ? RELAY_T_JOIN : RELAY_T_CREATE;
     buf[n++] = RELAY_PROTO_VERSION;
@@ -190,7 +194,7 @@ static void send_handshake(vnet *v, rc_state *st) {
     }
     if (st->udp_style) n = RELAY_MIN_UDP_HANDSHAKE;
     int rc = st->ops->send(st->tp, buf, n);
-    vnet__wipe(buf, sizeof buf);
+    vnet__wipe(buf, sizeof st->hs_frame);
     if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "handshake send failed (%d)", rc);
 }
 
@@ -335,22 +339,21 @@ static void send_members_query(vnet *v, rc_state *st, uint64_t now) {
 
 // The host's operation that is due, if any.
 static void send_host(vnet *v, rc_state *st, uint64_t now) {
-    uint8_t body[RELAY_HOST_LEN_MAX];
-    size_t len = vnet__host_poll(&st->host, now, body);
-    if (!len) return;
-    uint8_t frame[RELAY_TOKEN_LEN + RELAY_HOST_LEN_MAX];
-    size_t n = 0;
-    frame[n++] = body[0];
+    // The operation is written behind the room a token takes, which over UDP
+    // goes between its type and the rest.
+    uint8_t *frame = st->host_frame + RELAY_TOKEN_LEN;
+    size_t n = vnet__host_poll(&st->host, now, frame);
+    if (!n) return;
+    uint8_t type = frame[0];
     if (st->udp_style) {
-        memcpy(frame + n, st->token, RELAY_TOKEN_LEN);
+        frame = st->host_frame;
+        frame[0] = type;
+        memcpy(frame + 1, st->token, RELAY_TOKEN_LEN);
         n += RELAY_TOKEN_LEN;
     }
-    memcpy(frame + n, body + 1, len - 1);
-    n += len - 1;
     int rc = st->ops->send(st->tp, frame, n);  // a failure counts as an attempt, like a lost frame
-    if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", body[0], rc);
-    vnet__wipe(body, sizeof body);
-    vnet__wipe(frame, sizeof frame);
+    if (rc < 0) vnet__logf(v, VNET_LOG_DEBUG, "frame 0x%02x send failed (%d)", type, rc);
+    vnet__wipe(st->host_frame, sizeof st->host_frame);
 }
 
 static void enter_ready(vnet *v, rc_state *st, uint64_t now) {
@@ -1011,6 +1014,12 @@ int vnet__relay_host(vnet *v, int what, const vnet_member *who, int on, const ch
     }
     if (st->phase != RC_READY) return VNET_ENOTCONN;
     return vnet__host_add(&st->host, what, who, on, password);  // goes out from vnet_poll()
+}
+
+void vnet__relay_passwords(vnet *v, const uint8_t **joiner, const vnet_host_state **host) {
+    const rc_state *st = v->bs;
+    *joiner = st->pw;
+    *host = &st->host;
 }
 
 int vnet__relay_next_host_result(vnet *v, vnet_host_result *out) {

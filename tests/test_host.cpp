@@ -16,6 +16,13 @@ extern unsigned long g_alloc_calls;
 namespace {
 
 struct HostTp {
+    // Where the context keeps passwords, looked at as it lets go of the
+    // transport (it is still whole then); and the buffers frames went out of.
+    const uint8_t *joiner_pw = nullptr;
+    const vnet_host_state *host_pw = nullptr;
+    int destroyed = 0;
+    bool left_at_destroy = false;
+    std::vector<std::pair<const uint8_t *, size_t>> from;
     std::deque<Bytes> in;
     std::vector<Bytes> out;
     int state = RELAY_TP_OPEN;
@@ -29,6 +36,7 @@ int TpWait(void *p, int timeout_ms) {
 }
 int TpSend(void *p, const uint8_t *f, size_t n) {
     static_cast<HostTp *>(p)->out.emplace_back(f, f + n);
+    static_cast<HostTp *>(p)->from.emplace_back(f, n);
     return 0;
 }
 int TpRecv(void *p, uint8_t *buf, size_t cap) {
@@ -40,8 +48,26 @@ int TpRecv(void *p, uint8_t *buf, size_t cap) {
     memcpy(buf, b.data(), b.size());
     return (int)b.size();
 }
-void TpDestroy(void *) {}
+void TpDestroy(void *p);
 size_t TpShort(void *) { return 200; }  // datagrams that may not fit: the size is probed
+
+bool Blank(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i]) return false;
+    return true;
+}
+// Is any password still kept?
+bool Kept(const uint8_t *joiner, const vnet_host_state *host) {
+    if (!Blank(joiner, 1 + RELAY_PASSWORD_MAX)) return true;
+    for (const host_op &op : host->q)
+        if (!Blank(op.pw, sizeof op.pw)) return true;
+    return false;
+}
+void TpDestroy(void *p) {
+    auto *t = static_cast<HostTp *>(p);
+    t->destroyed++;
+    if (t->joiner_pw) t->left_at_destroy = Kept(t->joiner_pw, t->host_pw);
+}
 
 const relay_transport_ops kWs = {"relay-ws", 0, TpState, TpSend, TpRecv, TpDestroy, nullptr, nullptr, nullptr};
 const relay_transport_ops kUdpStyle = {"relay-udp", RELAY_TPF_UDP_STYLE, TpState, TpSend, TpRecv, TpDestroy,
@@ -633,6 +659,68 @@ TEST_F(Host, LockedAndPasswordAreSaidToAJoiner) {
     EXPECT_EQ(logged.find(password), std::string::npos) << logged;
     EXPECT_STRNE(vnet_strerror(VNET_EPASSWORD), vnet_strerror(-999));
     EXPECT_EQ(VNET_EPASSWORD, -21);
+}
+
+// In each of the places where the context is done with a password: in the room,
+// failed, destroyed, and once a frame that carries one has gone.
+TEST_F(Host, TheContextWipesWhatItKept) {
+    password = "secret";
+    auto watch = [&] { vnet__relay_passwords(v, &tp.joiner_pw, &tp.host_pw); };
+    auto kept = [&] { return Kept(tp.joiner_pw, tp.host_pw); };
+    // A joiner that gets in.
+    Dial(2);
+    watch();
+    EXPECT_TRUE(kept()) << "for the repeats";
+    ASSERT_EQ(tp.from.size(), 1u);
+    EXPECT_TRUE(Blank(tp.from[0].first, tp.from[0].second)) << "the handshake's buffer";
+    Take(RoomFrame(tp.out.at(0), 2, "WXYZ23"));
+    ASSERT_EQ(vnet_status(v, nullptr), VNET_STATUS_READY);
+    EXPECT_FALSE(kept()) << "in the room";
+    // One that is refused, one whose relay is lost.
+    for (bool refused : {true, false}) {
+        Dial(2);
+        watch();
+        if (refused)
+            Take(ErrorFrame(tp.out.at(0), RELAY_E_PASSWORD));
+        else {
+            tp.state = RELAY_TP_FAILED;
+            Poll();
+        }
+        ASSERT_NE(Error(), 0);
+        EXPECT_EQ(tp.destroyed, 1);
+        EXPECT_FALSE(tp.left_at_destroy) << refused;
+        EXPECT_FALSE(kept()) << refused;
+    }
+    // Creators: the password waits in the queue. Failed before the room, and in it.
+    Dial(1);
+    watch();
+    EXPECT_TRUE(kept());
+    Take(ErrorFrame(tp.out.at(0), RELAY_E_LIMIT));
+    ASSERT_NE(Error(), 0);
+    EXPECT_FALSE(kept()) << "a creator that failed";
+    EXPECT_FALSE(tp.left_at_destroy);
+    Start();
+    watch();
+    EXPECT_TRUE(kept()) << "to be repeated";
+    ASSERT_GE(tp.from.size(), 2u);
+    EXPECT_TRUE(Blank(tp.from.back().first, tp.from.back().second)) << "the host frame's buffer";
+    tp.state = RELAY_TP_FAILED;
+    Poll();
+    EXPECT_FALSE(kept()) << "failed with it unanswered";
+    // Destroyed with a password still to hand: a joiner on its way, a host in its room.
+    for (bool host : {false, true}) {
+        if (host)
+            Start();
+        else
+            Dial(2);
+        watch();
+        EXPECT_TRUE(kept());
+        vnet_destroy(v);
+        v = nullptr;
+        EXPECT_EQ(tp.destroyed, 1);
+        EXPECT_FALSE(tp.left_at_destroy) << host;
+        tp.joiner_pw = nullptr;
+    }
 }
 
 TEST_F(Host, PasswordsAreWiped) {

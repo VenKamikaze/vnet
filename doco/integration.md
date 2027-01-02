@@ -52,7 +52,7 @@ Every backend answers `vnet_status()`; only relay backends ever leave `READY`'s 
 
 `CONNECTING` becomes `READY` or `FAILED` and never goes back. `FAILED` is final.
 
-Failure reasons: `VNET_ENOROOM` (no such room code), `VNET_EROOMFULL`, `VNET_ELIMIT` (a server or rate limit), `VNET_ETIMEDOUT` (no answer in `relay_timeout_ms`, or the relay went silent while you were polling), `VNET_ECONNREFUSED` (cannot reach the relay; for a WebSocket also a relay that is down), `VNET_ECLOSED` (the relay ended your session: it timed out, restarted, or the room closed), `VNET_EREMOVED` (the [host removed you](#the-hosts-controls)), `VNET_ELOCKED` and `VNET_EBANNED` (the host has closed the room, or banned your address), `VNET_EPROTO` (version mismatch or a misbehaving relay), `VNET_EMSGSIZE` (WebTransport cannot carry a full-size datagram). `st.transport` names what is in use ("udp", "loopback", "relay-udp", "relay-ws", "relay-wt").
+Failure reasons: `VNET_ENOROOM` (no such room code), `VNET_EROOMFULL`, `VNET_ELIMIT` (a server or rate limit; also too many wrong passwords), `VNET_ETIMEDOUT` (no answer in `relay_timeout_ms`, or the relay went silent while you were polling), `VNET_ECONNREFUSED` (cannot reach the relay; for a WebSocket also a relay that is down), `VNET_ECLOSED` (the relay ended your session: it timed out, restarted, or the room closed), `VNET_EREMOVED` (the [host removed you](#the-hosts-controls)), `VNET_ELOCKED` (the host has locked or closed the room), `VNET_EPASSWORD` (the room has a [password](#a-private-room), and this was not it), `VNET_EBANNED` (your address is banned), `VNET_EPROTO` (version mismatch or a misbehaving relay), `VNET_EMSGSIZE` (WebTransport cannot carry a full-size datagram). `st.transport` names what is in use ("udp", "loopback", "relay-udp", "relay-ws", "relay-wt").
 
 ### What to do on `FAILED`
 
@@ -346,9 +346,11 @@ while (vnet_next_host_result(v, &r))
     }
 ```
 
-The room exists, without a password, from the moment it is made; vnet sends the password as the first thing after that. A relay up to 0.9.0 never has one (`UNSUPPORTED`): a game that promised a private room must then not show the code, and should offer to carry on with an open room or to leave. A stalled connection also says `UNSUPPORTED`; leave and make a new room. The room is not put on the relay's page before the password is in force: `vnet_status()` says `VNET_LISTING_PENDING` until then, and `VNET_LISTING_UNSUPPORTED` if it failed.
+The room exists, without a password, from the moment it is made; vnet sends the password as the first thing after that. A relay up to 0.9.0 never has one (`UNSUPPORTED`): a game that promised a private room must then not show the code, and should offer to carry on with an open room or to leave. Such a room is never listed, also not after `vnet_set_password(v, NULL)`, which is `UNSUPPORTED` itself there: to be listed, make a new room without a password. A stalled connection also says `UNSUPPORTED`; leave and make a new room. The room is not put on the relay's page before the password is in force: `vnet_status()` says `VNET_LISTING_PENDING` until then, and `VNET_LISTING_UNSUPPORTED` if it failed.
 
 A joiner gives what the player typed in the same field. `VNET_EPASSWORD` means the room has a password and this was not it (or none was given): ask for it, and make a new context with it. So a game need not know beforehand which rooms have one. After ten wrong ones from one address the relay answers `VNET_ELIMIT`, and then takes one more every 10 s. A password given for a room that has none does no harm.
+
+**One person who guesses locks out everybody at their address**, with the right password too: a household, a school, and everybody where the relay sees one address for all (a proxy without `-trust-forwarded-for`, Docker's port forwarding). The same goes, at four times as many tries, for an IPv6 /48. What helps: the host takes the password off, or locks the room and lets them in later. Changing the password does not help, as the count stays.
 
 ```c
 if (st.error == VNET_EPASSWORD) {

@@ -75,13 +75,13 @@ type room struct {
 	list      roomMembers  // who is in it, and who has gone (members.go); under the hub's lock
 
 	// What the host has decided (host.go); under the hub's lock.
-	locked   bool                    // no more joiners, until the host opens it
-	closed   bool                    // no more joiners, ever, and off the page
-	password roomPassword            // what a joiner has to give
-	guessers map[netip.Addr]*guesser // addresses that gave a wrong one
-	bans     map[netip.Addr]struct{} // limiter keys; at most maxBans
-	removed  [256]bool               // addresses of removed members: handed out again last
-	hostRate bucket                  // of the HOST frames
+	locked   bool                       // no more joiners, until the host opens it
+	closed   bool                       // no more joiners, ever, and off the page
+	password roomPassword               // what a joiner has to give
+	guessers [2]map[netip.Addr]*guesser // who gave a wrong one: addresses, /48s
+	bans     map[netip.Addr]struct{}    // limiter keys; at most maxBans
+	removed  [256]bool                  // addresses of removed members: handed out again last
+	hostRate bucket                     // of the HOST frames
 }
 
 // freeOctet returns the lowest free joiner address, or 0 if the room is full.
@@ -328,7 +328,7 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 			h.stats.joinsRefusedLocked.Add(1)
 			return encodeError(ErrLocked, r.nonce), nil
 		}
-		if reason := rm.passwordLocked(r.ip, &r.pw, now); reason != 0 {
+		if reason := rm.passwordLocked(r.ip, &r.pw, h.cfg.PrefixFactor, now); reason != 0 {
 			h.stats.handshakeRejected.Add(1)
 			h.stats.joinsRefusedPassword.Add(1)
 			return encodeError(reason, r.nonce), nil

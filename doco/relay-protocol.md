@@ -246,13 +246,13 @@ The room's creator, `10.0.0.1`, decides who is in it (since vnet 0.10.0; [brief 
 
 **Close** does the same to every member but the host, with `ERROR(CLOSED)`. The room then refuses joiners (`ERROR(LOCKED)`) and is off the [room page](#room-listing), and stays so: this is not the lock of op 2, and an unlock is answered 2. It ends when the host leaves.
 
-**Lock and password** refuse joiners only; who is in stays in, and a repeat of a join that has succeeded gets its `ROOM`. The password is kept in memory, compared in constant time, and is in no log, answer, page or counter. An empty or missing one at a room that has one is answered `ERROR(PASSWORD)` and is not counted. **Ten wrong ones from one address** (IPv6: /64), then one every 10 s, per room; beyond that `ERROR(RATE)`, for the right one too. The same wrong one again is not counted again (a repeated request, or the try over another transport). A room keeps count of 256 addresses; with more, the one with the most tries left is forgotten, so somebody with more than that many addresses gets past the limit per address and is held by the handshake limit alone. There is no limit for the room as a whole, which would let one person keep everybody out. Lock, password and bans stay when the host has gone. A room's creator that wants a password sends it as its first `HOST` frame and does not send `LISTING` before the answer is 0.
+**Lock and password** refuse joiners only; who is in stays in, and a repeat of a join that has succeeded gets its `ROOM`. The password is kept in memory, compared in constant time, and is in no log, answer, page or counter. An empty or missing one at a room that has one is answered `ERROR(PASSWORD)` and is not counted. **Ten wrong ones from one address** (IPv6: /64), then one every 10 s, per room; an IPv6 /48 has `-ipv6-prefix-factor` (4) times that in all, and a guess is charged to both. With either used up the answer is `ERROR(RATE)`, for the right one too: one who guesses locks out everybody at their address. The same wrong one again is not counted again (a repeated request, or the try over another transport). A room keeps count of 256 addresses and, apart from them, of 256 /48s; with more, the one with the most tries left is forgotten. So what is left are people with more than 256 IPv4 addresses, who are held by the handshake limit alone, and people with several /48s, who get the /48's allowance for each. There is no limit for the room as a whole, which would let one person keep everybody out. Lock, password and bans stay when the host has gone. A room's creator that wants a password sends it as its first `HOST` frame and does not send `LISTING` before the answer is 0.
 
 **A ban** is of the address the member joined from and, over UDP, of the one it is at now: an IPv4 address as it is, an IPv6 address as its /64, as the [limits](#limits) count them. It lasts as long as the room and is kept in memory only. `JOIN_ROOM` from a banned address gets `ERROR(BANNED)`. The host's own address is never banned (result 4). Others in the room with a banned address stay, but cannot come back (result 3). At most 64 addresses; no old one is dropped for a new one.
 
 **The order of the checks** on `JOIN_ROOM`, after the nonce (so a repeat of a join that has succeeded still gets its `ROOM`): does the room exist, is the address banned, is the room locked (or closed), does the password match, is there a place.
 
-`HOST` counts against the member's ordinary [limits](#limits), and a room takes 10 a second, burst 20; beyond that nothing is answered and the client repeats. Over UDP it is taken only from the host's proven address: from anywhere else it draws a `PATH_CHALLENGE` and is not acted on. `/stats` counts `members_removed`, `bans_made`, `bans_refused` (results 4 and 5; result 6 is not counted), `joins_refused_banned`, `joins_refused_locked` and `joins_refused_password` (wrong or missing; not those answered `RATE`).
+`HOST` counts against the member's ordinary [limits](#limits), and a room takes 10 a second, burst 20; beyond that nothing is answered and the client repeats. Over UDP it is taken only from the host's proven address: from anywhere else it draws a `PATH_CHALLENGE` and is not acted on. `/stats` counts `members_removed`, `bans_made`, `bans_refused` (results 4 and 5; result 6 is not counted), `joins_refused_banned`, `joins_refused_locked` and `joins_refused_password` (wrong, missing, or answered `RATE` for too many wrong ones).
 
 ## Sessions, keepalive and timeouts
 
@@ -391,7 +391,7 @@ All configurable; the defaults are in `relay/config.go`, the flags in `relay/cmd
 | WebTransport receive queue (from a client, before the hub) | 512 datagrams or 512 KiB | datagrams from that client dropped (`wt_rx_queue_drops`) |
 | WebTransport control stream: frame length from a client / queued answers / write | 64 bytes (`ROOM_INFO` 512, `ROOM_LINK` 1029, in a room) / 32 frames / 5 s | the session is closed |
 | [`HOST`](#the-hosts-controls) frames per room / bans per room | 10/s, burst 20 / 64 | not answered / result 5 |
-| wrong [passwords](#the-hosts-controls) per address (IPv6: per /64) and room | 10, then one every 10 s | `ERROR(RATE)` |
+| wrong [passwords](#the-hosts-controls) per address (IPv6: per /64) and room, and per IPv6 /48 | 10, then one every 10 s; four times that | `ERROR(RATE)` |
 | [room listing](#room-listing): changes per room | one per 2 s, burst 5 | not answered |
 | game name / info text / join link | 32 bytes / 100 code points / 1024 bytes | `LISTING_ACK` result 1 |
 | STUN requests answered per source address (IPv6: per /64) / in all | 20 per second, burst 60 / 5000 per second | dropped (`stun_refused`); allowances of their own, apart from the handshake's |
@@ -434,7 +434,7 @@ The relay is a router for the members of a room, not a proxy and not a gateway t
 | 2 | `ROOM_NOT_FOUND` | `JOIN_ROOM` for a code that is not a live room (or is malformed) | `VNET_ENOROOM` |
 | 3 | `ROOM_FULL` | no free address in the room | `VNET_EROOMFULL` |
 | 4 | `LIMIT` | room or session cap reached | `VNET_ELIMIT` |
-| 5 | `RATE` | too many handshakes from this source | `VNET_ELIMIT` |
+| 5 | `RATE` | too many handshakes from this source, or too many wrong room passwords | `VNET_ELIMIT` |
 | 6 | `MALFORMED` | WebSocket: unusable first frame | `VNET_EPROTO` |
 | 7 | `NO_SESSION` | unknown token | `VNET_ECLOSED` |
 | 8 | `CLOSED` | the room or session ended; or a late duplicate handshake | `VNET_ECLOSED` |
