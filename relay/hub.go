@@ -132,18 +132,20 @@ type nonceEntry struct {
 type Hub struct {
 	cfg Config
 
-	mu        sync.RWMutex
-	rooms     map[string]*room
-	byToken   map[[TokenLen]byte]*session
-	byNonce   map[[NonceLen]byte]*nonceEntry
-	conns     map[clientConn]struct{}
-	perIP     map[limKey]*ipCount
-	gone      map[[TokenLen]byte]*goneSession // removed UDP members, for a while
-	wtHeld    int                             // WebTransport connections admitted and not yet finished (the check against MaxWT is made on this; they are also in connsHeld)
-	connsHeld int                             // WebSocket upgrades and WebTransport connections admitted and not yet finished (the check against MaxSessions is made on this)
-	banned    *banList                        // the operator's list (nil: none)
-	newBans   []netip.Addr                    // hosts' bans still to be logged
-	secret    [32]byte                        // keys the handshake cookies
+	mu           sync.RWMutex
+	rooms        map[string]*room
+	byToken      map[[TokenLen]byte]*session
+	byNonce      map[[NonceLen]byte]*nonceEntry
+	conns        map[clientConn]struct{}
+	perIP        map[limKey]*ipCount
+	gone         map[[TokenLen]byte]*goneSession // removed UDP members, for a while
+	wtHeld       int                             // WebTransport connections admitted and not yet finished (the check against MaxWT is made on this; they are also in connsHeld)
+	connsHeld    int                             // WebSocket upgrades and WebTransport connections admitted and not yet finished (the check against MaxSessions is made on this)
+	banned       *banList                        // the operator's list (nil: none)
+	newBans      []string                        // log lines about hosts' bans, still to be written
+	banLog       bucket                          // the allowance of those lines
+	bansUnlogged int                             // bans that got none since the last
+	secret       [32]byte                        // keys the handshake cookies
 	// panicHook, if set (tests), is called with the name of a few critical
 	// sections so a test can make them panic and prove the lock is released.
 	panicHook func(where string)
@@ -627,6 +629,7 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 	h.mu.RLock()
 	s := h.byToken[tok]
 	g := h.gone[tok]
+	banned := h.banned
 	h.mu.RUnlock()
 	if s == nil || s.conn != nil { // a WebSocket or WebTransport session's token is no credential over UDP
 		h.stats.unknownToken.Add(1)
@@ -640,6 +643,13 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 		h.replyUnauth(src, len(p), reply, now, false)
 		return
 	}
+	// A member is not followed to an address on the operator's list: what comes
+	// from there is dropped, so that it times out unless it returns.
+	cur := s.udpAddr.Load()
+	moved := cur == nil || *cur != src
+	if moved && banned.has(src.Addr()) {
+		return
+	}
 	s.touch(now)
 
 	if p[0] == TypePathResponse {
@@ -651,8 +661,7 @@ func (h *Hub) udpAuthenticated(p []byte, src netip.AddrPort, now time.Time, scra
 	// it would let anyone holding a token aim the relay at a victim. So the
 	// session stays where it was, and a frame from elsewhere is answered with
 	// a challenge that only a host receiving at that address can echo.
-	cur := s.udpAddr.Load()
-	if cur == nil || *cur != src {
+	if moved {
 		h.challenge(s, src, len(p), now)
 		// The host's controls are taken from its proven address only, as the
 		// list of the members goes only there.
@@ -730,6 +739,13 @@ func (h *Hub) pathResponse(s *session, p []byte, src netip.AddrPort, now time.Ti
 	s.chMu.Unlock()
 	if !ok {
 		h.stats.badPathResponses.Add(1)
+		return
+	}
+	// Under the lock, so that a list that is being put in force either sees the
+	// member at its new address or has been seen here.
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.banned.has(src.Addr()) {
 		return
 	}
 	s.setAddr(src)

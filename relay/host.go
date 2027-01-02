@@ -4,6 +4,7 @@ package relay
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -27,6 +28,10 @@ const (
 	// HOST frames a room takes, after the member's own limits.
 	hostPerSec = 10
 	hostBurst  = 20
+
+	// Lines of the log about hosts' bans, for the whole relay.
+	banLogBurst  = 100
+	banLogPerSec = 0.1
 )
 
 // goneSession is what is remembered of a removed UDP member: its token is no
@@ -87,10 +92,12 @@ func (h *Hub) banLocked(rm *room, host, t *session, keys []netip.Addr) (result b
 		rm.bans = make(map[netip.Addr]struct{})
 	}
 	for _, k := range keys {
-		rm.bans[k] = struct{}{}
-	}
-	if h.cfg.BanFile != "" { // only then is an address ever logged
-		h.newBans = append(h.newBans, keys...)
+		// Only what the room did not have yet: a host can ban one again and
+		// again.
+		if _, there := rm.bans[k]; !there {
+			rm.bans[k] = struct{}{}
+			h.logBanLocked(k)
+		}
 	}
 	h.stats.bansMade.Add(1)
 	for _, m := range rm.members {
@@ -195,8 +202,8 @@ func (h *Hub) hostFrame(s *session, body []byte, frameLen int, now time.Time) {
 	var result byte
 	var answer bool
 	var out []expelled
-	var bans []netip.Addr // to be logged
-	func() {              // the lock is released even if something in here panics and is recovered
+	var bans []string // to be logged
+	func() {          // the lock is released even if something in here panics and is recovered
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if rm.members[s.octet] != s {
@@ -230,18 +237,33 @@ func (h *Hub) hostFrame(s *session, body []byte, frameLen int, now time.Time) {
 	if answer {
 		h.deliver(s, []byte{TypeHostAck, byte(seq >> 8), byte(seq), result})
 	}
-	for _, k := range bans {
-		h.cfg.Notef("a host has banned %s", banLine(k))
+	for _, line := range bans {
+		h.cfg.Notef("a host has banned %s", line)
 	}
 	h.tellExpelled(out)
 }
 
-// banLine is a host's ban as the ban file takes it.
-func banLine(k netip.Addr) string {
-	if k.Is6() {
-		return netip.PrefixFrom(k, 64).String()
+// logBanLocked notes a host's ban for the operator, if there is a ban file:
+// only then is an address ever logged. Hosts can make bans without end, so the
+// whole relay has one allowance of lines for them. The caller holds h.mu for
+// writing.
+func (h *Hub) logBanLocked(k netip.Addr) {
+	if h.cfg.BanFile == "" {
+		return
 	}
-	return k.String()
+	if !h.banLog.allow(h.now(), banLogPerSec, banLogBurst, 1) {
+		h.bansUnlogged++
+		return
+	}
+	line := k.String() // as the ban file takes it
+	if k.Is6() {
+		line = netip.PrefixFrom(k, 64).String()
+	}
+	if h.bansUnlogged > 0 {
+		line += fmt.Sprintf(" # bans not logged before this one: %d", h.bansUnlogged)
+		h.bansUnlogged = 0
+	}
+	h.newBans = append(h.newBans, line)
 }
 
 // tellExpelled tells removed members why. Nothing here waits for a client.

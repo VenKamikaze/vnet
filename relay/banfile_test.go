@@ -313,7 +313,7 @@ func TestTheOperatorsListOverEveryTransport(t *testing.T) {
 	kindsHere := []string{"udp", "ws", "wt"}
 	write := func() {
 		e.clock.Advance(banLook)
-		e.srv.sweep() // what Run does every second
+		e.srv.lookAtBanFile() // what Run has done every second
 	}
 	writeBan(t, path, "127.0.0.1\n::1\n", settled)
 	write()
@@ -433,6 +433,144 @@ func TestMembersOnANewListAreRemoved(t *testing.T) {
 	b.look()
 	if st := th.h.snapshot(); st.Sessions != 0 || st.Rooms != 0 {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// A host can ban again and again: only what a room did not have is logged, and
+// the whole relay has one allowance of lines.
+func TestHostsCannotFloodTheLog(t *testing.T) {
+	said := &notes{}
+	d := newDoor(t, func(c *Config) {
+		c.BanFile, c.Notef = "set", said.add
+		c.HandshakeBurst, c.HandshakePerSec = 1e9, 1e9
+	})
+	n := uint16(0)
+	ban := func(from string) []byte {
+		n++
+		m := d.th.mustJoin(ap(from, n), uint64(n)+100, d.code)
+		args := removeArgs(m.room.octet, d.th.idOf(d.code, m.room.octet), true)
+		if res := d.op(hostRemove, args...); res != hostDone {
+			t.Fatal(res)
+		}
+		return args
+	}
+	args := ban("10.0.0.1")
+	for range 20 { // the same one, who has left: nothing new
+		if res := d.op(hostRemove, args...); res != hostDone {
+			t.Fatal(res)
+		}
+	}
+	if s := said.take(); s != "a host has banned 10.0.0.1\n" {
+		t.Fatalf("%q", s)
+	}
+	for i := range 119 {
+		if i%60 == 0 && d.op(hostClearBans) != hostDone {
+			t.Fatal("clear")
+		}
+		ban(fmt.Sprintf("10.1.0.%d", i+1))
+	}
+	lines := strings.Count(said.take(), "\n") + 1
+	if lines < banLogBurst || lines > banLogBurst+2 {
+		t.Fatal("lines:", lines)
+	}
+	d.th.clock.Advance(10 * time.Second)
+	d.op(hostClearBans)
+	ban("10.2.0.1")
+	s := said.take()
+	var missed int
+	if _, err := fmt.Sscanf(s, "a host has banned 10.2.0.1 # bans not logged before this one: %d", &missed); err != nil || lines+missed != 120 {
+		t.Fatalf("%d lines, %q", lines, s)
+	}
+	// Still a line for the file, and the note is said once.
+	if _, err := parseBanList([]byte(strings.TrimPrefix(s, "a host has banned "))); err != nil {
+		t.Fatal(err)
+	}
+	d.th.clock.Advance(10 * time.Second)
+	ban("10.2.0.2")
+	if s := said.take(); s != "a host has banned 10.2.0.2\n" {
+		t.Fatalf("%q", s)
+	}
+}
+
+// A file that is written to all the time is taken all the same, in the end.
+func TestABanFileThatIsNeverAtRest(t *testing.T) {
+	b := newBanned(t, "192.0.2.10\n")
+	n := 0
+	touch := func(content string, later time.Duration) {
+		n++
+		writeBan(t, b.path, fmt.Sprintf("%s# %d\n", content, n), 0)
+		b.th.clock.Advance(later)
+		b.srv.lookAtBanFile()
+	}
+	touch("192.0.2.20\n", banLook)
+	for range 29 {
+		touch("192.0.2.20\n", time.Second)
+	}
+	if b.refused("192.0.2.20") {
+		t.Fatal("too soon")
+	}
+	touch("192.0.2.20\n", time.Second)
+	if !b.refused("192.0.2.20") {
+		t.Fatal("not taken after 30 s")
+	}
+	// The next change has its own time, counted from when it is seen: one that
+	// was taken back does not count.
+	touch("192.0.2.30\n", banLook)
+	writeBan(t, b.path, fmt.Sprintf("192.0.2.20\n# %d\n", n-1), settled)
+	b.look()
+	b.th.clock.Advance(time.Minute)
+	touch("192.0.2.30\n", 0)
+	if b.refused("192.0.2.30") {
+		t.Fatal("the wait of an earlier change counted")
+	}
+}
+
+// A member is not followed to an address on the list.
+func TestNoMoveToAListedAddress(t *testing.T) {
+	b := newBanned(t, "198.51.100.4\n")
+	th, code := b.th, b.code
+	m := th.mustJoin(ap("192.0.2.4", 1), 2, code)
+	where := func() netip.AddrPort {
+		th.h.mu.RLock()
+		defer th.h.mu.RUnlock()
+		return *th.h.byToken[m.room.token].udpAddr.Load()
+	}
+	was := where()
+	listed := ap("198.51.100.4", 1)
+	m.addr = listed
+	th.drain()
+	m.keepalive()
+	if sent := th.drain(); len(sent) != 0 {
+		t.Fatalf("answered: % x", sent[0].b)
+	}
+	// It does not keep the member alive either.
+	th.clock.Advance(10 * time.Second)
+	b.host.keepalive()
+	m.keepalive()
+	th.clock.Advance(10 * time.Second)
+	b.host.keepalive()
+	th.h.Sweep()
+	if st := th.h.snapshot(); st.Sessions != 1 || st.PathMigrations != 0 {
+		t.Fatalf("%+v, %v", st, was)
+	}
+	// The list may come between the challenge and the answer.
+	m = th.mustJoin(ap("192.0.2.5", 1), 3, code)
+	was, listed = where(), ap("198.51.100.5", 1)
+	m.addr = listed
+	th.drain()
+	m.keepalive()
+	ch := ofType(th.drain(), TypePathChallenge)
+	if len(ch) != 1 {
+		t.Fatal("no challenge")
+	}
+	writeBan(t, b.path, "198.51.100.5\n", settled)
+	b.look()
+	th.h.mu.RLock()
+	s := th.h.byToken[m.room.token]
+	th.h.mu.RUnlock()
+	th.h.pathResponse(s, append(append([]byte{TypePathResponse}, m.room.token[:]...), ch[0].b[1:]...), listed, th.h.now())
+	if where() != was {
+		t.Fatal("moved to", where())
 	}
 }
 

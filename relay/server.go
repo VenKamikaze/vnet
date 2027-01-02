@@ -59,10 +59,7 @@ func (s *Server) Stats() Stats { return s.hub.snapshot() }
 
 // Sweep expires stale members, rooms and nonces once. Run does this every
 // second; tests with a fake clock call it directly.
-func (s *Server) Sweep() {
-	s.lookAtBanFile()
-	s.hub.Sweep()
-}
+func (s *Server) Sweep() { s.hub.Sweep() }
 
 // ListenUDP binds a UDP socket and starts reading it. addr "127.0.0.1:0"
 // picks a free port; the bound address is returned.
@@ -136,8 +133,14 @@ func (s *Server) StatsHandler() http.Handler {
 	return mux
 }
 
-// Run sweeps once a second until ctx is cancelled, then closes the server.
+// Run sweeps once a second until ctx is cancelled, then closes the server. It
+// also watches the ban file.
 func (s *Server) Run(ctx context.Context) {
+	if s.ban != nil {
+		// A goroutine of its own, as a read may hang with its file system:
+		// neither the sweep nor Close waits for it.
+		go s.watchBanFile()
+	}
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -156,6 +159,22 @@ func (s *Server) Run(ctx context.Context) {
 func (s *Server) sweep() {
 	defer s.hub.recoverPanic("sweep")
 	s.Sweep()
+}
+
+func (s *Server) watchBanFile() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-t.C:
+			func() {
+				defer s.hub.recoverPanic("ban file")
+				s.lookAtBanFile()
+			}()
+		}
+	}
 }
 
 // Close stops the UDP reader and closes every WebSocket.

@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 reviewed, the findings fixed; part 3 built, not yet reviewed. Merging waits for the user's go-ahead.
+- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 reviewed, the findings fixed; part 3 reviewed, the findings fixed. Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -293,15 +293,17 @@ After them: 539 ctest cases with gcc and 538 (without the Go one) under ASan and
 
 **What landed**
 
-- `relay/banfile.go`: the format, reading, reloading and removing. The check is the first thing in `handshake()`, and costs a map lookup for each prefix length in the list.
+- `relay/banfile.go`: the format, reading, reloading and removing; `banwatch_test.go` for the hung read. The check is the first thing in `handshake()`, and costs a map lookup for each prefix length in the list.
 - Tests: `relay/banfile_test.go`, with a fuzz target for the parser (`FuzzBanList`). The client needed nothing new.
 
 **Where the design did not say**
 
 - **An entry is literal:** a single IPv6 address is that address, not its /64. A prefix with bits set behind its length is accepted and masked. A mapped prefix shorter than /96 is refused. The file may have 1 MiB.
-- **A change is found by the content,** which is read and compared every 10 s, not by time and size: nothing is missed, and a megabyte at most is read. A file written less than 2 s ago is left for a second, as it may be half done.
+- **A change is found by the content,** which is read and compared every 10 s, not by time and size: nothing is missed, and a megabyte at most is read. A change to a file written less than 2 s ago waits for it to be at rest, as it may be half done, but no longer than 30 s.
 - A fault in a later reading is logged once for each different content or error, and the old list stays; so too for a file that has gone.
 - The members removed are counted in `members_removed`, refusals in `joins_refused_banned`: no counters of their own.
 - What the ban file has to say, and the hosts' bans, are logged without `-v` (`Config.Notef`).
-- A member who moves to a listed address over UDP after the list was read is removed only when the file next changes, as a host's ban does not follow a move either.
+- A member does not move to a listed address over UDP: what comes from there is dropped, so the member times out unless it returns (added after review).
+- The file is read on a goroutine of its own, which neither the sweep nor `Close` waits for: a file system that hangs stops only the reading.
+- A host's ban is logged only if it adds an address to its room, and one allowance for the whole relay (100 lines, then one every 10 s) bounds the lines. A flood can so hide bans; the next line says how many were not logged.
 

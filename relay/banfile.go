@@ -23,9 +23,11 @@ const (
 	// maxBanFile is the most bytes the file may have (some 50000 lines).
 	maxBanFile = 1 << 20
 	// The file is read every banLook. One that was written to less than
-	// banSettle ago may be half done: it is read again a second later.
-	banLook   = 10 * time.Second
-	banSettle = 2 * time.Second
+	// banSettle ago may be half done: it is read again a second later, but one
+	// that is written to all the time is taken as it is after banPatience.
+	banLook     = 10 * time.Second
+	banSettle   = 2 * time.Second
+	banPatience = 30 * time.Second
 )
 
 // banList is what a file says. It is not changed once it has been made.
@@ -139,6 +141,8 @@ func readBanFile(path string) (data []byte, age time.Duration, err error) {
 // banFile is the file of a server and what has been made of it.
 type banFile struct {
 	path    string
+	read    func(path string) ([]byte, time.Duration, error) // readBanFile, but for tests
+	waiting time.Time                                        // since when a change is not yet taken (zero: none is)
 	mu      sync.Mutex
 	next    time.Time // when to read it again
 	applied []byte    // the content in force
@@ -156,7 +160,7 @@ func loadBanFile(path string) (*banFile, *banList, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("ban file %s: %w", path, err)
 	}
-	return &banFile{path: path, applied: data}, l, nil
+	return &banFile{path: path, read: readBanFile, applied: data}, l, nil
 }
 
 // lookAtBanFile reads the ban file if that is due, and puts a changed list in
@@ -174,23 +178,35 @@ func (s *Server) lookAtBanFile() {
 		return
 	}
 	b.next = now.Add(banLook)
-	data, age, err := readBanFile(b.path)
+	data, age, err := b.read(b.path)
+	select {
+	case <-s.stop: // a read that hung has come back after Close
+		return
+	default:
+	}
 	if err != nil {
+		b.waiting = time.Time{}
 		if err.Error() != b.problem {
 			b.problem, b.bad = err.Error(), nil
 			s.cfg.Notef("ban file %s: %v; the list in force stays", b.path, err)
 		}
 		return
 	}
-	if age >= 0 && age < banSettle {
-		b.next = now.Add(time.Second)
-		return
-	}
 	b.problem = ""
 	if bytes.Equal(data, b.applied) {
-		b.bad = nil
+		b.bad, b.waiting = nil, time.Time{}
 		return
 	}
+	if age >= 0 && age < banSettle {
+		if b.waiting.IsZero() {
+			b.waiting = now
+		}
+		if now.Sub(b.waiting) < banPatience {
+			b.next = now.Add(time.Second)
+			return
+		}
+	}
+	b.waiting = time.Time{}
 	if b.bad != nil && bytes.Equal(data, b.bad) {
 		return
 	}

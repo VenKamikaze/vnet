@@ -114,6 +114,7 @@ jobs:
           go test -run XXX -fuzz FuzzHandleWS -fuzztime 30s .
           go test -run XXX -fuzz FuzzHandleWT -fuzztime 30s .
           go test -run XXX -fuzz FuzzSTUN -fuzztime 30s .
+          go test -run XXX -fuzz FuzzBanList -fuzztime 30s .
       - name: Build the Docker image
         run: docker build -t vnet-relay .
       - name: Run the container and talk to it
