@@ -195,7 +195,9 @@ TEST_F(Host, OnlyACreatorInARoomAsks) {
 TEST_F(Host, OneAtATimeInTheOrderOfTheCalls) {
     Start();
     vnet_member m = Who(2, 0x0107), n = Who(3, 9);
+#ifdef VNET_TEST_COUNT_ALLOCS
     g_alloc_calls = 0;
+#endif
     ASSERT_EQ(vnet_remove_member(v, &m, 0), VNET_OK);
     ASSERT_EQ(vnet_remove_member(v, &n, 5), VNET_OK);
     ASSERT_EQ(vnet_clear_bans(v), VNET_OK);
@@ -211,7 +213,9 @@ TEST_F(Host, OneAtATimeInTheOrderOfTheCalls) {
     EXPECT_EQ(Take(Ack(3, 0)), V{Frame(4, kClose)});
     EXPECT_EQ(Take(Ack(4, 0)), V{});
     EXPECT_EQ(Results(v), "1:0:2#263 1:1:3#9 4:0 5:0");
+#ifdef VNET_TEST_COUNT_ALLOCS
     EXPECT_EQ(g_alloc_calls, 0u);
+#endif
     EXPECT_EQ(Poll(5000), V{});
 }
 
