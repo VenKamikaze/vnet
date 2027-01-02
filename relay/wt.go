@@ -703,6 +703,52 @@ func (h *Hub) wtGone(c *wtConn) {
 	})
 }
 
+// turnedAway remembers, for a moment, which sources have been refused a
+// connection. A browser's first flight is more than one packet, and quic-go asks
+// about each of them as if it began a connection: one that came after a slot had
+// become free took it, for a client that had given up, until the handshake timed
+// out. A client that tries again does so from another port.
+type turnedAway struct {
+	mu sync.Mutex
+	m  map[netip.AddrPort]time.Time
+}
+
+const (
+	turnedAwayFor = 3 * time.Second
+	// turnedAwayMax bounds the memory. (Their addresses are validated, so nobody
+	// fills it with forged ones.) Beyond it a source is not remembered.
+	turnedAwayMax = 4096
+)
+
+func (a *turnedAway) has(src netip.AddrPort, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t, ok := a.m[src]
+	return ok && now.Sub(t) < turnedAwayFor
+}
+
+func (a *turnedAway) add(src netip.AddrPort, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.m == nil {
+		a.m = make(map[netip.AddrPort]time.Time)
+	}
+	if len(a.m) < turnedAwayMax {
+		a.m[src] = now
+	}
+}
+
+// gc is called by the sweep.
+func (a *turnedAway) gc(now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for src, t := range a.m {
+		if now.Sub(t) >= turnedAwayFor {
+			delete(a.m, src)
+		}
+	}
+}
+
 type wtConnKey struct{}
 
 func addrOf(a net.Addr) netip.Addr {
@@ -802,8 +848,16 @@ func (s *Server) wtConnContext(ctx context.Context, ci *quic.ClientInfo) (contex
 	if !ci.AddrVerified || !ip.IsValid() {
 		return nil, errors.New("source address not validated")
 	}
+	// (Before the limits are looked at: what belongs to a connection that was
+	// refused must not become one, whatever has become free since.)
+	now := h.now()
+	from := ci.RemoteAddr.(*net.UDPAddr).AddrPort()
+	if h.wtTurnedAway.has(from, now) {
+		return nil, errors.New("connection limit reached a moment ago")
+	}
 	c, ok := h.wtAdmit(ip)
 	if !ok {
+		h.wtTurnedAway.add(from, now)
 		return nil, errors.New("connection limit reached")
 	}
 	ctx = context.WithValue(ctx, wtConnKey{}, c)

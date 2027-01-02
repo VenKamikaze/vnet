@@ -255,4 +255,3 @@ Rejoin after a lost connection (a brief of its own; it must honour removal, bans
 **Open**
 
 - `scripts/test-browser.sh` builds the 0.9.0 pages from `d86e97c`, on `fixes-0.9.0`: that commit has to be on the server. Change it to the tag once there is one.
-- Merging with the 0.9.0 fixes: `vnet__members_event()` there takes every `how` above 3 as unknown and must take 4; its test of unknown values must start at 5.

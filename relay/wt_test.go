@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
 // Hub-level WebTransport tests: the relay's WebTransport code runs against a
@@ -444,6 +447,70 @@ func TestWTHandshakeTimeoutClosesAndReleases(t *testing.T) {
 	}
 	if _, ok := th.h.wtAdmit(netip.MustParseAddr("192.0.2.1")); !ok {
 		t.Fatal("the slot was not given back")
+	}
+}
+
+// The first flight of a client is more than one packet, and the relay is asked
+// about each as if it began a connection. A refusal is for all of them, also if a
+// slot has become free between two.
+func TestWTARefusedClientsNextPacketTakesNoFreedSlot(t *testing.T) {
+	th := newTestHub(t, func(c *Config) { c.MaxPendingWTPerIP = 1 })
+	s := &Server{cfg: th.h.cfg, hub: th.h}
+	ask := func(port int) (*wtConn, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		ctx, err := s.wtConnContext(ctx, &quic.ClientInfo{AddrVerified: true,
+			RemoteAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: port}})
+		if err != nil {
+			return nil, cancel
+		}
+		return ctx.Value(wtConnKey{}).(*wtConn), cancel
+	}
+	free := func() bool { th.h.mu.RLock(); defer th.h.mu.RUnlock(); return th.h.wtHeld == 0 }
+
+	first, end := ask(1001)
+	if first == nil {
+		t.Fatal("the first connection was refused")
+	}
+	if c, _ := ask(1002); c != nil {
+		t.Fatal("a second pending connection was admitted")
+	}
+	end()
+	waitFor(t, "the slot to be free", free)
+	if c, _ := ask(1002); c != nil {
+		t.Fatal("what was left of the refused client took the slot")
+	}
+	if n := th.h.snapshot().WTRefused; n != 1 {
+		t.Fatalf("one client refused, %d counted", n)
+	}
+	// The slot is there for anybody else, and after a while for that port too.
+	c, end := ask(1003)
+	if c == nil {
+		t.Fatal("the freed slot could not be used")
+	}
+	end()
+	waitFor(t, "the slot to be free again", free)
+	th.clock.Advance(turnedAwayFor)
+	c, end = ask(1002)
+	if c == nil {
+		t.Fatal("still refused after the time was up")
+	}
+	end()
+	waitFor(t, "the slot to be free at last", free)
+	th.h.Sweep()
+	if n := len(th.h.wtTurnedAway.m); n != 0 {
+		t.Fatalf("%d refusals kept after the sweep", n)
+	}
+}
+
+func TestWTTurnedAwayIsBounded(t *testing.T) {
+	var a turnedAway
+	now := time.Unix(1000, 0)
+	for i := 0; i < turnedAwayMax+10; i++ {
+		a.add(netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i >> 16)}), uint16(i)), now)
+	}
+	if len(a.m) != turnedAwayMax {
+		t.Fatalf("%d kept", len(a.m))
 	}
 }
 

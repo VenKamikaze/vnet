@@ -142,9 +142,10 @@ type Hub struct {
 	// sections so a test can make them panic and prove the lock is released.
 	panicHook func(where string)
 
-	ips   *ipLimiter
-	stats stats
-	list  listCache // the room page's snapshot
+	ips          *ipLimiter
+	wtTurnedAway turnedAway // WebTransport sources refused a moment ago
+	stats        stats
+	list         listCache // the room page's snapshot
 
 	stunPort atomic.Uint32 // where the STUN server listens; 0: there is none
 	stun     stunLimiter
@@ -843,4 +844,5 @@ func (h *Hub) Sweep() {
 	}
 	h.ips.gc(now)
 	h.stun.gc(&h.cfg, now)
+	h.wtTurnedAway.gc(now)
 }

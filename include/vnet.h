@@ -989,8 +989,9 @@ void vnet_get_stats(const vnet *v, vnet_stats *out);
 #define VNET_MEMBER_JOINED 1
 #define VNET_MEMBER_LEFT   2
 
-/* why, with VNET_MEMBER_LEFT */
-#define VNET_LEFT_UNKNOWN   0 /* too many came and went to tell */
+/* why, with VNET_MEMBER_LEFT. New values may be added. */
+#define VNET_LEFT_UNKNOWN   0 /* too many came and went to tell, or a newer relay
+                                 gives a reason this version does not know */
 #define VNET_LEFT_BYE       1 /* it left the room */
 #define VNET_LEFT_CLOSED    2 /* its connection closed: a closed or crashed page */
 #define VNET_LEFT_TIMED_OUT 3 /* the relay gave it up: it heard nothing from it, or

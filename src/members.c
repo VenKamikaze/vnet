@@ -27,14 +27,15 @@ size_t vnet__members_poll(vnet_members_state *ms, uint64_t now, uint8_t *out) {
     return RELAY_MEMBERS_QUERY_LEN;
 }
 
-// The whole frame is looked at before any of it is taken.
+// The whole frame is looked at before any of it is taken. (A `how` we do not know
+// is no fault: a newer relay has found another way to go.)
 static int check(uint8_t self, const uint8_t *p, size_t n) {
     if (n < RELAY_MEMBERS_HDR || p[0] != RELAY_T_MEMBERS || !get16(p + 1)) return 0;
     size_t count = get16(p + 3);
     if (count > RELAY_MEMBERS_MAX || n != RELAY_MEMBERS_HDR + count * RELAY_MEMBER_ENTRY_LEN) return 0;
     uint8_t seen[256] = {0};
     for (const uint8_t *e = p + RELAY_MEMBERS_HDR; e < p + n; e += RELAY_MEMBER_ENTRY_LEN) {
-        if (e[0] < 1 || e[0] > 253 || e[1] > VNET_LEFT_REMOVED || !get16(e + 2)) return 0;
+        if (e[0] < 1 || e[0] > 253 || !get16(e + 2)) return 0;
         if (e[1] == 0) {
             if (seen[e[0]]) return 0;
             seen[e[0]] = 1;
@@ -121,7 +122,7 @@ int vnet__members_event(vnet_members_state *ms, vnet_member_event *out) {
         for (int i = 0; i < ms->ngone; i++) {
             const uint8_t *e = ms->gone + RELAY_MEMBER_ENTRY_LEN * i;
             if (e[0] == o && get16(e + 2) == told) {
-                out->why = e[1];
+                if (e[1] <= VNET_LEFT_REMOVED) out->why = e[1];
                 break;
             }
         }

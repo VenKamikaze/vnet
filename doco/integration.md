@@ -247,7 +247,9 @@ while (vnet_next_member_event(v, &e)) {
 | `VNET_LEFT_CLOSED` | its connection closed: a closed or crashed page |
 | `VNET_LEFT_TIMED_OUT` | the relay gave it up: nothing was heard from it, or it stopped taking what was sent to it |
 | `VNET_LEFT_REMOVED` | the [host removed it](#the-hosts-controls), or closed the room (since 0.10.0) |
-| `VNET_LEFT_UNKNOWN` | too many came and went since you last looked to tell |
+| `VNET_LEFT_UNKNOWN` | too many came and went since you last looked to tell, or a newer relay gives a reason this vnet does not know |
+
+Later versions of vnet may add reasons: take a value you do not know as `VNET_LEFT_UNKNOWN`.
 
 For a lobby, `vnet_members(v, out, cap)` returns how many are in the room, this player included, and writes up to `cap` of them, by address. It returns `VNET_EAGAIN` while that is not known yet, and `VNET_ENOTSUP` if it never will be as things stand: no relay backend, `members` off, or the relay has not answered (it is too old, or its answers are being lost; vnet goes on asking every 30 s). The game then falls back on its own timeouts, as before.
 
