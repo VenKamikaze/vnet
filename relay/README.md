@@ -62,14 +62,36 @@ Every flag can also be set from the environment as `VNET_RELAY_<NAME>` (upper ca
 | `-rooms-info` | on | `-rooms-info=false`: show no line of text written by players |
 | `-rooms-link-sites` | none | sites that a room's Join link may lead to, comma separated, e.g. `https://play.example.org,http://localhost:8000` |
 | `-trust-forwarded-for` | off | use the rightmost `X-Forwarded-For` entry as the client IP (only behind a proxy you control) |
+| `-ban-file` | none | addresses that may neither make nor join a room; see [the operator's ban list](#the-operators-ban-list) |
 | `-stats` | off | serve `/stats` on this address, e.g. `127.0.0.1:8081` |
-| `-v` | off | log room creation and closure |
+| `-v` | off | log room creation and closure (the ban list is logged about without it) |
 
-The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations, and `members_sent`, the [lists of who is in a room](../doco/relay-protocol.md#members) sent to members that ask, and `members_removed`, `bans_made`, `bans_refused`, `joins_refused_banned`, `joins_refused_locked` and `joins_refused_password` for [what hosts decide](#what-a-rooms-host-can-do)) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
+The public HTTP listener serves only `/vnet` and `/healthz` (and the room list with `-rooms`); the WebTransport listener serves only `CONNECT /vnet`. `/stats` (counters as JSON: rooms, members, frames, drops by reason, path validations, and `members_sent`, the [lists of who is in a room](../doco/relay-protocol.md#members) sent to members that ask, and `members_removed`, `bans_made`, `bans_refused`, `joins_refused_banned`, `joins_refused_locked` and `joins_refused_password` for [what hosts decide](#what-a-rooms-host-can-do), of which `members_removed` and `joins_refused_banned` also count what the [ban list](#the-operators-ban-list) does) is **off by default**: give `-stats` a private address (localhost or an internal interface) to turn it on.
 
 ### What a room's host can do
 
-The player who made a room can remove and ban players, lock it, give it a password and close it ([`doco/integration.md`](../doco/integration.md#the-hosts-controls)); there is nothing to switch on. A ban goes by the address the relay sees, is kept in memory for as long as the room, and is not logged. A room's password is likewise kept in memory only, and is in no log, page or `/stats`; over `-udp` and plain `ws://` it crosses the network readably, as the room code does. Wrong passwords are counted per address (IPv6: per /64, and per /48 at `-ipv6-prefix-factor` times as many): ten, then one every 10 s. **One person who guesses locks out everybody at that address, with the right password too**, so where the relay sees one address for all (below) one guesser shuts the door on everybody; the host can then take the password off or lock the room instead (a new password does not help: the count stays). A ban is only as good as that address: behind a reverse proxy set `-trust-forwarded-for` (and let nothing reach the relay past the proxy), and with Docker use `--network host` or a setup that keeps the source address. Where everybody looks like one address, the host's ban is refused, since it would be of the host too.
+The player who made a room can remove and ban players, lock it, give it a password and close it ([`doco/integration.md`](../doco/integration.md#the-hosts-controls)); there is nothing to switch on. A ban goes by the address the relay sees and is kept in memory for as long as the room; it is logged only with [`-ban-file`](#the-operators-ban-list). A room's password is likewise kept in memory only, and is in no log, page or `/stats`; over `-udp` and plain `ws://` it crosses the network readably, as the room code does. Wrong passwords are counted per address (IPv6: per /64, and per /48 at `-ipv6-prefix-factor` times as many): ten, then one every 10 s. **One person who guesses locks out everybody at that address, with the right password too**, so where the relay sees one address for all (below) one guesser shuts the door on everybody; the host can then take the password off or lock the room instead (a new password does not help: the count stays). A ban is only as good as that address: behind a reverse proxy set `-trust-forwarded-for` (and let nothing reach the relay past the proxy), and with Docker use `--network host` or a setup that keeps the source address. Where everybody looks like one address, the host's ban is refused, since it would be of the host too.
+
+### The operator's ban list
+
+`-ban-file /etc/vnet-relay/banned` (or `VNET_RELAY_BAN_FILE`) keeps addresses out of the whole relay. Hosts cannot add to it.
+
+```
+# one address or prefix per line
+192.0.2.7            # this IPv4 address
+198.51.100.0/24
+2001:db8:1:2::/64    # what an IPv6 player usually has
+2001:db8:7::9        # this one address, not its /64
+```
+
+- Blank lines and `#` comments (also after an address) are skipped; CRLF line ends are fine. Each line is taken as written: a single address is that address only. Bits set behind a prefix's length are ignored (`198.51.100.7/24` is `198.51.100.0/24`), and an IPv4-mapped IPv6 address means the IPv4 one. At most 1 MiB.
+- A listed address is answered `ERROR(BANNED)` (`VNET_EBANNED`) when it makes or joins a room. Members on a new list are removed, as a host removes one: a member's address is the one it joined from and, over UDP, the one it is at then. A host who is removed leaves its room to the others, as a host who leaves does. The room page and STUN are not affected.
+- The file is looked at every 10 s, and needs no restart or signal. **At the start** a file that is missing or has a bad line stops the relay, which names the line. **Later** such a file changes nothing: the list in force stays, and the log says so once. To lift all bans, empty the file; removing it does not.
+- With Docker, mount the **directory** the file is in: a mounted single file stays the old one when an editor replaces it.
+  `docker run ... -v /etc/vnet-relay:/etc/vnet-relay:ro vnet-relay -ban-file /etc/vnet-relay/banned`. The relay runs as user 65534, who must be able to read it.
+- **It goes by the address the relay sees.** Behind a proxy with `-trust-forwarded-for` that is the forwarded one; do not list the proxy's own address, which is what a request without the header counts as. Behind a proxy without that flag, or with Docker's port forwarding, everybody has one address, and listing it removes and refuses everybody.
+
+**Addresses in the log (for your privacy notice).** With `-ban-file`, and only then, every ban by a room's host is logged as `a host has banned 192.0.2.7` (an IPv6 address as its /64), with neither room code nor name, so that the line's address can be copied into the file. The relay logs no players' addresses otherwise.
 
 ### Direct paths (WebRTC)
 

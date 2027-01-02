@@ -4,6 +4,7 @@ package relay
 
 import (
 	"fmt"
+	"log"
 	"net/netip"
 	"time"
 )
@@ -98,9 +99,16 @@ type Config struct {
 	WTSendQueueBytes int           // bytes queued per WebTransport client before drops; default 65536
 	WTWriteTimeout   time.Duration // a control-stream write that takes longer closes the session; default 5 s
 
+	// BanFile is the operator's ban list (see banfile.go); empty: none. With it,
+	// a host's ban is logged with the address, through Notef.
+	BanFile string
+
 	// Test and logging hooks.
 	Now  func() time.Time
 	Logf func(format string, args ...any)
+	// Notef is for what an operator is to see also without -v: the ban file's
+	// reloads and faults, and hosts' bans. Default log.Printf.
+	Notef func(format string, args ...any)
 }
 
 func (c Config) withDefaults() (Config, error) {
@@ -166,6 +174,9 @@ func (c Config) withDefaults() (Config, error) {
 	def(&c.WSSendQueue, 128)
 	if c.Now == nil {
 		c.Now = time.Now
+	}
+	if c.Notef == nil {
+		c.Notef = log.Printf
 	}
 	if c.Logf == nil {
 		c.Logf = func(string, ...any) {}

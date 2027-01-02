@@ -141,7 +141,7 @@ const char *vnet_version(void);
                                    ask for it, and make a new context. After ten
                                    wrong ones: VNET_ELIMIT for a while */
 #define VNET_EREMOVED     (-22) /* the host has removed this player */
-#define VNET_EBANNED      (-23) /* this address is banned from the room */
+#define VNET_EBANNED      (-23) /* this address is banned, by the room's host or the relay's operator */
 
 /* Human-readable text for a VNET_* code (never NULL; static storage). */
 const char *vnet_strerror(int err);

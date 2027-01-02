@@ -89,6 +89,9 @@ func (h *Hub) banLocked(rm *room, host, t *session, keys []netip.Addr) (result b
 	for _, k := range keys {
 		rm.bans[k] = struct{}{}
 	}
+	if h.cfg.BanFile != "" { // only then is an address ever logged
+		h.newBans = append(h.newBans, keys...)
+	}
 	h.stats.bansMade.Add(1)
 	for _, m := range rm.members {
 		if m != nil && m != host && m != t && slices.ContainsFunc(banKeys(m), banned) {
@@ -192,7 +195,8 @@ func (h *Hub) hostFrame(s *session, body []byte, frameLen int, now time.Time) {
 	var result byte
 	var answer bool
 	var out []expelled
-	func() { // the lock is released even if something in here panics and is recovered
+	var bans []netip.Addr // to be logged
+	func() {              // the lock is released even if something in here panics and is recovered
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if rm.members[s.octet] != s {
@@ -216,6 +220,7 @@ func (h *Hub) hostFrame(s *session, body []byte, frameLen int, now time.Time) {
 			}
 		}
 		result, out = h.hostOpLocked(s, body[2:], now)
+		bans, h.newBans = h.newBans, nil
 		s.hostSeen, s.hostSeq, s.hostResult = true, seq, result
 		answer = true
 	}()
@@ -225,7 +230,22 @@ func (h *Hub) hostFrame(s *session, body []byte, frameLen int, now time.Time) {
 	if answer {
 		h.deliver(s, []byte{TypeHostAck, byte(seq >> 8), byte(seq), result})
 	}
-	// Neither of these waits for the client.
+	for _, k := range bans {
+		h.cfg.Notef("a host has banned %s", banLine(k))
+	}
+	h.tellExpelled(out)
+}
+
+// banLine is a host's ban as the ban file takes it.
+func banLine(k netip.Addr) string {
+	if k.Is6() {
+		return netip.PrefixFrom(k, 64).String()
+	}
+	return k.String()
+}
+
+// tellExpelled tells removed members why. Nothing here waits for a client.
+func (h *Hub) tellExpelled(out []expelled) {
 	for _, e := range out {
 		frame := encodeError(e.reason, e.s.nonce)
 		if e.s.conn != nil {

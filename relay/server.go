@@ -33,6 +33,7 @@ type Server struct {
 	once     sync.Once
 
 	roomsWriteTimeout time.Duration // for one answer of the room list
+	ban               *banFile      // nil without Config.BanFile
 }
 
 // New validates cfg and returns a server that is not yet listening.
@@ -43,6 +44,13 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, hub: newHub(cfg), stop: make(chan struct{}),
 		roomsWriteTimeout: roomsWriteTimeout}
+	if cfg.BanFile != "" {
+		b, l, err := loadBanFile(cfg.BanFile)
+		if err != nil {
+			return nil, err
+		}
+		s.ban, s.hub.banned = b, l
+	}
 	return s, nil
 }
 
@@ -51,7 +59,10 @@ func (s *Server) Stats() Stats { return s.hub.snapshot() }
 
 // Sweep expires stale members, rooms and nonces once. Run does this every
 // second; tests with a fake clock call it directly.
-func (s *Server) Sweep() { s.hub.Sweep() }
+func (s *Server) Sweep() {
+	s.lookAtBanFile()
+	s.hub.Sweep()
+}
 
 // ListenUDP binds a UDP socket and starts reading it. addr "127.0.0.1:0"
 // picks a free port; the bound address is returned.
@@ -144,7 +155,7 @@ func (s *Server) Run(ctx context.Context) {
 
 func (s *Server) sweep() {
 	defer s.hub.recoverPanic("sweep")
-	s.hub.Sweep()
+	s.Sweep()
 }
 
 // Close stops the UDP reader and closes every WebSocket.

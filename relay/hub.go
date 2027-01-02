@@ -26,6 +26,7 @@ type session struct {
 	conn    clientConn // the WebSocket or WebTransport connection; nil for UDP sessions
 
 	ip       netip.Addr                     // limiter key of the source that created it (IPv6 as /64)
+	addr     netip.Addr                     // the address it joined from, for the operator's list
 	udpAddr  atomic.Pointer[netip.AddrPort] // UDP sessions: where to send. Proven at creation (the handshake cookie), moves only after path validation
 	lastSeen atomic.Int64                   // unix nanos of the last frame or pong
 
@@ -140,6 +141,8 @@ type Hub struct {
 	gone      map[[TokenLen]byte]*goneSession // removed UDP members, for a while
 	wtHeld    int                             // WebTransport connections admitted and not yet finished (the check against MaxWT is made on this; they are also in connsHeld)
 	connsHeld int                             // WebSocket upgrades and WebTransport connections admitted and not yet finished (the check against MaxSessions is made on this)
+	banned    *banList                        // the operator's list (nil: none)
+	newBans   []netip.Addr                    // hosts' bans still to be logged
 	secret    [32]byte                        // keys the handshake cookies
 	// panicHook, if set (tests), is called with the name of a few critical
 	// sections so a test can make them panic and prove the lock is released.
@@ -183,6 +186,7 @@ type hsReq struct {
 	udp   *netip.AddrPort
 	conn  clientConn
 	ip    netip.Addr   // limiter key of the requester
+	addr  netip.Addr   // and its address itself, for the operator's list
 	pw    roomPassword // only for TypeJoin
 }
 
@@ -268,6 +272,14 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	// The operator's list comes before everything else, and holds for making a
+	// room as for joining one.
+	if h.banned.has(r.addr) {
+		h.stats.handshakeRejected.Add(1)
+		h.stats.joinsRefusedBanned.Add(1)
+		return encodeError(ErrBanned, r.nonce), nil
+	}
+
 	if e := h.byNonce[r.nonce]; e != nil {
 		if e.sess == nil {
 			h.stats.handshakeRejected.Add(1)
@@ -339,7 +351,7 @@ func (h *Hub) handshake(r hsReq, now time.Time) (reply []byte, sess *session) {
 		}
 	}
 
-	s := &session{nonce: r.nonce, kind: r.kind, reqCode: r.code, conn: r.conn, octet: octet, ip: r.ip}
+	s := &session{nonce: r.nonce, kind: r.kind, reqCode: r.code, conn: r.conn, octet: octet, ip: r.ip, addr: r.addr}
 	if _, err := rand.Read(s.token[:]); err != nil {
 		panic("relay: no randomness: " + err.Error())
 	}
@@ -584,7 +596,7 @@ func (h *Hub) udpHandshake(p []byte, src netip.AddrPort, now time.Time) {
 		req.pw = parsePassword(pw)
 		clear(pw)
 	}
-	req.udp = &src
+	req.udp, req.addr = &src, src.Addr()
 	reply, sess := h.handshake(req, now)
 	h.replyProven(src, len(p), reply)
 	if sess != nil {

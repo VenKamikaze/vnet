@@ -275,7 +275,7 @@ func (h *Hub) connHandshake(c clientConn, msg []byte, now time.Time) bool {
 		send(encodeError(ErrBadVersion, nonce))
 		return true
 	}
-	req := hsReq{kind: msg[0], nonce: nonce, conn: c, ip: ipKey(c.clientIP())}
+	req := hsReq{kind: msg[0], nonce: nonce, conn: c, ip: ipKey(c.clientIP()), addr: c.clientIP()}
 	if msg[0] == TypeJoin {
 		code, ok := normaliseCode(msg[createLen : createLen+CodeLen])
 		if !ok {

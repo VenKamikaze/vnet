@@ -84,6 +84,7 @@ func main() {
 		hsBurst    = fs.Float64("handshake-burst", 50, "handshake burst per source IP")
 		origins    = fs.String("origins", "*", "comma-separated Origin hosts allowed to open a WebSocket, or *")
 		trustXFF   = fs.Bool("trust-forwarded-for", false, "take client IPs from X-Forwarded-For (only behind a trusted proxy)")
+		banFile    = fs.String("ban-file", "", "addresses and prefixes that may not make or join a room, one per line with # comments; read again when the file changes. With it, a host's ban is logged with the address")
 		verbose    = fs.Bool("v", false, "log room creation and closure")
 		rooms      = fs.Bool("rooms", false, "show the rooms that ask to be listed on the HTTP listener, at /rooms and /rooms.json")
 		roomsInfo  = fs.Bool("rooms-info", true, "with -rooms: show the free text of a listed room")
@@ -131,6 +132,7 @@ func main() {
 		TrustForwardedFor: *trustXFF,
 		BlockDirect:       !bool(direct),
 		Rooms:             *rooms,
+		BanFile:           *banFile,
 		HideRoomInfo:      !*roomsInfo,
 		STUNLANFor:        *stunLANFor,
 	}

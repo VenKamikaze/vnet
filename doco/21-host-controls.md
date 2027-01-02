@@ -4,7 +4,7 @@
 
 - **Depends on:** 17 (the room page), 19 (the list and the ids of the members), 20 (direct paths of a member that has gone).
 - **Version:** 0.10.0. New API (additive); protocol version 1, two new frame types, four new error reasons, one new way of leaving.
-- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 built, not yet reviewed. Part 3 (the operator's list) is not started. Merging waits for the user's go-ahead.
+- **Status:** part 1 built and reviewed twice, the findings fixed; part 2 reviewed, the findings fixed; part 3 built, not yet reviewed. Merging waits for the user's go-ahead.
 - **Needs first, in 0.9.0:** see [Before 0.9.0 is released](#before-090-is-released).
 
 ## Why
@@ -271,7 +271,7 @@ After them: 539 ctest cases with gcc and 538 (without the Go one) under ASan and
 
 ### Part 2
 
-*Written by the implementer, 2 Jan 2027, before review.* Lock, room password, and `"locked"` and `"password"` on the room page. The operator's list is not built.
+*Written by the implementer, 2 Jan 2027, before review.* Lock, room password, and `"locked"` and `"password"` on the room page.
 
 **What landed**
 
@@ -286,3 +286,22 @@ After them: 539 ctest cases with gcc and 538 (without the Go one) under ASan and
 - `vnet_status().listing` of a room whose password failed is `UNSUPPORTED`, not `PENDING` for ever. The listing goes out once a password operation is done after all (a late answer, or the game setting or removing one).
 - Only a password of `vnet_config` holds the listing back, not one set in a running room.
 - `vnet_config.password` is ignored by backends without rooms, as `members` is; its length is checked for relay backends.
+
+### Part 3
+
+*Written by the implementer, 2 Jan 2027, before review.* The operator's list, `-ban-file`.
+
+**What landed**
+
+- `relay/banfile.go`: the format, reading, reloading and removing. The check is the first thing in `handshake()`, and costs a map lookup for each prefix length in the list.
+- Tests: `relay/banfile_test.go`, with a fuzz target for the parser (`FuzzBanList`). The client needed nothing new.
+
+**Where the design did not say**
+
+- **An entry is literal:** a single IPv6 address is that address, not its /64. A prefix with bits set behind its length is accepted and masked. A mapped prefix shorter than /96 is refused. The file may have 1 MiB.
+- **A change is found by the content,** which is read and compared every 10 s, not by time and size: nothing is missed, and a megabyte at most is read. A file written less than 2 s ago is left for a second, as it may be half done.
+- A fault in a later reading is logged once for each different content or error, and the old list stays; so too for a file that has gone.
+- The members removed are counted in `members_removed`, refusals in `joins_refused_banned`: no counters of their own.
+- What the ban file has to say, and the hosts' bans, are logged without `-v` (`Config.Notef`).
+- A member who moves to a listed address over UDP after the list was read is removed only when the file next changes, as a host's ban does not follow a move either.
+
